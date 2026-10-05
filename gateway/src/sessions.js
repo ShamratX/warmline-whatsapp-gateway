@@ -324,7 +324,7 @@ class Session {
         this.manager.emit({ type: 'outgoing_manual', account: this.id, phone, text: body, wa_id: key.id, at, ...extra })
       } else {
         const name = typeof msg.pushName === 'string' ? msg.pushName.slice(0, 80) : null
-        this.manager.emit({ type: 'message', account: this.id, phone, text: body, wa_id: key.id, at, name, ...extra })
+        this.manager.emit({ type: 'message', account: this.id, phone, text: body, wa_id: key.id, at, name, jid: key.remoteJid, ...extra })
       }
     }
   }
@@ -433,14 +433,24 @@ class Session {
     return { ok: true }
   }
 
-  // Blue ticks for the customer: the messages were read.
-  async markRead(phone, ids) {
+  // The chat was read: blue ticks for the customer, and the chat is marked read on the phone and
+  // WhatsApp Web too. jid = the exact address the messages came from (phone numbers and LIDs differ).
+  async markRead(phone, ids, jid, last) {
     const sock = this.needLive()
-    const jid = phoneToJid(phone)
-    if (!jid) throw httpError(400, 'invalid phone')
-    const keys = (Array.isArray(ids) ? ids : []).slice(0, 100).filter((id) => typeof id === 'string').map((id) => ({ remoteJid: jid, id, fromMe: false }))
+    const chat = typeof jid === 'string' && /@(s\.whatsapp\.net|lid)$/.test(jid) ? jid : phoneToJid(phone)
+    if (!chat) throw httpError(400, 'invalid phone')
+    const keys = (Array.isArray(ids) ? ids : []).slice(0, 100).filter((id) => typeof id === 'string').map((id) => ({ remoteJid: chat, id, fromMe: false }))
     if (keys.length) await sock.readMessages(keys)
-    return { ok: true, count: keys.length }
+    let synced = false
+    if (last && typeof last.id === 'string' && Number(last.ts) > 0) {
+      try {
+        await sock.chatModify({ markRead: true, lastMessages: [{ key: { remoteJid: chat, id: last.id, fromMe: Boolean(last.from_me) }, messageTimestamp: Number(last.ts) }] }, chat)
+        synced = true
+      } catch (err) {
+        this.manager.log.warn(`[${this.id}] mark chat read on the phone failed: ${err.message}`)
+      }
+    }
+    return { ok: true, count: keys.length, synced }
   }
 
   // Photo / video / document from the dashboard's media folder (never any other path).

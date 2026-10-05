@@ -1093,27 +1093,51 @@ def check_inbox_basics(tmp: Path) -> None:
     assert engine.presence(phone)["state"] == "online"
     events.process([{"type": "presence", "account": aid, "phone": phone, "state": "unavailable", "last_seen": 1790000000}])
     assert engine.presence(phone) == {"state": "offline", "last_seen": 1790000000}
-    # Blue ticks: opening the chat tells the customer once.
+    # Blue ticks: opening the chat tells the customer once, to the exact chat address, and marks the
+    # whole chat read on the phone; a hidden tab reads nothing.
     reads = []
-    gateway.read = lambda acc, ph, ids: reads.append((acc, ph, sorted(ids))) or {"ok": True}
-    events.process([{"type": "message", "account": aid, "phone": "+12025558802", "text": "hello", "wa_id": "Q1"}])
+    gateway.read = lambda acc, ph, ids, jid=None, last=None: reads.append((acc, ph, sorted(ids), jid, last)) or {"ok": True, "synced": True}
+    events.process([{"type": "message", "account": aid, "phone": "+12025558802", "text": "hello", "wa_id": "Q1",
+                     "jid": "99887766@lid", "at": ISO}])
+    engine.thread("+12025558802", seen=False)
+    time.sleep(0.3)
+    assert reads == [] and engine.conversations(only_unread=True)  # a background tab does not read the chat
     engine.thread("+12025558802")
     for _ in range(50):
         if reads:
             break
         time.sleep(0.05)
-    assert reads == [(aid, "+12025558802", ["Q1"])], reads
-    time.sleep(0.2)
+    assert reads == [(aid, "+12025558802", ["Q1"], "99887766@lid", {"id": "Q1", "from_me": False, "ts": int(NOW.timestamp())})], reads
+    time.sleep(0.3)
     engine.thread("+12025558802")
-    time.sleep(0.2)
-    assert len(reads) == 1  # already sent
+    time.sleep(0.3)
+    assert len(reads) == 1  # nothing new: not sent again
+    events.process([{"type": "message", "account": aid, "phone": "+12025558802", "text": "and again", "wa_id": "Q3",
+                     "jid": "99887766@lid", "at": (NOW + timedelta(minutes=1)).isoformat()}])
+    engine.thread("+12025558802")
+    for _ in range(50):
+        if len(reads) == 2:
+            break
+        time.sleep(0.05)
+    assert len(reads) == 2 and reads[1][2] == ["Q3"] and reads[1][4]["id"] == "Q3"  # only the new message
+    # The phone sync is retried when it did not work.
+    gateway.read = lambda acc, ph, ids, jid=None, last=None: reads.append(("retry", ids)) or {"ok": True, "synced": False}
+    events.process([{"type": "message", "account": aid, "phone": "+12025558802", "text": "third", "wa_id": "Q4", "at": (NOW + timedelta(minutes=2)).isoformat()}])
+    engine.thread("+12025558802")
+    time.sleep(0.4)
+    n = len(reads)
+    engine.thread("+12025558802")
+    time.sleep(0.4)
+    assert len(reads) == n + 1  # synced=False: the chat is tried again at the next opening
+    gateway.read = lambda acc, ph, ids, jid=None, last=None: reads.append((acc, ph, sorted(ids), jid, last)) or {"ok": True, "synced": True}
     r = db.risk()
     r["send_read_receipts"] = False
     db.set_json("risk", r)
     events.process([{"type": "message", "account": aid, "phone": "+12025558803", "text": "hi", "wa_id": "Q2"}])
+    before = len(reads)
     engine.thread("+12025558803")
     time.sleep(0.3)
-    assert len(reads) == 1  # switched off in Settings
+    assert len(reads) == before  # switched off in Settings
     # Profile pictures: fetched once, kept a week; "no picture" is not asked again for a day.
     media = tmp / "uploads" / "media"
     media.mkdir(parents=True)

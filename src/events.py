@@ -187,16 +187,17 @@ def _incoming(conn, account_id: str, event: dict) -> None:
     negative = risk.is_negative(text, db.get_json("negative_words"))
     conn.execute(
         "INSERT INTO conversations (phone, account_id, last_in_at, last_text, unread, opted_out, opted_out_at, "
-        "negative, contact_name) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?) "
+        "negative, contact_name, jid) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?) "
         "ON CONFLICT(phone) DO UPDATE SET "
         "account_id=COALESCE(account_id, excluded.account_id), "
-        "contact_name=COALESCE(excluded.contact_name, contact_name), "
+        "contact_name=COALESCE(excluded.contact_name, contact_name), jid=COALESCE(excluded.jid, jid), "
         "last_in_at=MAX(COALESCE(last_in_at, ''), excluded.last_in_at), "
         "last_text=excluded.last_text, unread=unread+1, "
         "opted_out=MAX(opted_out, excluded.opted_out), "
         "opted_out_at=COALESCE(opted_out_at, excluded.opted_out_at), "
         "negative=negative+excluded.negative, archived=0, hidden=0",
-        (phone, account_id, at, shown[:200], int(opt_out), at if opt_out else None, int(negative), name),
+        (phone, account_id, at, shown[:200], int(opt_out), at if opt_out else None, int(negative), name,
+         event.get("jid") if str(event.get("jid") or "").endswith(("@s.whatsapp.net", "@lid")) else None),
     )
     campaign_id = _campaign_of(conn, phone, account_id)
     if opt_out:

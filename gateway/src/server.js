@@ -81,7 +81,7 @@ export function createServer({ manager, token, version }) {
     ['POST', /^\/accounts\/([^/]+)\/presence$/, async (m, body) => manager.get(m[1]).subscribePresence(body.phone)],
     ['POST', /^\/accounts\/([^/]+)\/avatar$/, async (m, body) => manager.get(m[1]).avatar(body.phone)],
     ['POST', /^\/accounts\/([^/]+)\/about$/, async (m, body) => manager.get(m[1]).about(body.phone)],
-    ['POST', /^\/accounts\/([^/]+)\/read$/, async (m, body) => manager.get(m[1]).markRead(body.phone, body.ids)],
+    ['POST', /^\/accounts\/([^/]+)\/read$/, async (m, body) => manager.get(m[1]).markRead(body.phone, body.ids, body.jid, body.last)],
     ['POST', /^\/accounts\/([^/]+)\/pair$/, async (m, body) => manager.get(m[1]).pairingCode(body.phone)],
     ['POST', /^\/accounts\/([^/]+)\/proxy$/, async (m, body) => manager.setProxy(m[1], body.proxy ?? null)],
     ['POST', /^\/accounts\/([^/]+)\/stop$/, async (m) => manager.stop(m[1])],

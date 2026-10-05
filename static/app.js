@@ -950,6 +950,9 @@ document.addEventListener('click', (e) => {
   $$('.msg-menu').forEach((m) => { m.hidden = true })
   $$('.pop-menu').forEach((m) => m.remove())
 })
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && location.hash.startsWith('#/inbox/')) renderInbox(inboxPhone || undefined)
+})
 document.addEventListener('error', (e) => { if (e.target.matches?.('.avatar img')) e.target.remove() }, true) // no picture: keep the initials
 
 const KIND = { bot: t('kind_bot'), phone: t('kind_phone') }
@@ -1088,7 +1091,8 @@ function starredModal(thread) {
 
 let presenceTimer = null
 async function renderThread(phone) {
-  const th = await api('GET', `/api/inbox/${encodeURIComponent(phone)}`)
+  const seen = document.visibilityState === 'visible' ? 1 : 0 // a hidden tab does not read the chat
+  const th = await api('GET', `/api/inbox/${encodeURIComponent(phone)}?seen=${seen}`)
   const box = $('#thread')
   const defaultLine = tx('pres_default', { phone: esc(th.phone), account: esc(th.account || '—') })
   const canReply = !th.opted_out && !th.blocked && th.conn_state === 'connected'

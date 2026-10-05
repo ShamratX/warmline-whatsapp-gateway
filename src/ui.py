@@ -476,7 +476,8 @@ def create_app(cfg: Config) -> Flask:
 
     @app.get("/api/inbox/<path:phone>")
     def api_thread(phone: str):
-        return ok(engine.thread(phone))
+        # seen=0: the tab is in the background, so nothing is marked as read
+        return ok(engine.thread(phone, seen=request.args.get("seen") != "0"))
 
     @app.post("/api/inbox/<path:phone>/reply")
     def api_reply(phone: str):

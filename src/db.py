@@ -129,7 +129,9 @@ CREATE TABLE IF NOT EXISTS conversations (
   favourite      INTEGER NOT NULL DEFAULT 0,
   blocked        INTEGER NOT NULL DEFAULT 0,   -- blocked on WhatsApp from this dashboard
   about          TEXT,                         -- their "About" text
-  about_at       TEXT
+  about_at       TEXT,
+  jid            TEXT,                         -- the exact WhatsApp address their messages came from
+  read_synced_at TEXT                          -- when the chat was last marked read on the phone
 );
 
 -- Your own lists ("Add to list"): a name and a colour; a chat can be on several.
@@ -171,7 +173,7 @@ CREATE TABLE IF NOT EXISTS messages (
   deleted       INTEGER NOT NULL DEFAULT 0,   -- "this message was deleted"
   edited        INTEGER NOT NULL DEFAULT 0,
   starred       INTEGER NOT NULL DEFAULT 0,   -- starred in the dashboard
-  read_sent     INTEGER NOT NULL DEFAULT 0    -- blue ticks already sent for this incoming message
+  receipt_ok    INTEGER NOT NULL DEFAULT 0    -- blue ticks were sent for this incoming message
 );
 
 -- Phones messaged by a campaign that was later deleted. Never contacted again.
@@ -328,7 +330,7 @@ ADDED_COLUMNS = [
     ("messages", "deleted", "INTEGER NOT NULL DEFAULT 0"),
     ("messages", "edited", "INTEGER NOT NULL DEFAULT 0"),
     ("messages", "starred", "INTEGER NOT NULL DEFAULT 0"),
-    ("messages", "read_sent", "INTEGER NOT NULL DEFAULT 0"),
+    ("messages", "receipt_ok", "INTEGER NOT NULL DEFAULT 0"),
     ("conversations", "avatar", "TEXT"),
     ("conversations", "avatar_at", "TEXT"),
     ("conversations", "avatar_tried_at", "TEXT"),
@@ -340,6 +342,8 @@ ADDED_COLUMNS = [
     ("conversations", "blocked", "INTEGER NOT NULL DEFAULT 0"),
     ("conversations", "about", "TEXT"),
     ("conversations", "about_at", "TEXT"),
+    ("conversations", "jid", "TEXT"),
+    ("conversations", "read_synced_at", "TEXT"),
 ]
 
 # States that mean "a message went out, or may have" — they count toward limits.

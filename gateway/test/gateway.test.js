@@ -325,3 +325,27 @@ test('extras: location, contact card, poll, call link', async () => {
   await assert.rejects(s.callLink('fax'), (e) => e.status === 400)
   fs.rmSync(dir, { recursive: true, force: true })
 })
+
+test('mark read: receipts go to the exact chat address and the whole chat is marked read', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-read-'))
+  const manager = new SessionManager({ sessionsDir: path.join(dir, 's'), outbox: null, log: { info() {}, warn() {}, error() {} } })
+  const s = manager.get('acc1', true)
+  const calls = []
+  s.state = 'connected'
+  s.sock = {
+    readMessages: async (keys) => { calls.push(['read', keys]) },
+    chatModify: async (mod, jid) => { calls.push(['modify', mod, jid]) },
+  }
+  const res = await s.markRead('+15551234567', ['A1', 'A2'], '99887766@lid', { id: 'A2', from_me: false, ts: 1790000000 })
+  assert.deepEqual(res, { ok: true, count: 2, synced: true })
+  assert.deepEqual(calls[0][1], [{ remoteJid: '99887766@lid', id: 'A1', fromMe: false }, { remoteJid: '99887766@lid', id: 'A2', fromMe: false }])
+  assert.equal(calls[1][2], '99887766@lid')
+  assert.deepEqual(calls[1][1].markRead, true)
+  assert.equal(calls[1][1].lastMessages[0].messageTimestamp, 1790000000)
+  // no address given: the phone number is used; a failing "mark chat read" does not fail the receipts
+  s.sock.chatModify = async () => { throw new Error('app state keys missing') }
+  const res2 = await s.markRead('+15551234567', ['B1'], undefined, { id: 'B1', ts: 5 })
+  assert.deepEqual(res2, { ok: true, count: 1, synced: false })
+  assert.equal(calls[2][1][0].remoteJid, '15551234567@s.whatsapp.net')
+  fs.rmSync(dir, { recursive: true, force: true })
+})

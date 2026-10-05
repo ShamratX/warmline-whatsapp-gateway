@@ -1246,7 +1246,8 @@ def _chat_name(lead_data: str | None, contact_name: str | None) -> str:
     return lower.get("name") or lower.get("business_name") or lower.get("first_name") or contact_name or ""
 
 
-def thread(phone: str) -> dict:
+def thread(phone: str, seen: bool = True) -> dict:
+    """The chat. seen=False (the tab is hidden) only reads it: nothing is marked as read."""
     conn = db.connect()
     try:
         chat = conn.execute(
@@ -1263,14 +1264,24 @@ def thread(phone: str) -> dict:
             (phone,))]
         labels = [dict(r) for r in conn.execute(
             "SELECT l.id, l.name, l.color FROM chat_labels cl JOIN labels l ON l.id=cl.label_id WHERE cl.phone=?", (phone,))]
-        unread_ids = [r["wa_id"] for r in conn.execute(
-            "SELECT wa_id FROM messages WHERE phone=? AND direction='in' AND kind='incoming' AND read_sent=0 "
-            "AND wa_id IS NOT NULL ORDER BY id DESC LIMIT 100", (phone,))]
-        conn.execute("UPDATE conversations SET unread=0 WHERE phone=?", (phone,))
+        todo, last = [], None
+        if seen:
+            todo = [r["wa_id"] for r in conn.execute(
+                "SELECT wa_id FROM messages WHERE phone=? AND direction='in' AND kind='incoming' AND receipt_ok=0 "
+                "AND deleted=0 AND wa_id IS NOT NULL ORDER BY id DESC LIMIT 100", (phone,))]
+            newest = conn.execute("SELECT wa_id, direction, at FROM messages WHERE phone=? AND wa_id IS NOT NULL "
+                                  "AND kind != 'call' AND deleted != 2 ORDER BY at DESC, id DESC LIMIT 1", (phone,)).fetchone()
+            if newest:
+                last = {"id": newest["wa_id"], "from_me": newest["direction"] == "out",
+                        "ts": int(db.parse_utc(newest["at"]).timestamp())}
+            conn.execute("UPDATE conversations SET unread=0 WHERE phone=?", (phone,))
     finally:
         conn.close()
-    if unread_ids and chat["conn_state"] == "connected" and db.risk().get("send_read_receipts", True):
-        threading.Thread(target=_send_reads, args=(chat["account_id"], phone, unread_ids), daemon=True).start()
+    # The phone needs the "chat was read" note once per new incoming message; receipts go per message.
+    behind = not chat["read_synced_at"] or (chat["last_in_at"] or "") > chat["read_synced_at"]
+    if seen and (todo or behind) and last and chat["conn_state"] == "connected" and db.risk().get("send_read_receipts", True):
+        threading.Thread(target=_send_reads, args=(chat["account_id"], phone, todo, chat["jid"], last, chat["last_in_at"]),
+                         daemon=True).start()
     return {"phone": phone, "name": _chat_name(chat["lead_data"], chat["contact_name"]),
             "account": chat["account_label"], "account_id": chat["account_id"],
             "conn_state": chat["conn_state"], "opted_out": bool(chat["opted_out"]), "messages": msgs,
@@ -1278,16 +1289,21 @@ def thread(phone: str) -> dict:
             "favourite": bool(chat["favourite"]), "blocked": bool(chat["blocked"]), "labels": labels}
 
 
-def _send_reads(account_id: str, phone: str, ids: list[str]) -> None:
-    """Blue ticks for the customer: opening the chat here counts as reading it, like on the phone."""
+def _send_reads(account_id: str, phone: str, ids: list[str], jid: str | None, last: dict, upto: str | None) -> None:
+    """Opening the chat here counts as reading it, like on the phone: blue ticks for the customer and
+    the chat marked read on the phone and WhatsApp Web."""
     try:
-        gateway.read(account_id, phone, ids)
+        res = gateway.read(account_id, phone, ids, jid, last)
     except gateway.GatewayError:
         return  # tried again the next time the chat is opened
     conn = db.connect()
     try:
-        conn.execute(f"UPDATE messages SET read_sent=1 WHERE phone=? AND wa_id IN ({','.join('?' * len(ids))})",
-                     (phone, *ids))
+        if ids:
+            conn.execute(f"UPDATE messages SET receipt_ok=1 WHERE phone=? AND wa_id IN ({','.join('?' * len(ids))})",
+                         (phone, *ids))
+        if res.get("synced"):
+            # remembered as "read up to their newest message" (their clock, not ours, so no skew problems)
+            conn.execute("UPDATE conversations SET read_synced_at=? WHERE phone=?", (upto or "", phone))
     finally:
         conn.close()
 

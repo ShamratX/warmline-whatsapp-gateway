@@ -135,9 +135,11 @@ def about(account_id: str, phone: str) -> dict:
     return _call("POST", f"/accounts/{account_id}/about", {"phone": phone}, timeout=15)
 
 
-def read(account_id: str, phone: str, ids: list[str]) -> dict:
-    """Show blue ticks to the customer for these incoming messages."""
-    return _call("POST", f"/accounts/{account_id}/read", {"phone": phone, "ids": ids}, timeout=15)
+def read(account_id: str, phone: str, ids: list[str], jid: str | None = None, last: dict | None = None) -> dict:
+    """The chat was read: blue ticks for the customer, and the chat is marked read on the phone too.
+    jid = exact WhatsApp address of the chat; last = {"id", "from_me", "ts"} newest message in it."""
+    return _call("POST", f"/accounts/{account_id}/read", {"phone": phone, "ids": ids, "jid": jid, "last": last},
+                 timeout=20)
 
 
 def pairing_code(account_id: str, phone: str) -> dict:
