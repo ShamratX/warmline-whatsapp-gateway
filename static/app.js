@@ -1100,6 +1100,8 @@ async function renderThread(phone) {
     <div class="thread-head"><a class="btn ghost small back" href="#/inbox">←</a>${avatarHtml(th.phone, th.name || th.phone, 40)}
       <div class="grow"><b>${esc(th.name || th.phone)}</b><div class="small muted" id="presence-line">${defaultLine}</div></div>
       ${th.opted_out ? `<span class="pill bad">${tx('th_said_stop')}</span>` : ''}
+      <button type="button" class="icon-btn" id="call-video-btn" aria-label="${tx('call_video')}" title="${tx('call_video')}"><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><rect x="3" y="6" width="12" height="12" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="m15 10.5 6-3.5v10l-6-3.5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg></button>
+      <button type="button" class="icon-btn" id="call-voice-btn" aria-label="${tx('call_voice')}" title="${tx('call_voice')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M6.6 3.5 9 3l1.6 4-1.7 1.4a11 11 0 0 0 5.7 5.7l1.4-1.7 4 1.6-.5 2.4a2.5 2.5 0 0 1-2.5 2A15.5 15.5 0 0 1 4.6 6 2.5 2.5 0 0 1 6.6 3.5z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></svg></button>
       <button type="button" class="icon-btn" id="chat-menu-btn" aria-label="${tx('chat_menu')}" title="${tx('chat_menu')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="12" cy="5" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="19" r="1.8" fill="currentColor"/></svg></button>
       <button type="button" class="icon-btn" id="chat-search-btn" aria-label="${tx('search_chat')}" title="${tx('search_chat')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6" fill="none" stroke="currentColor" stroke-width="2"/><path d="m15 15 5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button></div>
     <div class="chat-search" id="chat-search" hidden><input type="text" id="cs-input" placeholder="${tx('search_placeholder')}" autocomplete="off"><span class="small muted" id="cs-count"></span>
@@ -1521,6 +1523,19 @@ async function renderThread(phone) {
       openSearch: () => { search.hidden = false; $('#cs-input').focus() },
     }))
   })
+  // Calls cannot be placed from here: offer a call link, or open the chat in the WhatsApp app
+  const callWindow = (kind) => modal(`<h2>${tx(kind === 'voice' ? 'call_voice' : 'call_video')}</h2><p class="muted">${tx('call_modal_text')}</p>
+    <div class="stack">
+      <button type="button" class="btn primary" id="call-link-go" ${canReply ? '' : 'disabled'}>${tx(kind === 'voice' ? 'call_send_voice' : 'call_send_video')}</button>
+      <p class="small muted" style="margin:0">${tx('call_send_hint')}</p>
+      <a class="btn" id="call-open-wa" href="https://wa.me/${esc(String(th.phone).replace(/\D/g, ''))}" target="_blank" rel="noopener">${tx('call_open_wa')}</a>
+      <p class="small muted" style="margin:0">${tx('call_open_wa_hint', { account: esc(th.account_phone || th.account || '') })}</p></div>
+    <div class="actions"><button class="btn" data-close>${tx('btn_close')}</button></div>`,
+  (el, close) => $('#call-link-go', el).addEventListener('click', async (e) => {
+    if (await sendExtra(e.target, 'call-link', { kind }, close)) toast(t('call_link_sent'))
+  }))
+  $('#call-voice-btn').addEventListener('click', () => callWindow('voice'))
+  $('#call-video-btn').addEventListener('click', () => callWindow('video'))
   $('#unblock-btn')?.addEventListener('click', () => runChatAction(phone, 'unblock', { name: th.name || th.phone }))
   // Like WhatsApp: Enter sends, Shift+Enter adds a new line (ignored while typing with an input method).
   $('#reply').addEventListener('keydown', (e) => {

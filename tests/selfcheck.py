@@ -1063,6 +1063,7 @@ def check_inbox_basics(tmp: Path) -> None:
     assert msgs[1]["quote_wa_id"] == "OUT1" and msgs[1]["quote_text"] == "Is it still free?"
     assert "\U0001F4F7 Photo" in forwarded[0]
     assert engine.thread(phone)["name"] == "Jane"
+    assert engine.thread(phone)["account_phone"] == "+15550000401"  # shown in the call window
     # Calls: a line in the chat, an alert, then the outcome.
     forwarded.clear()
     events.process([{"type": "call", "account": aid, "phone": phone, "call_id": "C1", "status": "offer", "video": False}])

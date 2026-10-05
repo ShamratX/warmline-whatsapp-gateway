@@ -1251,7 +1251,7 @@ def thread(phone: str, seen: bool = True) -> dict:
     conn = db.connect()
     try:
         chat = conn.execute(
-            "SELECT c.*, a.label account_label, a.conn_state, "
+            "SELECT c.*, a.label account_label, a.phone account_phone, a.conn_state, "
             "(SELECT data FROM leads WHERE phone=c.phone ORDER BY id LIMIT 1) lead_data "
             "FROM conversations c LEFT JOIN accounts a ON a.id=c.account_id WHERE c.phone=?", (phone,)
         ).fetchone()
@@ -1283,7 +1283,7 @@ def thread(phone: str, seen: bool = True) -> dict:
         threading.Thread(target=_send_reads, args=(chat["account_id"], phone, todo, chat["jid"], last, chat["last_in_at"]),
                          daemon=True).start()
     return {"phone": phone, "name": _chat_name(chat["lead_data"], chat["contact_name"]),
-            "account": chat["account_label"], "account_id": chat["account_id"],
+            "account": chat["account_label"], "account_phone": chat["account_phone"], "account_id": chat["account_id"],
             "conn_state": chat["conn_state"], "opted_out": bool(chat["opted_out"]), "messages": msgs,
             "pinned": bool(chat["pinned"]), "muted": bool(chat["muted"]), "archived": bool(chat["archived"]),
             "favourite": bool(chat["favourite"]), "blocked": bool(chat["blocked"]), "labels": labels}
