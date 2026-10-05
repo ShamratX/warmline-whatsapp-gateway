@@ -33,7 +33,8 @@ AGENT_ENDPOINTS = {"index", "static_file", "favicon", "login", "logout", "api_me
                    "api_inbox", "api_inbox_version", "api_thread", "api_reply", "api_reply_media", "api_media",
                    "api_presence", "api_avatar", "api_msg_react", "api_msg_edit", "api_msg_delete",
                    "api_msg_star", "api_forward", "api_chat_action", "api_contact", "api_labels", "api_label_create",
-                   "api_label_delete", "api_chat_labels"}
+                   "api_label_delete", "api_chat_labels", "api_send_place", "api_send_contact", "api_send_poll",
+                   "api_call_link", "api_quick_replies"}
 USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{2,32}$")
 _DUMMY_HASH = generate_password_hash("not-a-real-password", method="pbkdf2:sha256:600000")
 _login_fails: dict[str, list[float]] = {}
@@ -501,7 +502,9 @@ def create_app(cfg: Config) -> Flask:
             quote = {"wa_id": request.form.get("quote_wa_id"), "from_me": request.form.get("quote_from_me") == "1",
                      "text": request.form.get("quote_text", "")}
             return ok(engine.reply_media(cfg, phone, name, mimetype, original, request.form.get("caption", ""),
-                                         voice=request.form.get("voice") == "1", quote=quote))
+                                         voice=request.form.get("voice") == "1", quote=quote,
+                                         sticker=request.form.get("sticker") == "1",
+                                         view_once=request.form.get("view_once") == "1"))
         except Exception:
             dest.unlink(missing_ok=True)
             raise
@@ -527,6 +530,42 @@ def create_app(cfg: Config) -> Flask:
         data = body()
         phones = data.get("phones")
         return ok(engine.forward_message(cfg, int(data.get("message_id") or 0), phones if isinstance(phones, list) else []))
+
+    @app.post("/api/inbox/<path:phone>/location")
+    def api_send_place(phone: str):
+        d = body()
+        return ok(engine.send_place(phone, d.get("lat"), d.get("lng"), str(d.get("name") or ""),
+                                    str(d.get("address") or ""), d.get("quote")))
+
+    @app.post("/api/inbox/<path:phone>/contact")
+    def api_send_contact(phone: str):
+        d = body()
+        return ok(engine.send_contact(phone, str(d.get("name") or ""), str(d.get("number") or ""), d.get("quote")))
+
+    @app.post("/api/inbox/<path:phone>/poll")
+    def api_send_poll(phone: str):
+        d = body()
+        return ok(engine.send_poll(phone, str(d.get("question") or ""), d.get("options") if isinstance(d.get("options"), list) else [],
+                                   bool(d.get("multiple")), d.get("quote")))
+
+    @app.post("/api/inbox/<path:phone>/call-link")
+    def api_call_link(phone: str):
+        return ok(engine.send_call_link(cfg, phone, str(body().get("kind") or "")))
+
+    @app.route("/api/quick-replies", methods=["GET", "POST"])
+    def api_quick_replies():
+        if request.method == "GET":
+            return ok({"items": engine.list_quick_replies()})
+        user = current_user() if auth_on() else {"role": "admin"}
+        if not user or user["role"] != "admin":
+            return fail(msg("inbox_only"), 403)  # ready-made answers are managed by admins
+        d = body()
+        return ok(engine.save_quick_reply(str(d.get("shortcut") or ""), str(d.get("text") or "")))
+
+    @app.delete("/api/quick-replies/<int:rid>")
+    def api_quick_reply_delete(rid: int):
+        engine.delete_quick_reply(rid)
+        return ok()
 
     @app.post("/api/inbox/<path:phone>/action")
     def api_chat_action(phone: str):

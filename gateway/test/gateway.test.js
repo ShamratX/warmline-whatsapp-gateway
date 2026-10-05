@@ -21,6 +21,7 @@ import {
   safeMediaName,
   statusWord,
   typingMs,
+  vcardFor,
   validAccountId,
 } from '../src/util.js'
 
@@ -294,5 +295,33 @@ test('actions: react, edit and delete use the message key of this chat', async (
   await assert.rejects(s.react('bad', 'M1', false, '👍'), (e) => e.status === 400)
   await s.send('+15551234567', 'answer', 0, true, { wa_id: 'M9', from_me: false, text: 'q' })
   assert.equal(sent[3].opts.quoted.key.id, 'M9')
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('extras: location, contact card, poll, call link', async () => {
+  assert.equal(vcardFor('Jane; Doe', '+1 (202) 555-0101'), 'BEGIN:VCARD\nVERSION:3.0\nFN:Jane Doe\nTEL;type=CELL;waid=12025550101:+12025550101\nEND:VCARD')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-x-'))
+  const manager = new SessionManager({ sessionsDir: path.join(dir, 's'), outbox: null, log: { info() {}, warn() {}, error() {} } })
+  const s = manager.get('acc1', true)
+  const sent = []
+  s.state = 'connected'
+  s.sock = {
+    sendMessage: async (jid, content, opts) => { sent.push({ jid, content, opts }); return { key: { id: 'X1' }, message: {} } },
+    createCallLink: async (type) => `tok-${type}`,
+  }
+  await s.sendPlace('+15551234567', { lat: 23.8, lng: 90.4, name: 'Shop', address: '' })
+  assert.deepEqual(sent[0].content.location, { degreesLatitude: 23.8, degreesLongitude: 90.4, name: 'Shop', address: undefined })
+  await assert.rejects(s.sendPlace('+15551234567', { lat: NaN, lng: 1 }), (e) => e.status === 400)
+  await s.sendContact('+15551234567', 'Jane', '+12025550101')
+  assert.equal(sent[1].content.contacts.displayName, 'Jane')
+  assert.match(sent[1].content.contacts.contacts[0].vcard, /TEL;type=CELL;waid=12025550101/)
+  await s.sendPoll('+15551234567', 'Lunch?', ['Pizza', ' Rice ', ''], false)
+  assert.deepEqual(sent[2].content.poll, { name: 'Lunch?', values: ['Pizza', 'Rice'], selectableCount: 1 })
+  await s.sendPoll('+15551234567', 'Many?', ['a', 'b', 'c'], true)
+  assert.equal(sent[3].content.poll.selectableCount, 3)
+  await assert.rejects(s.sendPoll('+15551234567', 'One option', ['only'], false), (e) => e.status === 400)
+  assert.deepEqual(await s.callLink('voice'), { url: 'https://call.whatsapp.com/voice/tok-audio' })
+  assert.deepEqual(await s.callLink('video'), { url: 'https://call.whatsapp.com/video/tok-video' })
+  await assert.rejects(s.callLink('fax'), (e) => e.status === 400)
   fs.rmSync(dir, { recursive: true, force: true })
 })

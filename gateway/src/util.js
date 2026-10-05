@@ -159,6 +159,13 @@ export function quoteOptions(jid, quote) {
   }
 }
 
+// A contact card (vCard 3.0) for a name and a phone number.
+export function vcardFor(name, number) {
+  const clean = (v) => String(v || '').replace(/[\r\n;,\\]+/g, ' ').replace(/\s+/g, ' ').trim()
+  const digits = String(number || '').replace(/\D/g, '')
+  return `BEGIN:VCARD\nVERSION:3.0\nFN:${clean(name)}\nTEL;type=CELL;waid=${digits}:+${digits}\nEND:VCARD`
+}
+
 // A reaction is not a chat message: it belongs to the message it points at.
 // emoji '' = the reaction was taken back.
 export function reactionOf(message) {

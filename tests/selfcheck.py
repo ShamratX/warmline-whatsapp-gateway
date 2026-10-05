@@ -973,7 +973,7 @@ def check_media(tmp: Path) -> None:
     engine.setup(cfg)
     db.utcnow = lambda: ISO
     sent = []
-    gateway.send_media = lambda aid, phone, file, kind, mime, name, caption="", quote=None: sent.append(
+    gateway.send_media = lambda aid, phone, file, kind, mime, name, caption="", quote=None, view_once=False: sent.append(
         (aid, phone, kind, name, caption)) or {"wa_id": f"M{len(sent)}", "at": ISO}
     s1, s2 = engine.create_account("SIM 1"), engine.create_account("SIM 2")
     for acc, ph in ((s1, "+15550000201"), (s2, "+15550000202")):
@@ -1141,7 +1141,7 @@ def check_message_actions(tmp: Path) -> None:
     db.utcnow = lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")
     log = []
     gateway.send = lambda aid, ph, text, typing_ms=None, priority=False, quote=None: log.append(("send", aid, ph, text, quote)) or {"wa_id": f"S{len(log)}"}
-    gateway.send_media = lambda aid, ph, file, kind, mime, name, caption="", quote=None: log.append(("media", aid, ph, file, kind, name, caption)) or {"wa_id": f"S{len(log)}"}
+    gateway.send_media = lambda aid, ph, file, kind, mime, name, caption="", quote=None, view_once=False: log.append(("media", aid, ph, file, kind, name, caption)) or {"wa_id": f"S{len(log)}"}
     gateway.react = lambda aid, ph, wa, me, emoji: log.append(("react", aid, ph, wa, me, emoji)) or {"ok": True}
     gateway.edit = lambda aid, ph, wa, text: log.append(("edit", aid, ph, wa, text)) or {"ok": True}
     gateway.revoke = lambda aid, ph, wa: log.append(("revoke", aid, ph, wa)) or {"ok": True}
@@ -1317,11 +1317,97 @@ def check_chat_list(tmp: Path) -> None:
     assert engine.inbox_version() != v
 
 
+def check_extras(tmp: Path) -> None:
+    """A place, a contact card, a poll, stickers, view-once, call links, quick replies."""
+    import io
+    from ui import create_app
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    db.utcnow = lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")
+    log = []
+    gateway.send = lambda aid, ph, text, typing_ms=None, priority=False, quote=None: log.append(("send", aid, ph, text)) or {"wa_id": f"T{len(log)}"}
+    gateway.send_place = lambda aid, ph, lat, lng, name, address, quote=None: log.append(("place", aid, ph, lat, lng, name, address)) or {"wa_id": f"T{len(log)}"}
+    gateway.send_contact = lambda aid, ph, name, number, quote=None: log.append(("contact", aid, ph, name, number)) or {"wa_id": f"T{len(log)}"}
+    gateway.send_poll = lambda aid, ph, q, opts, multi, quote=None: log.append(("poll", aid, ph, q, opts, multi)) or {"wa_id": f"T{len(log)}"}
+    gateway.call_link = lambda aid, kind: log.append(("link", aid, kind)) or {"url": f"https://call.whatsapp.com/{kind}/tok"}
+    gateway.send_media = lambda aid, ph, file, kind, mime, name, caption="", quote=None, view_once=False: log.append(("media", aid, ph, kind, view_once, caption)) or {"wa_id": f"T{len(log)}"}
+    s1, s2 = engine.create_account("SIM 1"), engine.create_account("SIM 2")
+    for acc, ph in ((s1, "+15550000701"), (s2, "+15550000702")):
+        events.process([{"type": "connection", "account": acc["id"], "state": "connected", "phone": ph}])
+    P = "+12025558801"
+    events.process([{"type": "message", "account": s2["id"], "phone": P, "text": "hi", "wa_id": "E1"}])
+    texts = lambda: [m["text"] for m in engine.thread(P)["messages"] if m["direction"] == "out"]
+    # A place.
+    engine.send_place(P, "23.81", "90.41", "Our shop", "Dhaka")
+    assert log[-1] == ("place", s2["id"], P, 23.81, 90.41, "Our shop", "Dhaka")
+    assert texts()[-1] == "\U0001F4CD Our shop, Dhaka https://maps.google.com/?q=23.81,90.41"
+    for bad in (("95", "0"), ("x", "1"), (None, None)):
+        try:
+            engine.send_place(P, *bad); raise AssertionError(f"bad place accepted: {bad}")
+        except ValueError:
+            pass
+    # A contact card.
+    engine.send_contact(P, "Jane Doe", "+1 202 555 0101")
+    assert log[-1] == ("contact", s2["id"], P, "Jane Doe", "+12025550101")
+    assert texts()[-1] == "\U0001F464 Jane Doe +12025550101"
+    for bad in (("", "+12025550101"), ("Jane", "123")):
+        try:
+            engine.send_contact(P, *bad); raise AssertionError(f"bad contact accepted: {bad}")
+        except ValueError:
+            pass
+    # A poll: duplicates and blanks are dropped; at least two answers.
+    engine.send_poll(P, "Lunch?", ["Pizza", "Rice", "pizza", " ", "Rice"], True)
+    assert log[-1] == ("poll", s2["id"], P, "Lunch?", ["Pizza", "Rice", "pizza"], True)
+    assert texts()[-1] == "\U0001F4CA Lunch?\n\u2022 Pizza\n\u2022 Rice\n\u2022 pizza"
+    try:
+        engine.send_poll(P, "One?", ["only"]); raise AssertionError("one-answer poll accepted")
+    except ValueError:
+        pass
+    # A call link is sent as a normal reply from the owning number.
+    engine.send_call_link(cfg, P, "video")
+    assert log[-2] == ("link", s2["id"], "video") and log[-1] == ("send", s2["id"], P, "\U0001F3A5 Join me on a WhatsApp video call: https://call.whatsapp.com/video/tok")
+    try:
+        engine.send_call_link(cfg, P, "fax"); raise AssertionError("bad call type accepted")
+    except ValueError:
+        pass
+    # A sticker and a view-once photo, through the API.
+    client = create_app(cfg).test_client()
+    H = {"X-Requested-With": "wa"}
+    media = tmp / "uploads" / "media"
+    r = client.post(f"/api/inbox/{P}/media", headers=H, content_type="multipart/form-data",
+                    data={"file": (io.BytesIO(b"RIFFxxxxWEBP"), "s.webp", "image/webp"), "sticker": "1", "caption": "ignored"})
+    assert r.status_code == 200 and log[-1][3] == "sticker" and log[-1][5] == "", (r.get_json(), log[-1])
+    r = client.post(f"/api/inbox/{P}/media", headers=H, content_type="multipart/form-data",
+                    data={"file": (io.BytesIO(b"\x89PNG" + b"0" * 50), "p.png", "image/png"), "view_once": "1", "caption": "look"})
+    assert r.status_code == 200 and log[-1][3] == "image" and log[-1][4] is True and log[-1][5] == "look"
+    r = client.post(f"/api/inbox/{P}/media", headers=H, content_type="multipart/form-data",
+                    data={"file": (io.BytesIO(b"%PDF"), "d.pdf", "application/pdf"), "view_once": "1"})
+    assert log[-1][3] == "document" and log[-1][4] is False  # view-once only means something for photos and videos
+    # An offline number: nothing goes out.
+    db.update_account(s2["id"], {"conn_state": "reconnecting"})
+    before = len(log)
+    for call in (lambda: engine.send_place(P, 1, 1), lambda: engine.send_poll(P, "q", ["a", "b"]), lambda: engine.send_contact(P, "J", "+12025550101")):
+        try:
+            call(); raise AssertionError("sent while the number was offline")
+        except ValueError:
+            pass
+    assert len(log) == before
+    # Quick replies: made by admins, used by everyone; same shortcut again changes the text.
+    assert client.post("/api/quick-replies", json={"shortcut": "/hello", "text": "Hi, how can I help?"}, headers=H).status_code == 200
+    assert client.post("/api/quick-replies", json={"shortcut": "hello", "text": "Hello there!"}, headers=H).status_code == 200
+    items = client.get("/api/quick-replies").get_json()["items"]
+    assert [(i["shortcut"], i["text"]) for i in items] == [("hello", "Hello there!")]
+    for bad in ({"shortcut": "has space", "text": "x"}, {"shortcut": "ok", "text": " "}, {"shortcut": "", "text": "x"}):
+        assert client.post("/api/quick-replies", json=bad, headers=H).status_code == 400
+    assert client.delete(f"/api/quick-replies/{items[0]['id']}", headers=H).status_code == 200
+    assert client.get("/api/quick-replies").get_json()["items"] == []
+
+
 def main() -> None:
     check_rules()
     for fn in (check_engine, check_dry_run, check_worker, check_api, check_zones, check_hold,
                check_proxy, check_team, check_migration, check_message_alerts,
-               check_reply_same_number, check_media, check_reactions, check_inbox_basics, check_message_actions, check_chat_list):
+               check_reply_same_number, check_media, check_reactions, check_inbox_basics, check_message_actions, check_chat_list, check_extras):
         with tempfile.TemporaryDirectory() as tmp:
             fn(Path(tmp))
         print(f"  ok  {fn.__name__}")

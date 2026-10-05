@@ -383,3 +383,11 @@ details.adv[open] > summary { margin-bottom: 10px; }
 .info-fields { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border); display: grid; gap: 2px; }
 .star-list { max-height: 340px; overflow-y: auto; display: grid; gap: 6px; margin: 8px 0; }
 .star-row { text-align: left; background: var(--surface-2); border: 0; border-radius: 10px; padding: 8px 10px; cursor: pointer; color: var(--fg); }
+
+/* Quick replies popup */
+.qr-pop { display: grid; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 6px 20px rgba(0,0,0,.18); overflow: hidden; }
+.qr-pop[hidden] { display: none; }
+.qr-pop button { display: flex; gap: 10px; text-align: left; background: none; border: 0; padding: 8px 12px; cursor: pointer; color: var(--fg); }
+.qr-pop button:hover { background: var(--surface-2); }
+.qr-pop span { color: var(--fg-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attach-menu { max-height: 60vh; overflow-y: auto; }

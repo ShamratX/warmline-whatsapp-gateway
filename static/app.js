@@ -1105,12 +1105,19 @@ async function renderThread(phone) {
     <div class="compose">${th.opted_out ? `<p class="small" style="color:var(--danger);margin:0">${tx('th_opted_out')}</p>`
       : th.blocked ? `<p class="small row" style="color:var(--warn);margin:0">${tx('th_blocked')} <button type="button" class="btn small" id="unblock-btn">${tx('th_unblock')}</button></p>`
       : th.conn_state !== 'connected' ? `<p class="small" style="color:var(--warn);margin:0">${tx('th_not_connected', { account: esc(th.account || t('th_the_account')) })}</p>` : ''}
+      <div class="qr-pop" id="qr-pop" hidden></div>
       <div class="reply-bar" id="reply-bar" hidden></div>
       <div class="attach-preview" id="attach-preview" hidden></div>
       <div class="emoji-panel" id="emoji-panel" hidden>${EMOJI.map((e) => `<button type="button" data-emoji="${e}">${e}</button>`).join('')}</div>
       <div class="attach-menu" id="attach-menu" hidden>
         <button type="button" data-pick="image/*,video/*">${tx('th_photos')}</button>
-        <button type="button" data-pick="*/*">${tx('th_document')}</button></div>
+        <button type="button" data-pick="*/*">${tx('th_document')}</button>
+        <button type="button" data-pick="image/webp" data-sticker="1">${tx('att_sticker')}</button>
+        <button type="button" data-extra="place">${tx('att_location')}</button>
+        <button type="button" data-extra="contact">${tx('att_contact')}</button>
+        <button type="button" data-extra="poll">${tx('att_poll')}</button>
+        <button type="button" data-extra="voice">${tx('att_voice_link')}</button>
+        <button type="button" data-extra="video">${tx('att_video_link')}</button></div>
       <input type="file" id="attach-file" hidden>
       <div class="composer">
         <button type="button" class="icon-btn" id="attach-btn" aria-label="${tx('th_attach')}" title="${tx('th_attach')}" ${canReply ? '' : 'disabled'}>
@@ -1151,6 +1158,7 @@ async function renderThread(phone) {
   let file = null
   let recorder = null
   let replyTo = null // the message the next send answers: { wa_id, from_me, text }
+  let stickerMode = false // the chosen picture is sent as a sticker
   // Like WhatsApp: empty box shows the mic; typing (or a chosen file) shows the send arrow.
   const swap = () => {
     const showSend = Boolean(input.value.trim() || file || recorder)
@@ -1166,8 +1174,9 @@ async function renderThread(phone) {
   const togglePanel = (id) => ['#emoji-panel', '#attach-menu'].forEach((p) => { const el = $(p); el.hidden = p === id ? !el.hidden : true })
   $('#attach-btn').addEventListener('click', () => togglePanel('#attach-menu'))
   $('#emoji-btn').addEventListener('click', () => togglePanel('#emoji-panel'))
-  $$('[data-pick]').forEach((b) => b.addEventListener('click', () => {
+  $$('#attach-menu [data-pick]').forEach((b) => b.addEventListener('click', () => {
     const picker = $('#attach-file')
+    stickerMode = Boolean(b.dataset.sticker)
     picker.accept = b.dataset.pick
     picker.value = ''
     picker.click()
@@ -1180,9 +1189,10 @@ async function renderThread(phone) {
     const url = URL.createObjectURL(file)
     preview.hidden = false
     preview.innerHTML = `${file.type.startsWith('image/') ? `<img src="${url}" alt="">` : file.type.startsWith('video/') ? '<span class="doc-icon">🎬</span>' : '<span class="doc-icon">📄</span>'}
-      <span class="grow small">${esc(file.name)}<br><span class="muted">${tx('th_caption_hint')}</span></span>
+      <span class="grow small">${esc(file.name)}<br><span class="muted">${stickerMode ? '' : tx('th_caption_hint')}</span>
+        ${!stickerMode && (file.type.startsWith('image/') || file.type.startsWith('video/')) ? `<label class="check small"><input type="checkbox" id="view-once"> ${tx('att_view_once')}</label>` : ''}</span>
       <button type="button" class="btn ghost small" id="attach-x" aria-label="${tx('th_remove_file')}">✕</button>`
-    $('#attach-x').addEventListener('click', () => { file = null; preview.hidden = true; preview.innerHTML = ''; swap() })
+    $('#attach-x').addEventListener('click', () => { file = null; stickerMode = false; preview.hidden = true; preview.innerHTML = ''; swap() })
     input.focus()
     swap()
   })
@@ -1255,6 +1265,9 @@ async function renderThread(phone) {
     grow()
     togglePanel(null)
     const sendingFile = file
+    const asSticker = stickerMode
+    const viewOnce = Boolean($('#view-once')?.checked)
+    stickerMode = false
     file = null
     preview.hidden = true
     preview.innerHTML = ''
@@ -1276,6 +1289,8 @@ async function renderThread(phone) {
       form.append('file', sendingFile)
       form.append('caption', text)
       if (voice) form.append('voice', '1')
+      if (asSticker) form.append('sticker', '1')
+      if (viewOnce) form.append('view_once', '1')
       if (answering) { form.append('quote_wa_id', answering.wa_id); form.append('quote_from_me', answering.from_me ? '1' : '0'); form.append('quote_text', answering.text) }
       request = api('POST', `/api/inbox/${encodeURIComponent(phone)}/media`, form, true)
     } else {
@@ -1291,6 +1306,87 @@ async function renderThread(phone) {
       })
   }
   $('#send').addEventListener('click', send)
+
+  // ---- extras: location, contact, poll, call links, quick replies ----
+  const quoteNow = () => (replyTo ? { wa_id: replyTo.wa_id, from_me: replyTo.from_me, text: replyTo.text } : undefined)
+  const sendExtra = async (button, path, payload, close) => {
+    const body = { ...payload, quote: quoteNow() }
+    if (await act(button, () => api('POST', `/api/inbox/${encodeURIComponent(phone)}/${path}`, body))) {
+      replyTo = null
+      close?.()
+      refreshChat()
+      return true
+    }
+    return false
+  }
+  $$('#attach-menu [data-extra]').forEach((b) => b.addEventListener('click', async () => {
+    togglePanel(null)
+    const kind = b.dataset.extra
+    if (kind === 'voice' || kind === 'video') {
+      if (await sendExtra(b, 'call-link', { kind })) toast(t('call_link_sent'))
+    } else if (kind === 'place') {
+      modal(`<h2>${tx('loc_title')}</h2><div class="stack">
+        <button type="button" class="btn small" id="loc-mine">${tx('loc_mine')}</button>
+        <div class="form-grid"><label class="f">${tx('loc_lat')}<input type="text" id="loc-lat" inputmode="decimal" placeholder="23.8103"></label>
+          <label class="f">${tx('loc_lng')}<input type="text" id="loc-lng" inputmode="decimal" placeholder="90.4125"></label></div>
+        <label class="f">${tx('loc_name')}<input type="text" id="loc-name" maxlength="100"></label>
+        <label class="f">${tx('loc_address')}<input type="text" id="loc-address" maxlength="200"></label></div>
+        <div class="actions"><button class="btn" data-close>${tx('btn_cancel')}</button><button class="btn primary" id="loc-send">${tx('loc_send')}</button></div>`,
+      (el, close) => {
+        $('#loc-mine', el).addEventListener('click', () => {
+          navigator.geolocation?.getCurrentPosition(
+            (pos) => { $('#loc-lat', el).value = pos.coords.latitude.toFixed(6); $('#loc-lng', el).value = pos.coords.longitude.toFixed(6) },
+            () => toast(t('loc_denied'), true))
+          if (!navigator.geolocation) toast(t('loc_denied'), true)
+        })
+        $('#loc-send', el).addEventListener('click', (e) => sendExtra(e.target, 'location', {
+          lat: $('#loc-lat', el).value.trim().replace(',', '.'), lng: $('#loc-lng', el).value.trim().replace(',', '.'),
+          name: $('#loc-name', el).value, address: $('#loc-address', el).value,
+        }, close))
+      })
+    } else if (kind === 'contact') {
+      modal(`<h2>${tx('contact_title')}</h2><div class="stack">
+        <label class="f">${tx('contact_name')}<input type="text" id="ct-name" maxlength="60"></label>
+        <label class="f">${tx('contact_number')}<input type="tel" id="ct-number" placeholder="+8801712345678"></label></div>
+        <div class="actions"><button class="btn" data-close>${tx('btn_cancel')}</button><button class="btn primary" id="ct-send">${tx('contact_send')}</button></div>`,
+      (el, close) => $('#ct-send', el).addEventListener('click', (e) => sendExtra(e.target, 'contact', { name: $('#ct-name', el).value, number: $('#ct-number', el).value }, close)))
+    } else if (kind === 'poll') {
+      modal(`<h2>${tx('poll_title')}</h2><div class="stack">
+        <label class="f">${tx('poll_question')}<input type="text" id="pl-q" maxlength="255"></label>
+        <div id="pl-options" class="stack"></div>
+        <button type="button" class="btn small" id="pl-add">${tx('poll_add')}</button>
+        <label class="check"><input type="checkbox" id="pl-multi"> ${tx('poll_multiple')}</label></div>
+        <div class="actions"><button class="btn" data-close>${tx('btn_cancel')}</button><button class="btn primary" id="pl-send">${tx('poll_send')}</button></div>`,
+      (el, close) => {
+        const box = $('#pl-options', el)
+        const addOption = () => {
+          if (box.children.length >= 12) return
+          box.insertAdjacentHTML('beforeend', `<input type="text" maxlength="100" placeholder="${esc(t('poll_option', { n: box.children.length + 1 }))}">`)
+        }
+        addOption(); addOption()
+        $('#pl-add', el).addEventListener('click', addOption)
+        $('#pl-send', el).addEventListener('click', (e) => sendExtra(e.target, 'poll', {
+          question: $('#pl-q', el).value, options: $$('input', box).map((i) => i.value), multiple: $('#pl-multi', el).checked,
+        }, close))
+      })
+    }
+  }))
+  // "/" in the reply box lists your ready-made answers
+  let quick = []
+  api('GET', '/api/quick-replies').then((r) => { quick = r.items }).catch(() => {})
+  const qrPop = $('#qr-pop')
+  input.addEventListener('input', () => {
+    const typed = /^\/([A-Za-z0-9_-]*)$/.exec(input.value)
+    const list = typed ? quick.filter((i) => i.shortcut.toLowerCase().startsWith(typed[1].toLowerCase())).slice(0, 6) : []
+    qrPop.hidden = !list.length
+    qrPop.innerHTML = list.map((i) => `<button type="button" data-qr="${i.id}"><b>/${esc(i.shortcut)}</b><span>${esc(i.text)}</span></button>`).join('')
+    $$('[data-qr]', qrPop).forEach((b) => b.addEventListener('click', () => {
+      input.value = quick.find((i) => String(i.id) === b.dataset.qr).text
+      qrPop.hidden = true
+      grow()
+      input.focus()
+    }))
+  })
 
   // ---- reply bar and the menu on every message ----
   const byId = new Map(th.messages.map((m) => [String(m.id), m]))
@@ -1424,7 +1520,11 @@ async function renderThread(phone) {
   $('#unblock-btn')?.addEventListener('click', () => runChatAction(phone, 'unblock', { name: th.name || th.phone }))
   // Like WhatsApp: Enter sends, Shift+Enter adds a new line (ignored while typing with an input method).
   $('#reply').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send() }
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault()
+      if (!$('#qr-pop').hidden) $('#qr-pop button')?.click() // a shortcut is being typed: Enter picks the first match
+      else send()
+    }
   })
   refreshFoot()
 }
@@ -1545,6 +1645,7 @@ async function renderSettings() {
         <div class="row" style="margin-top:12px"><button class="btn" id="backup">${th('set_backup_now')}</button></div></div>
     </div>
     <div class="card" id="team"><h2>${th('team_title')}</h2><p class="small muted">${th('set_loading')}</p></div>
+    <div class="card" id="qrep"><h2>${th('qrep_title')}</h2><p class="small muted">${th('set_loading')}</p></div>
     <div class="card"><h2>${th('set_mode')}</h2><p class="small muted">${th('set_mode_now')} <b>${s.dry_run ? th('set_mode_test') : th('set_mode_live')}</b>${s.enabled ? '' : ` · <b>${th('set_mode_disabled')}</b>`}.
       ${th('set_mode_change')}</p></div>`
 
@@ -1572,6 +1673,24 @@ async function renderSettings() {
   $('#test-alerts').addEventListener('click', (e) => act(e.target, () => api('POST', '/api/settings/alerts/test', {}), t('set_test_sent')))
   $('#backup').addEventListener('click', async (e) => { if (await act(e.target, () => api('POST', '/api/backups', {}), t('set_backup_done'))) renderSettings() })
   renderTeam()
+  renderQuickReplies()
+}
+
+async function renderQuickReplies() {
+  const box = $('#qrep')
+  const { items } = await api('GET', '/api/quick-replies')
+  box.innerHTML = `<h2>${th('qrep_title')}</h2><p class="small muted">${th('qrep_text')}</p>
+    ${items.length ? `<div class="tw"><table><tbody>${items.map((i) => `<tr><td class="mono nowrap">/${esc(i.shortcut)}</td><td>${esc(i.text)}</td>
+      <td class="nowrap"><button type="button" class="btn small ghost" data-qdel="${i.id}">${th('btn_delete')}</button></td></tr>`).join('')}</tbody></table></div>` : `<p class="small muted">${th('qrep_none')}</p>`}
+    <div class="form-grid" style="margin-top:10px"><label class="f">${th('qrep_shortcut')}<input type="text" id="qr-short" maxlength="20" autocomplete="off"></label>
+      <label class="f">${th('qrep_message')}<textarea id="qr-text" rows="2"></textarea></label></div>
+    <div class="row" style="margin-top:10px"><button type="button" class="btn primary" id="qr-save">${th('qrep_save')}</button></div>`
+  $('#qr-save', box).addEventListener('click', async (e) => {
+    if (await act(e.target, () => api('POST', '/api/quick-replies', { shortcut: $('#qr-short', box).value, text: $('#qr-text', box).value }), t('qrep_saved'))) renderQuickReplies()
+  })
+  $$('[data-qdel]', box).forEach((b) => b.addEventListener('click', async () => {
+    if (await act(b, () => api('DELETE', `/api/quick-replies/${b.dataset.qdel}`), t('qrep_deleted'))) renderQuickReplies()
+  }))
 }
 
 async function renderTeam() {

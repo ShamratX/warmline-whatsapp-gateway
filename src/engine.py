@@ -1426,9 +1426,11 @@ def reply(cfg: Config, phone: str, text: str, quote: dict | None = None) -> dict
 MEDIA_MAX_BYTES = 16 * 1024 * 1024  # WhatsApp's limit for photos and videos
 
 
-def media_kind(mimetype: str, voice: bool = False) -> str:
+def media_kind(mimetype: str, voice: bool = False, sticker: bool = False) -> str:
     if voice:
         return "voice"  # recorded in the dashboard: sent as a WhatsApp voice note
+    if sticker:
+        return "sticker"  # a .webp picture sent as a WhatsApp sticker
     if mimetype.startswith("image/") and mimetype != "image/svg+xml":
         return "image"
     if mimetype.startswith("video/"):
@@ -1439,7 +1441,8 @@ def media_kind(mimetype: str, voice: bool = False) -> str:
 
 
 def reply_media(cfg: Config, phone: str, file_name: str, mimetype: str, original: str, caption: str = "",
-                voice: bool = False, quote: dict | None = None) -> dict:
+                voice: bool = False, quote: dict | None = None, sticker: bool = False,
+                view_once: bool = False) -> dict:
     """Send a photo / video / document to someone who wrote first.
 
     Same LOCKED RULE as reply(): it goes from the number that owns the chat, never
@@ -1460,12 +1463,13 @@ def reply_media(cfg: Config, phone: str, file_name: str, mimetype: str, original
         raise ValueError(msg("reply_no_owner"))
     if account["conn_state"] != "connected":
         raise ValueError(msg("reply_not_connected", label=account["label"]))
-    kind = media_kind(mimetype, voice)
-    if kind == "voice":
-        caption = ""  # voice notes have no caption on WhatsApp
+    kind = media_kind(mimetype, voice, sticker)
+    if kind in ("voice", "sticker"):
+        caption = ""  # voice notes and stickers have no caption on WhatsApp
     try:
         quote = clean_quote(quote)
-        result = gateway.send_media(account["id"], phone, file_name, kind, mimetype, original, caption, quote)
+        result = gateway.send_media(account["id"], phone, file_name, kind, mimetype, original, caption, quote,
+                                    view_once=view_once and kind in ("image", "video"))
     except gateway.GatewayError as exc:
         raise ValueError(msg("not_sent", error=exc)) from None
     now = db.utcnow()
@@ -1636,6 +1640,120 @@ def forward_message(cfg: Config, message_id: int, phones: list[str]) -> dict:
             failed.append({"phone": phone, "error": str(exc)})
     db.audit("message_forwarded", msg("audit_forwarded", what=(row["text"] or row["media"])[:60], n=sent))
     return {"ok": True, "sent": sent, "failed": failed}
+
+
+# --- extras: a place, a contact card, a poll, a call link, ready-made answers ----------
+# Like every send from the Inbox they go out from the number that owns the chat.
+
+def _store_out(phone: str, account: dict, text: str, wa_id: str | None, quote: dict | None = None) -> None:
+    now = db.utcnow()
+    conn = db.connect()
+    try:
+        conn.execute(
+            "INSERT INTO messages (phone, account_id, direction, kind, text, wa_id, status, at, quote_wa_id, quote_text) "
+            "VALUES (?, ?, 'out', 'dashboard', ?, ?, 'pending', ?, ?, ?)",
+            (phone, account["id"], text, wa_id, now, quote["wa_id"] if quote else None, quote["text"] if quote else None))
+        conn.execute("UPDATE conversations SET last_out_at=?, last_manual_at=?, last_text=COALESCE(last_text, ''), unread=0 "
+                     "WHERE phone=?", (now, now, phone))
+    finally:
+        conn.close()
+    db.audit("inbox_reply", text[:80], account_id=account["id"], phone=phone)
+
+
+def send_place(phone: str, lat, lng, name: str = "", address: str = "", quote: dict | None = None) -> dict:
+    try:
+        lat, lng = float(lat), float(lng)
+    except (TypeError, ValueError):
+        raise ValueError(msg("place_bad")) from None
+    if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+        raise ValueError(msg("place_bad"))
+    account, quote = _chat_account(phone), clean_quote(quote)
+    name, address = (name or "").strip()[:100], (address or "").strip()[:200]
+    try:
+        result = gateway.send_place(account["id"], phone, lat, lng, name, address, quote)
+    except gateway.GatewayError as exc:
+        raise ValueError(msg("not_sent", error=exc)) from None
+    where = ", ".join(x for x in (name, address) if x)
+    _store_out(phone, account, "📍 " + " ".join(x for x in (where, f"https://maps.google.com/?q={lat},{lng}") if x),
+               result.get("wa_id"), quote)
+    return {"ok": True}
+
+
+def send_contact(phone: str, name: str, number: str, quote: dict | None = None) -> dict:
+    name = (name or "").strip()[:60]
+    number = normalize_phone(number or "")
+    if not name:
+        raise ValueError(msg("contact_bad_name"))
+    if not valid_phone(number):
+        raise ValueError(msg("contact_bad_number"))
+    account, quote = _chat_account(phone), clean_quote(quote)
+    try:
+        result = gateway.send_contact(account["id"], phone, name, number, quote)
+    except gateway.GatewayError as exc:
+        raise ValueError(msg("not_sent", error=exc)) from None
+    _store_out(phone, account, f"👤 {name} {number}", result.get("wa_id"), quote)
+    return {"ok": True}
+
+
+def send_poll(phone: str, question: str, options: list, multiple: bool = False, quote: dict | None = None) -> dict:
+    question = (question or "").strip()[:255]
+    answers = list(dict.fromkeys(str(o).strip()[:100] for o in (options or []) if str(o).strip()))
+    if not question or not 2 <= len(answers) <= 12:
+        raise ValueError(msg("poll_bad"))
+    account, quote = _chat_account(phone), clean_quote(quote)
+    try:
+        result = gateway.send_poll(account["id"], phone, question, answers, bool(multiple), quote)
+    except gateway.GatewayError as exc:
+        raise ValueError(msg("not_sent", error=exc)) from None
+    _store_out(phone, account, f"📊 {question}\n" + "\n".join(f"• {a}" for a in answers), result.get("wa_id"), quote)
+    return {"ok": True}
+
+
+def send_call_link(cfg: Config, phone: str, kind: str) -> dict:
+    """Make a WhatsApp call link and send it in the chat; the call itself happens in the WhatsApp app."""
+    if kind not in ("voice", "video"):
+        raise ValueError(msg("call_link_kind"))
+    account = _chat_account(phone)
+    try:
+        url = gateway.call_link(account["id"], kind)["url"]
+    except gateway.GatewayError as exc:
+        raise ValueError(msg("not_sent", error=exc)) from None
+    return reply(cfg, phone, msg(f"call_link_{kind}", url=url))
+
+
+def list_quick_replies() -> list[dict]:
+    conn = db.connect()
+    try:
+        return [dict(r) for r in conn.execute("SELECT id, shortcut, text FROM quick_replies ORDER BY shortcut")]
+    finally:
+        conn.close()
+
+
+def save_quick_reply(shortcut: str, text: str) -> dict:
+    shortcut = (shortcut or "").strip().lstrip("/")
+    text = (text or "").strip()[:1000]
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,20}", shortcut):
+        raise ValueError(msg("qr_shortcut_rule"))
+    if not text:
+        raise ValueError(msg("qr_text_required"))
+    conn = db.connect()
+    try:
+        row = conn.execute("SELECT id FROM quick_replies WHERE shortcut=?", (shortcut,)).fetchone()
+        if row:  # same shortcut again: change its text
+            conn.execute("UPDATE quick_replies SET text=? WHERE id=?", (text, row["id"]))
+            return {"id": row["id"], "shortcut": shortcut, "text": text}
+        cur = conn.execute("INSERT INTO quick_replies (shortcut, text) VALUES (?, ?)", (shortcut, text))
+        return {"id": int(cur.lastrowid), "shortcut": shortcut, "text": text}
+    finally:
+        conn.close()
+
+
+def delete_quick_reply(reply_id: int) -> None:
+    conn = db.connect()
+    try:
+        conn.execute("DELETE FROM quick_replies WHERE id=?", (reply_id,))
+    finally:
+        conn.close()
 
 
 # --- reports -------------------------------------------------------------------

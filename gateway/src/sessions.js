@@ -29,6 +29,7 @@ import {
   parseProxy,
   phoneToJid,
   quoteOptions,
+  vcardFor,
   quotedOf,
   reactionOf,
   safeMediaName,
@@ -443,7 +444,7 @@ class Session {
   }
 
   // Photo / video / document from the dashboard's media folder (never any other path).
-  async sendMedia({ phone, file, kind, mimetype, filename, caption, quote = null }) {
+  async sendMedia({ phone, file, kind, mimetype, filename, caption, quote = null, viewOnce = false }) {
     if (this.state !== 'connected' || !this.sock) throw httpError(409, `account is ${this.state}`)
     const jid = phoneToJid(phone)
     if (!jid) throw httpError(400, 'invalid phone')
@@ -458,10 +459,52 @@ class Session {
       content = { audio: fs.readFileSync(ogg), mimetype: 'audio/ogg; codecs=opus', ptt: true }
       fs.rmSync(ogg, { force: true })
     } else if (kind === 'audio') content = { audio: fs.readFileSync(full), mimetype: mimetype || 'audio/mpeg' }
-    else if (kind === 'image') content = { image: fs.readFileSync(full), caption: text, mimetype }
-    else if (kind === 'video') content = { video: fs.readFileSync(full), caption: text, mimetype }
+    else if (kind === 'sticker') content = { sticker: fs.readFileSync(full), mimetype: 'image/webp' }
+    else if (kind === 'image') content = { image: fs.readFileSync(full), caption: text, mimetype, viewOnce: Boolean(viewOnce) }
+    else if (kind === 'video') content = { video: fs.readFileSync(full), caption: text, mimetype, viewOnce: Boolean(viewOnce) }
     else content = { document: fs.readFileSync(full), mimetype: mimetype || 'application/octet-stream', fileName: filename || 'file', caption: text }
     const msg = await this.sock.sendMessage(jid, content, quoteOptions(jid, quote))
+    const id = msg?.key?.id
+    if (!id) throw httpError(502, 'WhatsApp returned no message id')
+    this.remember(id, msg.message)
+    return { wa_id: id, at: new Date().toISOString() }
+  }
+
+  async sendPlace(phone, { lat, lng, name, address }, quote = null) {
+    const sock = this.needLive()
+    const jid = phoneToJid(phone)
+    if (!jid || !Number.isFinite(lat) || !Number.isFinite(lng)) throw httpError(400, 'invalid location')
+    const msg = await sock.sendMessage(jid, { location: { degreesLatitude: lat, degreesLongitude: lng, name: name || undefined, address: address || undefined } }, quoteOptions(jid, quote))
+    return this.sentResult(msg)
+  }
+
+  async sendContact(phone, name, number, quote = null) {
+    const sock = this.needLive()
+    const jid = phoneToJid(phone)
+    if (!jid || !String(name || '').trim() || !phoneToJid(number)) throw httpError(400, 'invalid contact')
+    const msg = await sock.sendMessage(jid, { contacts: { displayName: String(name).trim().slice(0, 60), contacts: [{ vcard: vcardFor(name, number) }] } }, quoteOptions(jid, quote))
+    return this.sentResult(msg)
+  }
+
+  async sendPoll(phone, question, options, multiple, quote = null) {
+    const sock = this.needLive()
+    const jid = phoneToJid(phone)
+    const values = Array.isArray(options) ? options.map((o) => String(o).trim()).filter(Boolean) : []
+    if (!jid || !String(question || '').trim() || values.length < 2 || values.length > 12) throw httpError(400, 'invalid poll')
+    const msg = await sock.sendMessage(jid, { poll: { name: String(question).trim().slice(0, 255), values, selectableCount: multiple ? values.length : 1 } }, quoteOptions(jid, quote))
+    return this.sentResult(msg)
+  }
+
+  // A link to a WhatsApp voice or video call: the call itself happens in the WhatsApp app.
+  async callLink(kind) {
+    const sock = this.needLive()
+    if (kind !== 'voice' && kind !== 'video') throw httpError(400, 'invalid call type')
+    const token = await sock.createCallLink(kind === 'voice' ? 'audio' : 'video')
+    if (!token) throw httpError(502, 'WhatsApp did not make a call link')
+    return { url: `https://call.whatsapp.com/${kind}/${token}` }
+  }
+
+  sentResult(msg) {
     const id = msg?.key?.id
     if (!id) throw httpError(502, 'WhatsApp returned no message id')
     this.remember(id, msg.message)

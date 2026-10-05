@@ -23,6 +23,18 @@ WhatsApp Business accounts (your SIMs, linked once by QR)
 
 `wa.py start` runs both parts and restarts the gateway if it stops.
 
+## Inbox (like WhatsApp Web)
+
+Every direct chat your numbers receive, leads and others. You answer from the number that owns the chat.
+
+- **Ticks:** clock (sending), one grey tick (sent), two grey (delivered), two blue (read). Opening a chat shows blue ticks to the person (switch off in Settings).
+- **Receiving:** photos, videos, voice notes, documents and stickers are shown in the chat; profile pictures; typing, online and last seen.
+- **Per message:** react, reply, copy, forward, star, edit (15 minutes), delete for me or for everyone; search inside a chat. A reaction from them shows as a badge on the message.
+- **Chat list:** filters (All, Unread, Favourites, Leads, Archived, your own lists), pin, mute, archive, mark unread, clear and delete chat, contact info with About, block.
+- **Sending:** text with *bold* _italic_ ~strike~, emojis, photos, videos, documents, voice notes, stickers, view-once photos, a location, a contact card, a poll, a WhatsApp call link, and ready-made answers (type `/shortcut`).
+- **Calls cannot be made or answered here.** The WhatsApp library has no call support. A call you miss appears as a line in the chat (and an alert); answer it on the phone. The call link is only a link: the call happens in the WhatsApp app.
+- Not built: Status, Channels, Communities, group chats. Poll votes are not shown.
+
 ## 1. Install (once)
 
 Needs **git**, **Python 3.9+** and **Node.js 20+**. Set the computer to never sleep.

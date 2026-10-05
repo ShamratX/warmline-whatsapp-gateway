@@ -72,11 +72,33 @@ def relink(account_id: str, proxy: str | None = None) -> dict:
 
 
 def send_media(account_id: str, phone: str, file: str, kind: str, mimetype: str, filename: str,
-               caption: str = "", quote: dict | None = None) -> dict:
+               caption: str = "", quote: dict | None = None, view_once: bool = False) -> dict:
     """Send a file that sits in uploads/media (by name). Returns {"wa_id", "at"}."""
     return _call("POST", f"/accounts/{account_id}/send-media",
                  {"to": phone, "file": file, "kind": kind, "mimetype": mimetype, "filename": filename,
-                  "caption": caption, "quote": quote}, timeout=120)
+                  "caption": caption, "quote": quote, "view_once": view_once}, timeout=120)
+
+
+def send_place(account_id: str, phone: str, lat: float, lng: float, name: str, address: str,
+               quote: dict | None = None) -> dict:
+    return _call("POST", f"/accounts/{account_id}/send-place",
+                 {"to": phone, "lat": lat, "lng": lng, "name": name, "address": address, "quote": quote}, timeout=30)
+
+
+def send_contact(account_id: str, phone: str, name: str, number: str, quote: dict | None = None) -> dict:
+    return _call("POST", f"/accounts/{account_id}/send-contact",
+                 {"to": phone, "name": name, "number": number, "quote": quote}, timeout=30)
+
+
+def send_poll(account_id: str, phone: str, question: str, options: list[str], multiple: bool,
+              quote: dict | None = None) -> dict:
+    return _call("POST", f"/accounts/{account_id}/send-poll",
+                 {"to": phone, "question": question, "options": options, "multiple": multiple, "quote": quote}, timeout=30)
+
+
+def call_link(account_id: str, kind: str) -> dict:
+    """A link to a WhatsApp voice / video call (the call itself happens in the WhatsApp app)."""
+    return _call("POST", f"/accounts/{account_id}/call-link", {"kind": kind}, timeout=30)
 
 
 def react(account_id: str, phone: str, wa_id: str, from_me: bool, emoji: str) -> dict:

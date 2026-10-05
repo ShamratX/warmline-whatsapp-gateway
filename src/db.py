@@ -139,6 +139,13 @@ CREATE TABLE IF NOT EXISTS labels (
   color TEXT NOT NULL DEFAULT '#25d366'
 );
 
+-- Ready-made answers: type /shortcut in the reply box.
+CREATE TABLE IF NOT EXISTS quick_replies (
+  id       INTEGER PRIMARY KEY,
+  shortcut TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  text     TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS chat_labels (
   phone    TEXT NOT NULL,
   label_id INTEGER NOT NULL,

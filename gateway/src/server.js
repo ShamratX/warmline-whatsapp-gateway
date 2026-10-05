@@ -68,7 +68,12 @@ export function createServer({ manager, token, version }) {
     ['POST', /^\/accounts\/([^/]+)\/send-media$/, async (m, body) => manager.get(m[1]).sendMedia({
       phone: body.to, file: body.file, kind: body.kind, mimetype: body.mimetype, filename: body.filename,
       caption: typeof body.caption === 'string' ? body.caption.slice(0, MAX_TEXT) : '', quote: body.quote,
+      viewOnce: body.view_once === true,
     })],
+    ['POST', /^\/accounts\/([^/]+)\/send-place$/, async (m, body) => manager.get(m[1]).sendPlace(body.to, { lat: Number(body.lat), lng: Number(body.lng), name: String(body.name || '').slice(0, 100), address: String(body.address || '').slice(0, 200) }, body.quote)],
+    ['POST', /^\/accounts\/([^/]+)\/send-contact$/, async (m, body) => manager.get(m[1]).sendContact(body.to, body.name, body.number, body.quote)],
+    ['POST', /^\/accounts\/([^/]+)\/send-poll$/, async (m, body) => manager.get(m[1]).sendPoll(body.to, body.question, body.options, body.multiple === true, body.quote)],
+    ['POST', /^\/accounts\/([^/]+)\/call-link$/, async (m, body) => manager.get(m[1]).callLink(body.kind)],
     ['POST', /^\/accounts\/([^/]+)\/react$/, async (m, body) => manager.get(m[1]).react(body.phone, body.wa_id, body.from_me, body.emoji)],
     ['POST', /^\/accounts\/([^/]+)\/edit$/, async (m, body) => manager.get(m[1]).edit(body.phone, body.wa_id, body.text)],
     ['POST', /^\/accounts\/([^/]+)\/delete$/, async (m, body) => manager.get(m[1]).revoke(body.phone, body.wa_id)],
