@@ -440,7 +440,7 @@ def next_item(account: dict, ctx: dict, reasons: Counter | None = None) -> dict 
                     continue
                 lead = {**dict(lead), "first_at": first["sent_at"], "last_step": last_step}
                 chat = conn.execute("SELECT * FROM conversations WHERE phone=?", (lead["phone"],)).fetchone()
-                if chat and (chat["opted_out"] or (chat["last_in_at"] or "") >= lead["first_at"]
+                if chat and (chat["opted_out"] or chat["blocked"] or (chat["last_in_at"] or "") >= lead["first_at"]
                              or (chat["last_manual_at"] or "") >= lead["first_at"]):
                     continue  # replied or a person took over: never follow up again
                 if not _followup_allowed(campaign):
@@ -1005,37 +1005,222 @@ def accounts_view() -> list[dict]:
 
 # --- inbox ---------------------------------------------------------------------
 
-def conversations(only_unread: bool = False, search: str = "", leads_only: bool = False) -> list[dict]:
+def conversations(only_unread: bool = False, search: str = "", leads_only: bool = False, view: str = "chats",
+                  label_id: int | None = None, favourites: bool = False) -> list[dict]:
+    """The chat list. view: "chats" (main list) or "archived". Pinned chats first, then the latest activity."""
     conn = db.connect()
     try:
         sql = (
             "SELECT c.*, a.label account_label, "
+            "MAX(COALESCE(c.last_in_at, ''), COALESCE(c.last_out_at, '')) last_at, "
             "(SELECT data FROM leads WHERE phone=c.phone ORDER BY id LIMIT 1) lead_data, "
             "(SELECT name FROM campaigns WHERE id=(SELECT campaign_id FROM leads WHERE phone=c.phone "
             " ORDER BY id LIMIT 1)) campaign "
-            "FROM conversations c LEFT JOIN accounts a ON a.id=c.account_id WHERE c.last_in_at IS NOT NULL"
+            "FROM conversations c LEFT JOIN accounts a ON a.id=c.account_id "
+            "WHERE c.last_in_at IS NOT NULL AND c.hidden=0"
         )
         params: list = []
+        if not search:  # a search also looks inside the archive
+            sql += " AND c.archived=1" if view == "archived" else " AND c.archived=0"
         if only_unread:
             sql += " AND c.unread > 0"
+        if favourites:
+            sql += " AND c.favourite=1"
         if leads_only:
             sql += " AND EXISTS (SELECT 1 FROM leads WHERE phone=c.phone)"
+        if label_id:
+            sql += " AND EXISTS (SELECT 1 FROM chat_labels cl WHERE cl.phone=c.phone AND cl.label_id=?)"
+            params.append(int(label_id))
         if search:
-            sql += " AND (c.phone LIKE ? OR c.last_text LIKE ? OR c.contact_name LIKE ?)"
-            params += [f"%{search}%", f"%{search}%", f"%{search}%"]
-        rows = conn.execute(sql + " ORDER BY c.last_in_at DESC LIMIT 300", params).fetchall()
+            sql += (" AND (c.phone LIKE ? OR c.last_text LIKE ? OR c.contact_name LIKE ? OR EXISTS "
+                    "(SELECT 1 FROM messages m WHERE m.phone=c.phone AND m.deleted=0 AND m.text LIKE ?))")
+            params += [f"%{search}%"] * 4
+        rows = conn.execute(sql + " ORDER BY c.pinned DESC, last_at DESC LIMIT 300", params).fetchall()
+        labels: dict[str, list] = {}
+        if rows:
+            marks = ",".join("?" * len(rows))
+            for r in conn.execute(
+                f"SELECT cl.phone, l.id, l.name, l.color FROM chat_labels cl JOIN labels l ON l.id=cl.label_id "
+                f"WHERE cl.phone IN ({marks}) ORDER BY l.name", [r["phone"] for r in rows]):
+                labels.setdefault(r["phone"], []).append({"id": r["id"], "name": r["name"], "color": r["color"]})
     finally:
         conn.close()
-    out = []
-    for r in rows:
-        out.append({
-            "phone": r["phone"], "account_id": r["account_id"], "account": r["account_label"],
-            "name": _chat_name(r["lead_data"], r["contact_name"]),
-            "lead": r["lead_data"] is not None,
-            "campaign": r["campaign"], "last_in_at": r["last_in_at"], "last_text": r["last_text"],
-            "unread": r["unread"], "opted_out": bool(r["opted_out"]),
-        })
-    return out
+    return [{
+        "phone": r["phone"], "account_id": r["account_id"], "account": r["account_label"],
+        "name": _chat_name(r["lead_data"], r["contact_name"]),
+        "lead": r["lead_data"] is not None,
+        "campaign": r["campaign"], "last_in_at": r["last_in_at"], "last_at": r["last_at"], "last_text": r["last_text"],
+        "unread": r["unread"], "opted_out": bool(r["opted_out"]),
+        "pinned": bool(r["pinned"]), "muted": bool(r["muted"]), "archived": bool(r["archived"]),
+        "favourite": bool(r["favourite"]), "blocked": bool(r["blocked"]), "labels": labels.get(r["phone"], []),
+    } for r in rows]
+
+
+# --- chat actions: pin, mute, archive, favourite, mark unread, clear, delete, block, lists --------
+
+CHAT_FLAGS = {
+    "pin": ("pinned", 1), "unpin": ("pinned", 0), "mute": ("muted", 1), "unmute": ("muted", 0),
+    "archive": ("archived", 1), "unarchive": ("archived", 0),
+    "favourite": ("favourite", 1), "unfavourite": ("favourite", 0),
+}
+
+
+def _chat_row(phone: str):
+    conn = db.connect()
+    try:
+        chat = conn.execute("SELECT * FROM conversations WHERE phone=?", (phone,)).fetchone()
+    finally:
+        conn.close()
+    if chat is None:
+        raise ValueError(msg("chat_not_found"))
+    return chat
+
+
+def _drop_unused_files(conn, files: list[str]) -> None:
+    """Delete saved files that no message uses any more (a forwarded file is shared between chats)."""
+    if not _cfg:
+        return
+    for name in {f for f in files if f}:
+        if not conn.execute("SELECT 1 FROM messages WHERE media=? LIMIT 1", (name,)).fetchone():
+            (_cfg.uploads_dir / "media" / name).unlink(missing_ok=True)
+
+
+def _clear_messages(conn, phone: str) -> None:
+    files = [r["media"] for r in conn.execute("SELECT media FROM messages WHERE phone=? AND media IS NOT NULL", (phone,))]
+    conn.execute("DELETE FROM messages WHERE phone=?", (phone,))
+    conn.execute("UPDATE conversations SET last_text='', unread=0 WHERE phone=?", (phone,))
+    _drop_unused_files(conn, files)
+
+
+def chat_action(phone: str, action: str) -> dict:
+    """What a person does to a whole chat. Clear and delete keep the chat's owner and "said stop"."""
+    chat = _chat_row(phone)
+    conn = db.connect()
+    try:
+        if action in CHAT_FLAGS:
+            column, value = CHAT_FLAGS[action]
+            conn.execute(f"UPDATE conversations SET {column}=? WHERE phone=?", (value, phone))
+        elif action == "unread":
+            conn.execute("UPDATE conversations SET unread=MAX(unread, 1) WHERE phone=?", (phone,))
+        elif action == "clear":
+            _clear_messages(conn, phone)
+        elif action == "delete":  # gone from the list until they write again
+            _clear_messages(conn, phone)
+            conn.execute("UPDATE conversations SET hidden=1 WHERE phone=?", (phone,))
+        elif action in ("block", "unblock"):
+            account = _chat_account_any(chat)
+            try:
+                gateway.block(account["id"], phone, action == "block")
+            except gateway.GatewayError as exc:
+                raise ValueError(msg("not_sent", error=exc)) from None
+            conn.execute("UPDATE conversations SET blocked=? WHERE phone=?", (1 if action == "block" else 0, phone))
+        else:
+            raise ValueError(msg("chat_action_unknown"))
+    finally:
+        conn.close()
+    if action in ("clear", "delete", "block", "unblock"):  # pin, mute, archive... are not worth a log line
+        db.audit("chat_" + action, "", account_id=chat["account_id"], phone=phone)
+    return {"ok": True}
+
+
+def _chat_account_any(chat) -> dict:
+    """The connected number that owns this chat (used even when the person said stop: blocking needs it)."""
+    account = db.get_account(chat["account_id"]) if chat["account_id"] else None
+    if account is None:
+        raise ValueError(msg("reply_no_owner"))
+    if account["conn_state"] != "connected":
+        raise ValueError(msg("reply_not_connected", label=account["label"]))
+    return account
+
+
+def list_labels() -> list[dict]:
+    conn = db.connect()
+    try:
+        return [dict(r) for r in conn.execute(
+            "SELECT l.id, l.name, l.color, (SELECT COUNT(*) FROM chat_labels c WHERE c.label_id=l.id) chats "
+            "FROM labels l ORDER BY l.name")]
+    finally:
+        conn.close()
+
+
+def create_label(name: str, color: str = "") -> dict:
+    name = (name or "").strip()[:30]
+    if not name:
+        raise ValueError(msg("label_name_required"))
+    color = color if re.fullmatch(r"#[0-9a-fA-F]{6}", color or "") else "#25d366"
+    conn = db.connect()
+    try:
+        cur = conn.execute("INSERT INTO labels (name, color) VALUES (?, ?)", (name, color))
+        return {"id": int(cur.lastrowid), "name": name, "color": color}
+    except sqlite3.IntegrityError:
+        raise ValueError(msg("label_exists")) from None
+    finally:
+        conn.close()
+
+
+def delete_label(label_id: int) -> None:
+    conn = db.connect()
+    try:
+        conn.execute("DELETE FROM chat_labels WHERE label_id=?", (label_id,))
+        conn.execute("DELETE FROM labels WHERE id=?", (label_id,))
+    finally:
+        conn.close()
+
+
+def set_chat_labels(phone: str, label_ids: list[int]) -> dict:
+    _chat_row(phone)
+    conn = db.connect()
+    try:
+        known = {r["id"] for r in conn.execute("SELECT id FROM labels")}
+        wanted = [int(i) for i in label_ids if int(i) in known]
+        conn.execute("DELETE FROM chat_labels WHERE phone=?", (phone,))
+        conn.executemany("INSERT INTO chat_labels (phone, label_id) VALUES (?, ?)", [(phone, i) for i in wanted])
+    finally:
+        conn.close()
+    return {"ok": True, "label_ids": wanted}
+
+
+ABOUT_FRESH = timedelta(days=1)
+
+
+def contact_info(phone: str) -> dict:
+    """Everything about one person for the info panel (their "About" is fetched at most once a day)."""
+    chat = _chat_row(phone)
+    now = datetime.now(timezone.utc)
+    account = db.get_account(chat["account_id"]) if chat["account_id"] else None
+    about, about_at = chat["about"], chat["about_at"]
+    stale = not about_at or db.parse_utc(about_at) < now - ABOUT_FRESH
+    if stale and account and account["conn_state"] == "connected":
+        try:
+            about = gateway.about(account["id"], phone).get("about") or ""
+            about_at = _iso(now)
+            conn = db.connect()
+            try:
+                conn.execute("UPDATE conversations SET about=?, about_at=? WHERE phone=?", (about, about_at, phone))
+            finally:
+                conn.close()
+        except gateway.GatewayError:
+            pass
+    conn = db.connect()
+    try:
+        lead = conn.execute("SELECT l.data, c.name campaign FROM leads l JOIN campaigns c ON c.id=l.campaign_id "
+                            "WHERE l.phone=? ORDER BY l.id LIMIT 1", (phone,)).fetchone()
+        starred = conn.execute("SELECT COUNT(*) FROM messages WHERE phone=? AND starred=1 AND deleted=0", (phone,)).fetchone()[0]
+        media = conn.execute("SELECT COUNT(*) FROM messages WHERE phone=? AND media IS NOT NULL AND deleted=0", (phone,)).fetchone()[0]
+        labels = [dict(r) for r in conn.execute(
+            "SELECT l.id, l.name, l.color FROM chat_labels cl JOIN labels l ON l.id=cl.label_id WHERE cl.phone=?", (phone,))]
+    finally:
+        conn.close()
+    fields = json.loads(lead["data"]) if lead else {}
+    return {
+        "phone": phone, "name": _chat_name(lead["data"] if lead else None, chat["contact_name"]),
+        "contact_name": chat["contact_name"], "about": about or "",
+        "account": account["label"] if account else "", "campaign": lead["campaign"] if lead else None,
+        "fields": {k: v for k, v in fields.items() if k.lower() not in ("phone", "name") and v},
+        "starred": starred, "media": media, "labels": labels,
+        "pinned": bool(chat["pinned"]), "muted": bool(chat["muted"]), "archived": bool(chat["archived"]),
+        "favourite": bool(chat["favourite"]), "blocked": bool(chat["blocked"]), "opted_out": bool(chat["opted_out"]),
+    }
 
 
 def inbox_version() -> str:
@@ -1047,7 +1232,9 @@ def inbox_version() -> str:
             "SUM(CASE WHEN status='read' THEN 1 ELSE 0 END), SUM(CASE WHEN status='delivered' THEN 1 ELSE 0 END), "
             "(SELECT COALESCE(SUM(unread), 0) FROM conversations), "
             "COALESCE(SUM(COALESCE(unicode(reaction_them), 0) + COALESCE(unicode(reaction_me), 0)), 0), "
-            "COALESCE(SUM(edited), 0), COALESCE(SUM(deleted), 0), COALESCE(SUM(starred), 0) FROM messages"
+            "COALESCE(SUM(edited), 0), COALESCE(SUM(deleted), 0), COALESCE(SUM(starred), 0), "
+            "(SELECT COALESCE(SUM(pinned + muted*2 + archived*4 + hidden*8 + favourite*16 + blocked*32), 0) FROM conversations), "
+            "(SELECT COUNT(*) FROM chat_labels), (SELECT COUNT(*) FROM labels) FROM messages"
         ).fetchone()
     finally:
         conn.close()
@@ -1074,6 +1261,8 @@ def thread(phone: str) -> dict:
             "quote_wa_id, quote_text, deleted, edited, starred FROM messages WHERE phone=? AND deleted != 2 "
             "ORDER BY at, id",
             (phone,))]
+        labels = [dict(r) for r in conn.execute(
+            "SELECT l.id, l.name, l.color FROM chat_labels cl JOIN labels l ON l.id=cl.label_id WHERE cl.phone=?", (phone,))]
         unread_ids = [r["wa_id"] for r in conn.execute(
             "SELECT wa_id FROM messages WHERE phone=? AND direction='in' AND kind='incoming' AND read_sent=0 "
             "AND wa_id IS NOT NULL ORDER BY id DESC LIMIT 100", (phone,))]
@@ -1084,7 +1273,9 @@ def thread(phone: str) -> dict:
         threading.Thread(target=_send_reads, args=(chat["account_id"], phone, unread_ids), daemon=True).start()
     return {"phone": phone, "name": _chat_name(chat["lead_data"], chat["contact_name"]),
             "account": chat["account_label"], "account_id": chat["account_id"],
-            "conn_state": chat["conn_state"], "opted_out": bool(chat["opted_out"]), "messages": msgs}
+            "conn_state": chat["conn_state"], "opted_out": bool(chat["opted_out"]), "messages": msgs,
+            "pinned": bool(chat["pinned"]), "muted": bool(chat["muted"]), "archived": bool(chat["archived"]),
+            "favourite": bool(chat["favourite"]), "blocked": bool(chat["blocked"]), "labels": labels}
 
 
 def _send_reads(account_id: str, phone: str, ids: list[str]) -> None:
@@ -1320,6 +1511,8 @@ def _chat_account(phone: str) -> dict:
         raise ValueError(msg("reply_wrote_first"))
     if chat["opted_out"]:
         raise ValueError(msg("reply_said_stop"))
+    if chat["blocked"]:
+        raise ValueError(msg("chat_blocked"))
     account = db.get_account(chat["account_id"]) if chat["account_id"] else None
     if account is None:
         raise ValueError(msg("reply_no_owner"))
@@ -1529,7 +1722,7 @@ def overview() -> dict:
                                 (since,)).fetchone()[0]
         replies_24h = conn.execute("SELECT COUNT(*) FROM messages WHERE direction='in' AND at >= ?",
                                    (since,)).fetchone()[0]
-        unread = conn.execute("SELECT COUNT(*) FROM conversations WHERE unread > 0").fetchone()[0]
+        unread = conn.execute("SELECT COUNT(*) FROM conversations WHERE unread > 0 AND muted=0 AND hidden=0").fetchone()[0]
         optouts_24h = conn.execute("SELECT COUNT(*) FROM conversations WHERE opted_out_at >= ?",
                                    (since,)).fetchone()[0]
         recent = [dict(r) for r in conn.execute(

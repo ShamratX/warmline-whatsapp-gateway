@@ -1215,11 +1215,113 @@ def check_message_actions(tmp: Path) -> None:
         assert len(log) == before and (res is None or res["sent"] == 0)
 
 
+def check_chat_list(tmp: Path) -> None:
+    """Pin, mute, archive, favourites, lists, mark unread, clear/delete chat, contact info, block."""
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    db.utcnow = lambda: ISO
+    forwarded = []
+    alerts.notify_message = lambda text: forwarded.append(text)
+    a = engine.create_account("SIM L")
+    events.process([{"type": "connection", "account": a["id"], "state": "connected", "phone": "+15550000601"}])
+    aid = a["id"]
+    A, B, C = "+12025557701", "+12025557702", "+12025557703"
+    for i, ph in enumerate((A, B, C)):
+        events.process([{"type": "message", "account": aid, "phone": ph, "text": f"hi {i}", "wa_id": f"L{i}",
+                         "at": (NOW + timedelta(minutes=i)).isoformat(), "name": f"Name{i}"}])
+    phones = lambda **kw: [c["phone"] for c in engine.conversations(**kw)]
+    assert phones() == [C, B, A]  # newest first
+    engine.chat_action(A, "pin")
+    assert phones() == [A, C, B]  # pinned chats first
+    engine.chat_action(A, "unpin")
+    # Archive: out of the main list, in the archive, and a new message brings it back.
+    engine.chat_action(B, "archive")
+    assert B not in phones() and phones(view="archived") == [B]
+    assert B in phones(search="Name1")  # a search also looks in the archive
+    events.process([{"type": "message", "account": aid, "phone": B, "text": "back again", "wa_id": "L9"}])
+    assert B in phones() and phones(view="archived") == []
+    # Favourites, unread, mark unread.
+    engine.chat_action(C, "favourite")
+    assert phones(favourites=True) == [C]
+    engine.thread(C)
+    assert C not in phones(only_unread=True)
+    engine.chat_action(C, "unread")
+    assert C in phones(only_unread=True)
+    # Muted: no phone alert and not counted as unread.
+    forwarded.clear()
+    engine.chat_action(A, "mute")
+    events.process([{"type": "message", "account": aid, "phone": A, "text": "quiet please", "wa_id": "L10"}])
+    assert forwarded == []
+    assert [c for c in engine.conversations() if c["phone"] == A][0]["muted"] is True
+    assert engine.overview()["unread"] == len([c for c in engine.conversations(only_unread=True) if not c["muted"]])
+    engine.chat_action(A, "unmute")
+    # Lists ("Add to list"): create, put chats on them, filter, delete.
+    lead = engine.create_label("Hot leads", "#ff0000")
+    assert engine.create_label("Later")["color"] == "#25d366"
+    try:
+        engine.create_label("hot LEADS"); raise AssertionError("duplicate list name accepted")
+    except ValueError:
+        pass
+    engine.set_chat_labels(A, [lead["id"]])
+    engine.set_chat_labels(B, [lead["id"], 9999])  # an unknown list is ignored
+    assert phones(label_id=lead["id"]) == [B, A]
+    assert [l["name"] for l in [c for c in engine.conversations() if c["phone"] == A][0]["labels"]] == ["Hot leads"]
+    assert {l["name"]: l["chats"] for l in engine.list_labels()} == {"Hot leads": 2, "Later": 0}
+    engine.delete_label(lead["id"])
+    assert phones(label_id=lead["id"]) == [] and [l["name"] for l in engine.list_labels()] == ["Later"]
+    # Clear keeps the chat; delete hides it until they write again; "said stop" and the owner stay.
+    events.process([{"type": "message", "account": aid, "phone": B, "text": "stop", "wa_id": "L11"}])
+    engine.chat_action(B, "clear")
+    assert engine.thread(B)["messages"] == [] and B in phones()
+    engine.chat_action(B, "delete")
+    assert B not in phones()
+    chat = engine._chat_row(B)
+    assert chat["opted_out"] == 1 and chat["account_id"] == aid  # never forgotten
+    events.process([{"type": "message", "account": aid, "phone": B, "text": "one more", "wa_id": "L12"}])
+    assert B in phones()
+    # Files are removed from disk only when no other chat uses them.
+    media = tmp / "uploads" / "media"
+    media.mkdir(parents=True)
+    (media / "shared.pdf").write_bytes(b"x")
+    for ph, wa in ((A, "F1"), (C, "F2")):
+        events.process([{"type": "message", "account": aid, "phone": ph, "text": "", "wa_id": wa, "media": "shared.pdf", "media_type": "document"}])
+    engine.chat_action(A, "clear")
+    assert (media / "shared.pdf").exists()
+    engine.chat_action(C, "clear")
+    assert not (media / "shared.pdf").exists()
+    # Contact info, "About" fetched once a day.
+    asked = []
+    gateway.about = lambda acc, ph: asked.append(ph) or {"about": "Open 9-5"}
+    info = engine.contact_info(C)
+    assert info["about"] == "Open 9-5" and info["name"] == "Name2" and info["account"] == "SIM L"
+    engine.contact_info(C)
+    assert asked == [C]
+    # Block / unblock: sent to WhatsApp, remembered; actions on a blocked contact are refused.
+    blocks = []
+    gateway.block = lambda acc, ph, on: blocks.append((acc, ph, on)) or {"ok": True}
+    engine.chat_action(C, "block")
+    assert blocks == [(aid, C, True)] and engine.thread(C)["blocked"] is True
+    try:
+        engine.react(1, "\U0001F44D"); raise AssertionError("reacted to a blocked contact")
+    except ValueError:
+        pass
+    engine.chat_action(C, "unblock")
+    assert blocks[-1] == (aid, C, False) and engine.thread(C)["blocked"] is False
+    try:
+        engine.chat_action(C, "explode"); raise AssertionError("unknown action accepted")
+    except ValueError:
+        pass
+    # The Inbox sees a pin, a mute or a list change at once.
+    v = engine.inbox_version()
+    engine.chat_action(C, "pin")
+    assert engine.inbox_version() != v
+
+
 def main() -> None:
     check_rules()
     for fn in (check_engine, check_dry_run, check_worker, check_api, check_zones, check_hold,
                check_proxy, check_team, check_migration, check_message_alerts,
-               check_reply_same_number, check_media, check_reactions, check_inbox_basics, check_message_actions):
+               check_reply_same_number, check_media, check_reactions, check_inbox_basics, check_message_actions, check_chat_list):
         with tempfile.TemporaryDirectory() as tmp:
             fn(Path(tmp))
         print(f"  ok  {fn.__name__}")

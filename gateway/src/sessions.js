@@ -423,6 +423,15 @@ class Session {
     return { about: typeof status?.status === 'string' ? status.status : '', set_at: status?.setAt ? new Date(status.setAt).toISOString() : null }
   }
 
+  // Block or unblock a contact on WhatsApp.
+  async block(phone, on) {
+    const sock = this.needLive()
+    const jid = phoneToJid(phone)
+    if (!jid) throw httpError(400, 'invalid phone')
+    await sock.updateBlockStatus(jid, on ? 'block' : 'unblock')
+    return { ok: true }
+  }
+
   // Blue ticks for the customer: the messages were read.
   async markRead(phone, ids) {
     const sock = this.needLive()

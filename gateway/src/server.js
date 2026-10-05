@@ -72,6 +72,7 @@ export function createServer({ manager, token, version }) {
     ['POST', /^\/accounts\/([^/]+)\/react$/, async (m, body) => manager.get(m[1]).react(body.phone, body.wa_id, body.from_me, body.emoji)],
     ['POST', /^\/accounts\/([^/]+)\/edit$/, async (m, body) => manager.get(m[1]).edit(body.phone, body.wa_id, body.text)],
     ['POST', /^\/accounts\/([^/]+)\/delete$/, async (m, body) => manager.get(m[1]).revoke(body.phone, body.wa_id)],
+    ['POST', /^\/accounts\/([^/]+)\/block$/, async (m, body) => manager.get(m[1]).block(body.phone, body.on === true)],
     ['POST', /^\/accounts\/([^/]+)\/presence$/, async (m, body) => manager.get(m[1]).subscribePresence(body.phone)],
     ['POST', /^\/accounts\/([^/]+)\/avatar$/, async (m, body) => manager.get(m[1]).avatar(body.phone)],
     ['POST', /^\/accounts\/([^/]+)\/about$/, async (m, body) => manager.get(m[1]).about(body.phone)],

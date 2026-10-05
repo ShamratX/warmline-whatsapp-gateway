@@ -32,7 +32,8 @@ STATIC = ROOT / "static"
 AGENT_ENDPOINTS = {"index", "static_file", "favicon", "login", "logout", "api_me",
                    "api_inbox", "api_inbox_version", "api_thread", "api_reply", "api_reply_media", "api_media",
                    "api_presence", "api_avatar", "api_msg_react", "api_msg_edit", "api_msg_delete",
-                   "api_msg_star", "api_forward"}
+                   "api_msg_star", "api_forward", "api_chat_action", "api_contact", "api_labels", "api_label_create",
+                   "api_label_delete", "api_chat_labels"}
 USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{2,32}$")
 _DUMMY_HASH = generate_password_hash("not-a-real-password", method="pbkdf2:sha256:600000")
 _login_fails: dict[str, list[float]] = {}
@@ -207,7 +208,7 @@ def create_app(cfg: Config) -> Flask:
         on, _ = db.kill_switch()
         conn = db.connect()
         try:
-            unread = conn.execute("SELECT COUNT(*) FROM conversations WHERE unread > 0").fetchone()[0]
+            unread = conn.execute("SELECT COUNT(*) FROM conversations WHERE unread > 0 AND muted=0 AND hidden=0").fetchone()[0]
         finally:
             conn.close()
         return ok({"auth": auth_on(), "user": user["name"] if user else None,
@@ -461,8 +462,12 @@ def create_app(cfg: Config) -> Flask:
 
     @app.get("/api/inbox")
     def api_inbox():
-        return ok({"items": engine.conversations(request.args.get("unread") == "1", request.args.get("q", ""),
-                                                 request.args.get("leads") == "1")})
+        label = request.args.get("label")
+        return ok({"items": engine.conversations(
+            request.args.get("unread") == "1", request.args.get("q", ""), request.args.get("leads") == "1",
+            view="archived" if request.args.get("archived") == "1" else "chats",
+            label_id=int(label) if label and label.isdigit() else None,
+            favourites=request.args.get("favourites") == "1")})
 
     @app.get("/api/inbox/version")
     def api_inbox_version():
@@ -522,6 +527,33 @@ def create_app(cfg: Config) -> Flask:
         data = body()
         phones = data.get("phones")
         return ok(engine.forward_message(cfg, int(data.get("message_id") or 0), phones if isinstance(phones, list) else []))
+
+    @app.post("/api/inbox/<path:phone>/action")
+    def api_chat_action(phone: str):
+        return ok(engine.chat_action(phone, str(body().get("action") or "")))
+
+    @app.get("/api/contact/<path:phone>")
+    def api_contact(phone: str):
+        return ok(engine.contact_info(phone))
+
+    @app.get("/api/labels")
+    def api_labels():
+        return ok({"labels": engine.list_labels()})
+
+    @app.post("/api/labels")
+    def api_label_create():
+        data = body()
+        return ok(engine.create_label(str(data.get("name") or ""), str(data.get("color") or "")))
+
+    @app.delete("/api/labels/<int:lid>")
+    def api_label_delete(lid: int):
+        engine.delete_label(lid)
+        return ok()
+
+    @app.post("/api/inbox/<path:phone>/labels")
+    def api_chat_labels(phone: str):
+        ids = body().get("label_ids")
+        return ok(engine.set_chat_labels(phone, ids if isinstance(ids, list) else []))
 
     @app.get("/api/presence/<path:phone>")
     def api_presence(phone: str):

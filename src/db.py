@@ -121,7 +121,28 @@ CREATE TABLE IF NOT EXISTS conversations (
   contact_name   TEXT,                 -- their WhatsApp profile name
   avatar         TEXT,                 -- profile picture file in uploads/media
   avatar_at      TEXT,
-  avatar_tried_at TEXT
+  avatar_tried_at TEXT,
+  pinned         INTEGER NOT NULL DEFAULT 0,   -- chat list: pinned chats first
+  muted          INTEGER NOT NULL DEFAULT 0,   -- no phone alerts, not counted as unread
+  archived       INTEGER NOT NULL DEFAULT 0,   -- hidden from the main list until a new message
+  hidden         INTEGER NOT NULL DEFAULT 0,   -- "deleted" chat: hidden until a new message
+  favourite      INTEGER NOT NULL DEFAULT 0,
+  blocked        INTEGER NOT NULL DEFAULT 0,   -- blocked on WhatsApp from this dashboard
+  about          TEXT,                         -- their "About" text
+  about_at       TEXT
+);
+
+-- Your own lists ("Add to list"): a name and a colour; a chat can be on several.
+CREATE TABLE IF NOT EXISTS labels (
+  id    INTEGER PRIMARY KEY,
+  name  TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  color TEXT NOT NULL DEFAULT '#25d366'
+);
+
+CREATE TABLE IF NOT EXISTS chat_labels (
+  phone    TEXT NOT NULL,
+  label_id INTEGER NOT NULL,
+  PRIMARY KEY (phone, label_id)
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -304,6 +325,14 @@ ADDED_COLUMNS = [
     ("conversations", "avatar", "TEXT"),
     ("conversations", "avatar_at", "TEXT"),
     ("conversations", "avatar_tried_at", "TEXT"),
+    ("conversations", "pinned", "INTEGER NOT NULL DEFAULT 0"),
+    ("conversations", "muted", "INTEGER NOT NULL DEFAULT 0"),
+    ("conversations", "archived", "INTEGER NOT NULL DEFAULT 0"),
+    ("conversations", "hidden", "INTEGER NOT NULL DEFAULT 0"),
+    ("conversations", "favourite", "INTEGER NOT NULL DEFAULT 0"),
+    ("conversations", "blocked", "INTEGER NOT NULL DEFAULT 0"),
+    ("conversations", "about", "TEXT"),
+    ("conversations", "about_at", "TEXT"),
 ]
 
 # States that mean "a message went out, or may have" — they count toward limits.

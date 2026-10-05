@@ -353,3 +353,33 @@ details.adv[open] > summary { margin-bottom: 10px; }
 .chat-search input { flex: 1; }
 .msgs.searching .bubble:not(.hit) { opacity: .35; }
 .bubble.current { outline: 2px solid var(--accent); }
+
+/* Chat list: filter chips, badges, row menu; lists; contact info */
+.filter-chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.filter-chip { border: 1px solid var(--border); background: var(--surface); color: var(--fg-2); border-radius: 999px; padding: 4px 12px; font-size: 13px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
+.filter-chip:hover { background: var(--surface-2); }
+.filter-chip.on { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); font-weight: 600; }
+.dot-color { width: 9px; height: 9px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+.conv { position: relative; }
+.conv-top { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+.conv-top .new { color: var(--accent); font-weight: 600; }
+.conv-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conv-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conv-side { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; font-size: 12px; min-width: 22px; }
+.badge { background: var(--accent); color: var(--accent-ink); border-radius: 999px; min-width: 20px; padding: 0 6px; text-align: center; font-size: 12px; font-weight: 700; line-height: 20px; }
+.badge.quiet { background: var(--fg-3); }
+.conv-menu-btn { position: absolute; right: 8px; bottom: 6px; width: 24px; height: 24px; border: 0; border-radius: 50%; background: var(--surface-2); color: var(--fg-2); display: grid; place-items: center; cursor: pointer; opacity: 0; padding: 0; }
+.conv:hover .conv-menu-btn, .conv-menu-btn:focus-visible { opacity: 1; }
+@media (hover: none) { .conv-menu-btn { opacity: .6; } }
+.list-tag { display: inline-block; border: 1px solid var(--c); color: var(--c); border-radius: 999px; padding: 0 7px; font-size: 11px; line-height: 16px; }
+.msg-item.danger { color: var(--danger); }
+.lists { display: grid; gap: 2px; max-height: 260px; overflow-y: auto; }
+.list-row { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 8px; }
+.list-row:hover { background: var(--surface-2); }
+.info-card { text-align: center; display: grid; justify-items: center; gap: 4px; margin-bottom: 8px; }
+.info-card h2 { margin: 6px 0 0; }
+.info-about { margin: 8px 0 0; }
+.info-rows { display: grid; gap: 6px; }
+.info-fields { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border); display: grid; gap: 2px; }
+.star-list { max-height: 340px; overflow-y: auto; display: grid; gap: 6px; margin: 8px 0; }
+.star-row { text-align: left; background: var(--surface-2); border: 0; border-radius: 10px; padding: 8px 10px; cursor: pointer; color: var(--fg); }

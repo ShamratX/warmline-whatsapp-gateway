@@ -94,6 +94,11 @@ def revoke(account_id: str, phone: str, wa_id: str) -> dict:
     return _call("POST", f"/accounts/{account_id}/delete", {"phone": phone, "wa_id": wa_id}, timeout=20)
 
 
+def block(account_id: str, phone: str, on: bool) -> dict:
+    """Block (or unblock) this contact on WhatsApp."""
+    return _call("POST", f"/accounts/{account_id}/block", {"phone": phone, "on": on}, timeout=20)
+
+
 def presence(account_id: str, phone: str) -> dict:
     """Start watching typing / online of this person (events come back by themselves)."""
     return _call("POST", f"/accounts/{account_id}/presence", {"phone": phone}, timeout=10)

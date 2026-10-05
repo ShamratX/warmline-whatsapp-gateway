@@ -152,6 +152,9 @@ def media_label(media_type: str | None, text: str) -> str:
 
 def _forward(conn, account_id: str, phone: str, text: str, lead: bool) -> None:
     """Every incoming WhatsApp message also goes to Telegram / push (Settings → Alerts)."""
+    muted = conn.execute("SELECT muted FROM conversations WHERE phone=?", (phone,)).fetchone()
+    if muted and muted["muted"]:
+        return  # the chat is muted
     acc = conn.execute("SELECT label FROM accounts WHERE id=?", (account_id,)).fetchone()
     row = conn.execute("SELECT data FROM leads WHERE phone=? ORDER BY id LIMIT 1", (phone,)).fetchone()
     data = {k.lower(): v for k, v in json.loads(row["data"]).items()} if row else {}
@@ -192,7 +195,7 @@ def _incoming(conn, account_id: str, event: dict) -> None:
         "last_text=excluded.last_text, unread=unread+1, "
         "opted_out=MAX(opted_out, excluded.opted_out), "
         "opted_out_at=COALESCE(opted_out_at, excluded.opted_out_at), "
-        "negative=negative+excluded.negative",
+        "negative=negative+excluded.negative, archived=0, hidden=0",
         (phone, account_id, at, shown[:200], int(opt_out), at if opt_out else None, int(negative), name),
     )
     campaign_id = _campaign_of(conn, phone, account_id)
@@ -274,7 +277,8 @@ def _call(conn, account_id: str, event: dict) -> None:
         conn.execute(
             "INSERT INTO conversations (phone, account_id, last_in_at, last_text, unread) VALUES (?, ?, ?, ?, 1) "
             "ON CONFLICT(phone) DO UPDATE SET account_id=COALESCE(account_id, excluded.account_id), "
-            "last_in_at=MAX(COALESCE(last_in_at, ''), excluded.last_in_at), last_text=excluded.last_text, unread=unread+1",
+            "last_in_at=MAX(COALESCE(last_in_at, ''), excluded.last_in_at), last_text=excluded.last_text, unread=unread+1, "
+            "archived=0, hidden=0",
             (phone, account_id, at, label))
         _forward(conn, account_id, phone, msg("call_alert", label=label), _is_lead(conn, phone))
     elif row is not None and status in ("timeout", "reject", "accept"):
