@@ -1,0 +1,12 @@
+# secrets and live data — never commit
+config.yaml
+data/
+backups/
+gateway/sessions/
+gateway/data/
+gateway/node_modules/
+__pycache__/
+*.pyc
+.venv/
+venv/
+.DS_Store

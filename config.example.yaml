@@ -1,0 +1,27 @@
+# Reference only. `wa.py setup` writes config.yaml with random secrets for you.
+enabled: true      # false = hard stop, nothing sends
+dry_run: true      # true = show what would send, send nothing
+
+host: 127.0.0.1    # 0.0.0.0 = reachable on your home network (password required)
+port: 8765
+allowed_hosts: []     # extra host names for the address bar (DNS-rebinding guard)
+secure_cookies: false # true when served only over HTTPS
+trusted_proxy: false  # true only behind an HTTPS reverse proxy on this computer (see README)
+
+db_file: data/wa.db
+log_file: data/wa.log
+uploads_dir: data/uploads
+
+secret_key: "CHANGE_ME"
+dashboard_password_hash: ""   # set with: wa.py set-password
+
+gateway:
+  port: 8790
+  token: "CHANGE_ME_32_CHARS_MIN"
+  node: node
+  sessions_dir: gateway/sessions
+
+backup:
+  dir: backups
+  keep: 14
+  passphrase: "CHANGE_ME"

@@ -1,0 +1,13 @@
+# HTTPS in front of the dashboard with Caddy (https://caddyserver.com).
+# Caddy gets and renews the certificate itself. Needs a DNS name pointing at
+# this computer and ports 80 + 443 forwarded to it.
+#
+# config.yaml stays on host: 127.0.0.1, plus:
+#   allowed_hosts: [wa.example.com]
+#   secure_cookies: true
+#   trusted_proxy: true
+# and a password (wa.py set-password) or an admin team login.
+
+wa.example.com {
+	reverse_proxy 127.0.0.1:8765
+}

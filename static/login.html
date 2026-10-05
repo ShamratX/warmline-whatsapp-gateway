@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Log in — WA Messenger</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <div style="min-height:100vh;display:grid;place-items:center;padding:16px">
+    <form class="card" id="login" style="width:min(380px,100%)">
+      <div class="brand" style="padding:0 0 14px"><span class="brand-dot">WA</span><span data-t="app_name">WA Messenger</span></div>
+      <label class="f"><span data-t="login_name">Name</span><span class="hint" data-t="login_name_hint">Your team login. Leave empty for the owner password.</span>
+        <input type="text" name="username" autocomplete="username" autofocus>
+      </label>
+      <label class="f"><span data-t="login_password">Password</span>
+        <input type="password" name="password" autocomplete="current-password" required>
+      </label>
+      <p class="small" id="err" style="color:var(--danger);margin-top:8px" role="alert"></p>
+      <button class="btn primary" style="width:100%;justify-content:center;margin-top:6px" data-t="login_button">Log in</button>
+    </form>
+  </div>
+  <script src="/static/texts.js"></script>
+  <script src="/static/login.js"></script>
+</body>
+</html>

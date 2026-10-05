@@ -1,0 +1,1347 @@
+"""Campaign engine: which account sends to which lead, and when.
+
+Every automated send passes, in order:
+  kill switch off -> account active, green/yellow, connected, quiet period over,
+  not restricted, not auto-paused, not its rest day, under its daily cap, its
+  own delay and batch break over -> campaign running, not blocked on this account
+  -> follow-ups (same account that sent the first message, gap passed, no reply,
+  nobody answered by hand) before new leads (warm first) -> lead's country window
+  open in the lead's own time zone (shifted per account per day) and a send day
+  there -> account's per-window cap
+  -> campaign's country limit -> phone not opted out, not messaged today, never
+  contacted by another campaign or account.
+Then a `sends` row is reserved (UNIQUE lead+step) before the gateway is called.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import random
+import sqlite3
+import threading
+from collections import Counter
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
+
+import db
+import gateway
+import health
+import risk
+import zones
+from config import Config
+from texts import msg
+
+COUNTRY_ALIASES = {
+    "US": "US", "USA": "US", "UNITED STATES": "US", "UNITED STATES OF AMERICA": "US",
+    "CA": "CA", "CAN": "CA", "CANADA": "CA",
+    "UK": "UK", "GB": "UK", "GBR": "UK", "UNITED KINGDOM": "UK", "GREAT BRITAIN": "UK",
+    "ENGLAND": "UK", "SCOTLAND": "UK", "WALES": "UK", "NORTHERN IRELAND": "UK",
+    "AU": "AU", "AUS": "AU", "AUSTRALIA": "AU",
+}
+# +1 is shared by US and Canada; Canadian area codes tell them apart.
+CA_AREA_CODES = {
+    "204", "226", "236", "249", "250", "257", "263", "289", "306", "343", "354",
+    "365", "367", "368", "382", "387", "403", "416", "418", "428", "431", "437",
+    "438", "450", "460", "468", "474", "506", "514", "519", "548", "579", "581",
+    "584", "587", "604", "613", "639", "647", "672", "683", "705", "709", "742",
+    "753", "778", "780", "782", "807", "819", "825", "867", "873", "879", "902",
+    "905", "942",
+}
+DIAL_CODES = {"US": "1", "CA": "1", "UK": "44", "AU": "61"}
+COUNTED = db.COUNTED_STATES + ("dry",)
+COUNTED_SQL = ",".join(f"'{s}'" for s in COUNTED)
+PHONE_CELL = __import__("re").compile(r"^\+[0-9]{8,15}$")
+
+_cfg: Config | None = None
+
+
+# --- phones & leads ------------------------------------------------------------
+
+def normalize_phone(phone: str) -> str:
+    import re
+    cleaned = re.sub(r"[^\d+]", "", (phone or "").strip())
+    if cleaned.startswith("00"):
+        cleaned = "+" + cleaned[2:]
+    if cleaned and not cleaned.startswith("+"):
+        cleaned = "+" + cleaned
+    return cleaned
+
+
+def valid_phone(phone: str) -> bool:
+    import re
+    return bool(re.match(r"^\+[1-9][0-9]{7,14}$", phone or ""))
+
+
+def country_code(value: str | None, phone: str) -> str:
+    """Country column wins; phone prefix is only a fallback when it is blank."""
+    raw = (value or "").strip().upper()
+    if raw:
+        return COUNTRY_ALIASES.get(raw, raw)
+    if phone.startswith("+44"):
+        return "UK"
+    if phone.startswith("+61"):
+        return "AU"
+    if phone.startswith("+1") and len(phone) == 12:
+        return "CA" if phone[2:5] in CA_AREA_CODES else "US"
+    return ""
+
+
+def lead_phone(raw: str, country_value: str | None) -> tuple[str | None, str]:
+    """Phone in +E.164 using the country column for local formats.
+
+    Returns (phone, country): phone None when it cannot be made safe, e.g. a
+    10-digit number with no country, or a UK-marked row with a +1 number.
+    """
+    import re
+    text = (raw or "").strip()
+    column = COUNTRY_ALIASES.get((country_value or "").strip().upper(),
+                                 (country_value or "").strip().upper())
+    if text.startswith("+") or text.startswith("00"):
+        phone = normalize_phone(text)
+    else:
+        digits = re.sub(r"\D", "", text)
+        code = DIAL_CODES.get(column)
+        if code == "1":
+            phone = "+1" + digits if len(digits) == 10 else (
+                "+" + digits if len(digits) == 11 and digits.startswith("1") else None)
+        elif code:  # UK / AU: national numbers start with 0
+            if digits.startswith(code):
+                phone = "+" + digits
+            elif digits.startswith("0"):
+                phone = "+" + code + digits[1:]
+            else:
+                phone = "+" + code + digits
+        elif len(digits) >= 11 and not digits.startswith("0"):
+            phone = "+" + digits
+        else:
+            phone = None
+    if not phone or not valid_phone(phone):
+        return None, column
+    expected = DIAL_CODES.get(column)
+    if expected and not phone[1:].startswith(expected):
+        return None, column  # country column and number disagree — never guess
+    return phone, country_code(country_value, phone)
+
+
+def _row_value(row: dict, name: str) -> str:
+    for key, value in row.items():
+        if (key or "").strip().lower() == name.lower():
+            return value or ""
+    return ""
+
+
+def import_csv(campaign_id: int, path: Path) -> dict:
+    """Add CSV rows as leads. Only `phone` is required. Existing phones are kept."""
+    with Path(path).open(newline="", encoding="utf-8-sig") as fh:
+        reader = csv.DictReader(fh)
+        headers = {(h or "").strip().lower() for h in (reader.fieldnames or [])}
+        if "phone" not in headers:
+            raise ValueError(msg("csv_need_phone"))
+        rows = list(reader)
+
+    windows = db.get_json("country_windows")
+    stats: Counter = Counter()
+    by_country: Counter = Counter()
+    by_zone: Counter = Counter()
+    conn = db.connect()
+    try:
+        conn.execute("BEGIN")
+        for row in rows:
+            phone, country = lead_phone(_row_value(row, "phone"), _row_value(row, "country"))
+            if phone is None:
+                stats["invalid_phone"] += 1
+                continue
+            if country not in windows:
+                stats["unknown_country"] += 1
+                continue
+            warm = _row_value(row, "warm").strip().lower() in ("yes", "y", "true", "1")
+            clean = {(k or "").strip(): (v or "").strip() for k, v in row.items() if k}
+            zone = zones.lead_zone(country, phone, clean)
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO leads (campaign_id, phone, country, warm, data, tz) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (campaign_id, phone, country, int(warm), json.dumps(clean), zone),
+            )
+            if cur.rowcount == 0:
+                stats["duplicate"] += 1
+                continue
+            stats["added"] += 1
+            stats["warm"] += int(warm)
+            by_country[country] += 1
+            by_zone[zone or f"{country} main zone ({windows[country].get('tz')})"] += 1
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+    result = dict(stats)
+    result["by_country"] = dict(by_country)
+    result["by_zone"] = dict(by_zone)
+    result["rows"] = len(rows)
+    db.audit("leads_imported", msg("audit_leads", added=result.get("added", 0), rows=len(rows)),
+             campaign_id=campaign_id)
+    return result
+
+
+# --- time ----------------------------------------------------------------------
+
+def country_now(code: str, now: datetime, windows: dict, tz: str = "") -> datetime | None:
+    """Local time for a lead in `code`: its own zone, else the country's main zone."""
+    window = windows.get(code)
+    if not window:
+        return None
+    try:
+        zone = ZoneInfo(tz or window.get("tz") or "UTC")
+    except Exception:  # noqa: BLE001
+        zone = ZoneInfo("UTC")
+    return now.astimezone(zone)
+
+
+def window_state(account_id: str, code: str, now: datetime, ctx: dict, tz: str = "") -> str | None:
+    """None when this account may send to leads of `code` in zone `tz` now, else why not."""
+    windows, cfg = ctx["windows"], ctx["risk"]
+    local = country_now(code, now, windows, tz)
+    if local is None:
+        return msg("win_no_hours", country=code)
+    if local.weekday() not in ctx["send_days"]:
+        return msg("win_no_day", country=code)
+    begin, finish = risk.shifted_window(account_id, code, local.date().isoformat(), windows[code],
+                                        cfg["jitter_minutes"])
+    if not risk.inside(local.time(), begin, finish):
+        return msg("win_closed", country=code, time=begin.strftime("%H:%M"))
+    return None
+
+
+def open_zones(account_id: str, now: datetime, ctx: dict, reasons: Counter) -> dict[str, list[str]]:
+    """{country: [zones whose window is open now]} for this account ('' = main zone)."""
+    out: dict[str, list[str]] = {}
+    for code in ctx["windows"]:
+        found, why = [], None
+        for tz in sorted(ctx["lead_zones"].get(code, set()) | {""}):
+            closed = window_state(account_id, code, now, ctx, tz)
+            if closed:
+                why = why if tz else closed  # report the main zone's reason
+            else:
+                found.append(tz)
+        if found:
+            out[code] = found
+        else:
+            reasons[why or msg("win_closed_short", country=code)] += 1
+    return out
+
+
+def zone_filter(open_map: dict[str, list[str]], alias: str = "") -> tuple[str, list]:
+    """SQL condition for leads in an open (country, zone) pair."""
+    col = f"{alias}." if alias else ""
+    parts, params = [], []
+    for code, tzs in open_map.items():
+        parts.append(f"({col}country=? AND {col}tz IN ({','.join('?' * len(tzs))}))")
+        params += [code, *tzs]
+    return "(" + " OR ".join(parts) + ")", params
+
+
+def local_days(now: datetime, windows: dict) -> dict[str, str]:
+    return {code: country_now(code, now, windows).date().isoformat() for code in windows}
+
+
+def _iso(dt: datetime) -> str:
+    return dt.isoformat(timespec="seconds")
+
+
+# --- context -------------------------------------------------------------------
+
+def context(now: datetime) -> dict:
+    """Everything the planner reads, loaded once per round."""
+    windows = db.get_json("country_windows")
+    days = local_days(now, windows)
+    campaigns = [c for c in db.list_campaigns() if c["active"]]
+    campaigns.sort(key=lambda c: (c["last_sent_at"] or "", c["id"]))  # fair share
+    conn = db.connect()
+    try:
+        since = _iso(now - timedelta(hours=24))
+        acct_24h: Counter = Counter()
+        acct_cold_24h: Counter = Counter()
+        for row in conn.execute(
+            f"SELECT s.account_id, c.lead_type, COUNT(*) n FROM sends s "
+            f"LEFT JOIN campaigns c ON c.id=s.campaign_id "
+            f"WHERE s.created_at >= ? AND s.state IN ({COUNTED_SQL}) GROUP BY s.account_id, c.lead_type",
+            (since,),
+        ):
+            acct_24h[row["account_id"]] += row["n"]
+            if row["lead_type"] == "cold":
+                acct_cold_24h[row["account_id"]] += row["n"]
+        day_values = sorted(set(days.values()))
+        marks = ",".join("?" * len(day_values)) or "''"
+        acct_window: Counter = Counter()
+        camp_country: Counter = Counter()
+        messaged_today: set[str] = set()
+        for row in conn.execute(
+            f"SELECT campaign_id, account_id, phone, step, country, day FROM sends "
+            f"WHERE day IN ({marks}) AND state IN ({COUNTED_SQL})",
+            day_values,
+        ):
+            if days.get(row["country"]) != row["day"]:
+                continue
+            messaged_today.add(row["phone"])
+            acct_window[(row["account_id"], row["country"])] += 1
+            kind = "followup" if row["step"] > 0 else "new"
+            camp_country[(row["campaign_id"], row["country"], kind)] += 1
+        blocks = {(r["campaign_id"], r["account_id"]) for r in conn.execute("SELECT * FROM campaign_blocks")}
+        acct_total = Counter({r["account_id"]: r["n"] for r in conn.execute(
+            "SELECT account_id, COUNT(*) n FROM sends GROUP BY account_id")})
+        lead_zones: dict[str, set] = {}
+        for r in conn.execute("SELECT DISTINCT country, tz FROM leads"):
+            lead_zones.setdefault(r["country"], set()).add(r["tz"] or "")
+    finally:
+        conn.close()
+    return {
+        "now": now,
+        "windows": windows,
+        "send_days": db.get_json("send_days"),
+        "risk": db.risk(),
+        "days": days,
+        "campaigns": campaigns,
+        "acct_24h": acct_24h,
+        "acct_cold_24h": acct_cold_24h,
+        "acct_window": acct_window,
+        "camp_country": camp_country,
+        "messaged_today": messaged_today,
+        "blocks": blocks,
+        "acct_total": acct_total,
+        "lead_zones": lead_zones,
+        "dry_run": bool(_cfg and _cfg.dry_run),
+    }
+
+
+def cap_for(account: dict, ctx: dict) -> dict:
+    acc = dict(account)
+    if ctx["dry_run"] and not acc.get("linked_at"):
+        acc["linked_at"] = _iso(ctx["now"])  # dry run: preview as a day-1 account
+    return risk.daily_cap(acc, ctx["now"].date(), ctx["risk"])
+
+
+def account_gate(account: dict, ctx: dict) -> str | None:
+    """None when this account may send now (timing aside), else a plain reason."""
+    now = ctx["now"]
+    mode = account["mode"]
+    if mode == "paused":
+        return msg("gate_paused")
+    if mode == "stopped" or account["health"] == "red":
+        return msg("gate_stopped", reason=account["health_reason"] or msg("gate_needs_review"))
+    if mode == "retired":
+        return msg("gate_removed")
+    if not ctx["dry_run"]:
+        if account["conn_state"] != "connected":
+            return msg("gate_not_connected", state=account["conn_state"].replace("_", " "))
+        quiet = int(ctx["risk"]["reconnect_quiet_minutes"])
+        if account["connected_at"] and db.parse_utc(account["connected_at"]) > now - timedelta(minutes=quiet):
+            return msg("gate_just_connected", minutes=quiet)
+    if not risk.account_plan(account):
+        return msg("gate_no_plan")
+    if ctx["risk"].get("require_proxy") and not account.get("proxy"):
+        return msg("gate_no_proxy")
+    if account["restricted_until"] and db.parse_utc(account["restricted_until"]) > now:
+        return msg("gate_limited")
+    if account["paused_until"] and db.parse_utc(account["paused_until"]) > now:
+        return msg("gate_auto_paused", time=account["paused_until"][11:16])
+    if ctx["risk"].get("rest_day") and risk.is_rest_day(account["id"], now.date()):
+        return msg("gate_resting")
+    cap = cap_for(account, ctx)["cap"]
+    used = ctx["acct_24h"][account["id"]]
+    if used >= cap:
+        return msg("gate_daily_limit", used=used, cap=cap)
+    return None
+
+
+# --- planning ------------------------------------------------------------------
+
+def _followup_allowed(campaign: dict) -> bool:
+    return bool(campaign["send_followups"]) and (
+        campaign["followup_mode"] == "auto" or bool(campaign["followups_released"])
+    )
+
+
+def _runnable(campaign: dict) -> bool:
+    return not risk.check_templates(campaign["templates"])[0]
+
+
+def _slot_ok(account: dict, campaign: dict, country: str, kind: str, ctx: dict) -> str | None:
+    """Per-window cap for the account and the campaign's country limit."""
+    aid = account["id"]
+    day = ctx["days"].get(country)
+    if day is None:
+        return msg("win_no_hours", country=country)
+    wcap = risk.window_cap(aid, country, day, ctx["risk"])
+    if ctx["acct_window"][(aid, country)] >= wcap:
+        return msg("slot_share_used", country=country, n=wcap)
+    limit = int((campaign["limits"].get(country) or {}).get(kind) or 0)
+    if ctx["camp_country"][(campaign["id"], country, kind)] >= limit:
+        return msg("slot_campaign_limit", country=country, n=limit,
+                   kind=msg("slot_kind_new") if kind == "new" else msg("slot_kind_followups"))
+    if campaign["lead_type"] == "cold":
+        cap = cap_for(account, ctx)["cap"]
+        if ctx["acct_cold_24h"][aid] >= int(cap * float(ctx["risk"]["cold_factor"])):
+            return msg("slot_cold_used")
+    return None
+
+
+def next_item(account: dict, ctx: dict, reasons: Counter | None = None) -> dict | None:
+    """The next message this account may send now, or None (reasons filled)."""
+    reasons = reasons if reasons is not None else Counter()
+    aid = account["id"]
+    now = ctx["now"]
+    campaigns = [c for c in ctx["campaigns"] if (c["id"], aid) not in ctx["blocks"] and _runnable(c)]
+    if not campaigns:
+        reasons[msg("wait_no_campaign")] += 1
+        return None
+    open_map = open_zones(aid, now, ctx, reasons)
+    open_countries = list(open_map)
+    if not open_countries:
+        return None
+
+    conn = db.connect()
+    try:
+        # 1) Follow-ups: only leads this account already talks to.
+        for campaign in campaigns:
+            steps = campaign["templates"]["followups"]
+            if not steps or not campaign["send_followups"]:
+                continue
+            gap = timedelta(days=int(campaign["gap_days"]))
+            where, params = zone_filter(open_map)
+            rows = conn.execute(
+                f"SELECT * FROM leads WHERE campaign_id=? AND account_id=? AND {where} ORDER BY id",
+                (campaign["id"], aid, *params),
+            ).fetchall()
+            history: dict[int, dict[int, sqlite3.Row]] = {}
+            for s in conn.execute(
+                "SELECT lead_id, step, state, sent_at FROM sends WHERE campaign_id=? AND account_id=?",
+                (campaign["id"], aid),
+            ):
+                history.setdefault(s["lead_id"], {})[s["step"]] = s
+            for lead in rows:
+                done = history.get(lead["id"], {})
+                if 0 not in done:
+                    continue
+                last_step = max(done)
+                last, first = done[last_step], done[0]
+                if last_step >= len(steps) or last["state"] != "sent" or not last["sent_at"] \
+                        or not first["sent_at"]:
+                    continue
+                if now < db.parse_utc(last["sent_at"]) + gap:
+                    continue
+                lead = {**dict(lead), "first_at": first["sent_at"], "last_step": last_step}
+                chat = conn.execute("SELECT * FROM conversations WHERE phone=?", (lead["phone"],)).fetchone()
+                if chat and (chat["opted_out"] or (chat["last_in_at"] or "") >= lead["first_at"]
+                             or (chat["last_manual_at"] or "") >= lead["first_at"]):
+                    continue  # replied or a person took over: never follow up again
+                if not _followup_allowed(campaign):
+                    reasons[msg("wait_manual") if campaign["send_followups"]
+                            else msg("wait_followups_off")] += 1
+                    continue
+                if lead["phone"] in ctx["messaged_today"]:
+                    continue
+                problem = _slot_ok(account, campaign, lead["country"], "followup", ctx)
+                if problem:
+                    reasons[problem] += 1
+                    continue
+                return {"campaign": campaign, "lead": dict(lead), "step": lead["last_step"] + 1,
+                        "kind": "followup", "day": ctx["days"][lead["country"]]}
+
+        # 2) New leads, warm first.
+        for campaign in campaigns:
+            if not campaign["send_new"]:
+                reasons[msg("wait_new_off")] += 1
+                continue
+            countries = [c for c in open_countries
+                         if not _slot_ok(account, campaign, c, "new", ctx)]
+            for code in open_countries:
+                problem = _slot_ok(account, campaign, code, "new", ctx)
+                if problem:
+                    reasons[problem] += 1
+            if not countries:
+                continue
+            where, params = zone_filter({c: open_map[c] for c in countries}, "l")
+            rows = conn.execute(
+                f"SELECT l.* FROM leads l WHERE l.campaign_id=? AND {where} "
+                f"AND NOT EXISTS (SELECT 1 FROM sends s WHERE s.lead_id=l.id AND s.step=0) "
+                f"AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.phone=l.phone) "
+                f"AND NOT EXISTS (SELECT 1 FROM contacted k WHERE k.phone=l.phone) "
+                f"AND NOT EXISTS (SELECT 1 FROM sends o WHERE o.phone=l.phone AND o.step=0 "
+                f"  AND o.state IN ({COUNTED_SQL})) "
+                f"ORDER BY l.warm DESC, l.id LIMIT 50",
+                (campaign["id"], *params),
+            ).fetchall()
+            for lead in rows:
+                if lead["phone"] in ctx["messaged_today"]:
+                    reasons[msg("wait_messaged_today")] += 1
+                    continue
+                return {"campaign": campaign, "lead": dict(lead), "step": 0, "kind": "new",
+                        "day": ctx["days"][lead["country"]]}
+            if not rows:
+                reasons[msg("wait_no_leads")] += 1
+    finally:
+        conn.close()
+    return None
+
+
+def message_for(item: dict, account_id: str, sent_by_account: int) -> tuple[str, int, str | None]:
+    """(text, variant index, problem). problem set -> do not send."""
+    templates = item["campaign"]["templates"]
+    variants = templates["first"] if item["step"] == 0 else templates["followups"][item["step"] - 1]
+    if not variants:
+        return "", 0, "no template"
+    idx = risk.pick_variant(len(variants), account_id, sent_by_account)
+    text, missing = risk.render(variants[idx], json.loads(item["lead"]["data"]))
+    if missing:
+        return "", idx, msg("skip_missing", fields=", ".join(sorted(set(missing))))
+    if not text:
+        return "", idx, msg("skip_empty")
+    return text, idx, None
+
+
+# --- sending -------------------------------------------------------------------
+
+def send_one(cfg: Config, account: dict, item: dict, ctx: dict) -> tuple[str, str]:
+    """Reserve, send, record. Returns (outcome, detail).
+
+    outcome: sent | dry | skipped | duplicate | not_sent (nothing went out,
+    lead stays pending) | failed | unknown (may have gone out; never retried).
+    """
+    lead, campaign, aid = item["lead"], item["campaign"], account["id"]
+    text, variant, problem = message_for(item, aid, ctx["acct_total"][aid])
+    label = "first message" if item["step"] == 0 else f"follow-up {item['step']}"
+    conn = db.connect()
+    try:
+        try:
+            cur = conn.execute(
+                "INSERT INTO sends (campaign_id, lead_id, phone, account_id, step, variant, country, day, "
+                "state, created_at, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (campaign["id"], lead["id"], lead["phone"], aid, item["step"], variant, lead["country"],
+                 item["day"], "skipped" if problem else "reserved", db.utcnow(), problem),
+            )
+        except sqlite3.IntegrityError:
+            return "duplicate", "already handled"
+        send_id = cur.lastrowid
+        if problem:
+            db.audit("skip", f"{label}: {problem}", "warn", account_id=aid,
+                     campaign_id=campaign["id"], phone=lead["phone"], conn=conn)
+            return "skipped", problem
+
+        if cfg.dry_run:
+            conn.execute("UPDATE sends SET state='dry', detail=? WHERE id=?", (text[:300], send_id))
+            db.audit("dry_send", f"{label} v{variant + 1}: {text[:120]}", account_id=aid,
+                     campaign_id=campaign["id"], phone=lead["phone"], conn=conn)
+            return "dry", text
+
+        try:
+            result = gateway.send(aid, lead["phone"], text)
+        except gateway.GatewayError as exc:
+            if exc.status in (0, 400, 401, 404, 409):
+                # The gateway refused before sending: nothing went out, try later.
+                conn.execute("DELETE FROM sends WHERE id=?", (send_id,))
+                db.audit("not_sent", f"{label}: {exc}", "warn", account_id=aid,
+                         campaign_id=campaign["id"], phone=lead["phone"], conn=conn)
+                return "not_sent", str(exc)
+            state = "unknown" if exc.status == 504 else "failed"
+            conn.execute("UPDATE sends SET state=?, detail=? WHERE id=?", (state, str(exc)[:300], send_id))
+            conn.execute("UPDATE accounts SET consecutive_fails=consecutive_fails+1, last_error=? WHERE id=?",
+                         (str(exc)[:300], aid))
+            db.audit("send_failed", f"{label}: {exc}", "error", account_id=aid,
+                     campaign_id=campaign["id"], phone=lead["phone"], conn=conn)
+            return state, str(exc)
+
+        now = db.utcnow()
+        conn.execute("BEGIN")
+        conn.execute(
+            "UPDATE sends SET state='sent', sent_at=?, wa_id=?, delivery='pending', detail=NULL WHERE id=?",
+            (now, result.get("wa_id"), send_id),
+        )
+        conn.execute("UPDATE leads SET account_id=? WHERE id=? AND account_id IS NULL", (aid, lead["id"]))
+        conn.execute(
+            "INSERT INTO conversations (phone, account_id, last_out_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(phone) DO UPDATE SET account_id=COALESCE(account_id, excluded.account_id), "
+            "last_out_at=excluded.last_out_at",
+            (lead["phone"], aid, now),
+        )
+        conn.execute(
+            "INSERT INTO messages (phone, account_id, direction, kind, text, wa_id, status, at) "
+            "VALUES (?, ?, 'out', 'bot', ?, ?, 'pending', ?)",
+            (lead["phone"], aid, text, result.get("wa_id"), now),
+        )
+        conn.execute("UPDATE accounts SET consecutive_fails=0, last_sent_at=?, last_error=NULL WHERE id=?",
+                     (now, aid))
+        conn.execute("UPDATE campaigns SET last_sent_at=? WHERE id=?", (now, campaign["id"]))
+        conn.execute("COMMIT")
+        db.audit("sent", f"{label} v{variant + 1} ({lead['country']})", account_id=aid,
+                 campaign_id=campaign["id"], phone=lead["phone"], conn=conn)
+        return "sent", result.get("wa_id") or ""
+    finally:
+        conn.close()
+
+
+def sweep_reserved() -> int:
+    """A crash mid-send leaves 'reserved'. Mark 'unknown' — never retry it."""
+    conn = db.connect()
+    try:
+        return conn.execute(
+            "UPDATE sends SET state='unknown', detail='interrupted mid-send' WHERE state='reserved'"
+        ).rowcount
+    finally:
+        conn.close()
+
+
+def clear_dry_runs() -> int:
+    """Dry-run rows only preview; real mode removes them so those leads can send."""
+    conn = db.connect()
+    try:
+        return conn.execute("DELETE FROM sends WHERE state='dry'").rowcount
+    finally:
+        conn.close()
+
+
+# --- worker --------------------------------------------------------------------
+# One thread drives every account. Accounts never move in lockstep: each has its
+# own delay range, batch size, breaks, window shift and rest day.
+
+_wake = threading.Event()
+_lock = threading.Lock()
+_status = {"running": False, "last_error": None, "sent_this_run": 0, "notes": {}, "next_at": {}}
+_pace: dict[str, dict] = {}  # account id -> {"next": datetime, "batch_left": int}
+FIRST_DELAY = (5, 90)  # seconds before an account's first send after a start (staggered)
+
+
+def status() -> dict:
+    with _lock:
+        data = dict(_status)
+        data["notes"] = dict(_status["notes"])
+        data["next_at"] = {k: _iso(v) for k, v in _status["next_at"].items()}
+        return data
+
+
+def _set(**values) -> None:
+    with _lock:
+        _status.update(values)
+
+
+def _note(account_id: str, text: str, next_at: datetime | None = None) -> None:
+    with _lock:
+        _status["notes"][account_id] = text
+        if next_at:
+            _status["next_at"][account_id] = next_at
+        else:
+            _status["next_at"].pop(account_id, None)
+
+
+def wake() -> None:
+    _wake.set()
+
+
+def _pace_for(account: dict, now: datetime, cfg: dict) -> dict:
+    pace = _pace.get(account["id"])
+    if pace is None:
+        lo, hi = int(account["delay_min"]), int(account["delay_max"])
+        first = now + timedelta(seconds=random.randint(*FIRST_DELAY))
+        if account["last_sent_at"]:
+            first = max(first, db.parse_utc(account["last_sent_at"]) + timedelta(seconds=random.randint(lo, hi)))
+        pace = {"next": first, "batch_left": random.randint(int(cfg["batch_min"]), int(cfg["batch_max"]))}
+        _pace[account["id"]] = pace
+    return pace
+
+
+def _after_send(account: dict, now: datetime, cfg: dict) -> datetime:
+    pace = _pace_for(account, now, cfg)
+    lo, hi = sorted((int(account["delay_min"]), int(account["delay_max"])))
+    pace["batch_left"] -= 1
+    if pace["batch_left"] <= 0:
+        pace["batch_left"] = random.randint(int(cfg["batch_min"]), int(cfg["batch_max"]))
+        pace["next"] = now + timedelta(minutes=random.uniform(float(cfg["break_min"]), float(cfg["break_max"])))
+    else:
+        pace["next"] = now + timedelta(seconds=random.uniform(lo, hi))
+    return pace["next"]
+
+
+def _summary(reasons: Counter) -> str:
+    if not reasons:
+        return msg("waiting_nothing")
+    return msg("waiting", reasons="; ".join(r for r, _ in reasons.most_common(3)))
+
+
+def any_running() -> bool:
+    return any(c["active"] for c in db.list_campaigns())
+
+
+def ensure_worker(cfg: Config) -> None:
+    with _lock:
+        if _status["running"]:
+            _wake.set()
+            return
+        _status.update(running=True, last_error=None, sent_this_run=0)
+    threading.Thread(target=_loop, args=(cfg,), daemon=True, name="sender").start()
+
+
+def run_campaign(cfg: Config, campaign_id: int) -> None:
+    if not cfg.enabled:
+        raise RuntimeError(msg("run_disabled"))
+    campaign = db.get_campaign(campaign_id)
+    if campaign is None:
+        raise ValueError(msg("campaign_not_found"))
+    errors, _ = risk.check_templates(campaign["templates"])
+    if errors:
+        raise ValueError(msg("run_fix_messages", errors=" ".join(errors)))
+    conn = db.connect()
+    try:
+        leads = conn.execute("SELECT COUNT(*) FROM leads WHERE campaign_id=?", (campaign_id,)).fetchone()[0]
+    finally:
+        conn.close()
+    if not leads:
+        raise ValueError(msg("run_upload_leads"))
+    db.update_campaign(campaign_id, {"active": 1})
+    db.audit("campaign_run", msg("audit_started"), campaign_id=campaign_id)
+    ensure_worker(cfg)
+
+
+def stop_campaign(campaign_id: int) -> None:
+    db.update_campaign(campaign_id, {"active": 0})
+    db.audit("campaign_stop", msg("audit_stopped"), campaign_id=campaign_id)
+    _wake.set()
+
+
+def stop_all(reason: str = "stopped") -> None:
+    conn = db.connect()
+    try:
+        conn.execute("UPDATE campaigns SET active=0")
+    finally:
+        conn.close()
+    db.audit("all_stopped", reason, "warn")
+    _wake.set()
+
+
+def _loop(cfg: Config) -> None:
+    try:
+        if not cfg.dry_run:
+            if clear_dry_runs():
+                db.audit("dry_cleared", msg("audit_dry_cleared"))
+        if sweep_reserved():
+            db.audit("interrupted", msg("audit_interrupted"), "warn")
+        db.audit("sender_start", msg("audit_dry_run") if cfg.dry_run else msg("audit_live"))
+        while True:
+            if not any_running():
+                break
+            now = datetime.now(timezone.utc)
+            on, why = db.kill_switch()
+            if on:
+                for acc in db.list_accounts():
+                    _note(acc["id"], f"Kill switch on — {why}")
+                _wake.wait(30)
+                _wake.clear()
+                continue
+
+            ctx = context(now)
+            rcfg = ctx["risk"]
+            soonest = now + timedelta(seconds=60)
+            sent_any = False
+            accounts = db.list_accounts()
+            accounts.sort(key=lambda a: _pace_for(a, now, rcfg)["next"])
+            for account in accounts:
+                if not any_running() or db.kill_switch()[0]:
+                    break
+                gate = account_gate(account, ctx)
+                if gate:
+                    _note(account["id"], gate)
+                    continue
+                pace = _pace_for(account, now, rcfg)
+                if pace["next"] > now:
+                    _note(account["id"], "Pacing — next send after a random wait", pace["next"])
+                    soonest = min(soonest, pace["next"])
+                    continue
+                reasons: Counter = Counter()
+                item = next_item(account, ctx, reasons)
+                if item is None:
+                    _note(account["id"], _summary(reasons))
+                    continue
+                outcome, detail = send_one(cfg, account, item, ctx)
+                now = datetime.now(timezone.utc)
+                if outcome in ("sent", "dry"):
+                    nxt = _after_send(account, now, rcfg)
+                    word = "Previewed (dry run)" if outcome == "dry" else "Sent"
+                    _note(account["id"], f"{word} {item['kind']} to {item['lead']['country']} at "
+                                         f"{now.strftime('%H:%M')} UTC", nxt)
+                    with _lock:
+                        _status["sent_this_run"] += 1
+                    sent_any = True
+                    soonest = min(soonest, nxt)
+                elif outcome in ("failed", "unknown"):
+                    _note(account["id"], f"Send failed: {detail}")
+                    _after_send(account, now, rcfg)
+                    health.evaluate(db.get_account(account["id"]))
+                elif outcome == "not_sent":
+                    _note(account["id"], f"Not sent: {detail}")
+                    _pace_for(account, now, rcfg)["next"] = now + timedelta(minutes=2)
+                # skipped / duplicate: try again next round
+                ctx = context(now)  # counts changed
+            if sent_any:
+                continue
+            wait = max(1.0, min(60.0, (soonest - datetime.now(timezone.utc)).total_seconds()))
+            _wake.wait(wait)
+            _wake.clear()
+        db.audit("sender_stop", msg("audit_no_campaign"))
+    except Exception as exc:  # noqa: BLE001 — a sender crash must not kill the dashboard
+        _set(last_error=f"Sender error: {exc}"[:300])
+        db.audit("sender_error", str(exc)[:300], "error")
+        stop_all("sender crashed: " + str(exc)[:200])
+    finally:
+        with _lock:
+            _status["running"] = False
+            _status["notes"] = {}
+            _status["next_at"] = {}
+
+
+def preview(limit_per_account: int = 1) -> list[dict]:
+    """What each account would send next right now, ignoring its pacing timer."""
+    now = datetime.now(timezone.utc)
+    ctx = context(now)
+    ctx["campaigns"] = [c for c in db.list_campaigns() if c["active"]] or db.list_campaigns()
+    out = []
+    for account in db.list_accounts():
+        gate = account_gate(account, ctx)
+        if gate:
+            out.append({"account": account["label"], "status": gate})
+            continue
+        reasons: Counter = Counter()
+        item = next_item(account, ctx, reasons)
+        if not item:
+            out.append({"account": account["label"], "status": _summary(reasons)})
+            continue
+        text, variant, problem = message_for(item, account["id"], ctx["acct_total"][account["id"]])
+        out.append({
+            "account": account["label"],
+            "status": "ready",
+            "campaign": item["campaign"]["name"],
+            "phone": item["lead"]["phone"],
+            "country": item["lead"]["country"],
+            "kind": item["kind"],
+            "variant": variant + 1,
+            "text": problem or text,
+        })
+    return out
+
+
+# --- accounts ------------------------------------------------------------------
+
+def create_account(label: str) -> dict:
+    import re
+    label = (label or "").strip()
+    if not label:
+        raise ValueError(msg("acc_need_name"))
+    conn = db.connect()
+    try:
+        n = conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] + 1
+        base = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")[:24] or "acc"
+        aid = f"{base}-{n}"
+        while conn.execute("SELECT 1 FROM accounts WHERE id=?", (aid,)).fetchone():
+            n += 1
+            aid = f"{base}-{n}"
+        lo, hi = risk.new_delay_range(db.risk())
+        conn.execute(
+            "INSERT INTO accounts (id, label, delay_min, delay_max, created_at) VALUES (?, ?, ?, ?, ?)",
+            (aid, label, lo, hi, db.utcnow()),
+        )
+    finally:
+        conn.close()
+    db.audit("account_added", label, account_id=aid)
+    return db.get_account(aid)
+
+
+def update_account_settings(account_id: str, values: dict) -> dict:
+    acc = db.get_account(account_id)
+    if acc is None:
+        raise ValueError(msg("account_not_found"))
+    fields = {}
+    if "label" in values:
+        label = str(values["label"] or "").strip()
+        if not label:
+            raise ValueError(msg("acc_name_required"))
+        fields["label"] = label
+    if "warmup" in values:
+        fields["warmup"] = json.dumps(risk.clean_warmup(values["warmup"]))
+    if "warmup_offset" in values:
+        fields["warmup_offset"] = max(0, min(365, int(values["warmup_offset"] or 0)))
+    if "cap_override" in values:
+        raw = values["cap_override"]
+        fields["cap_override"] = int(raw) if raw not in (None, "", 0, "0") else None
+        if fields["cap_override"] is not None and fields["cap_override"] < 1:
+            raise ValueError(msg("acc_daily_limit"))
+    if "proxy" in values:
+        fields["proxy"] = clean_proxy(values["proxy"], account_id)
+    if "delay_min" in values or "delay_max" in values:
+        lo = int(values.get("delay_min", acc["delay_min"]))
+        hi = int(values.get("delay_max", acc["delay_max"]))
+        if lo < 30 or hi < lo:
+            raise ValueError(msg("acc_wait_range"))
+        fields.update(delay_min=lo, delay_max=hi)
+    db.update_account(account_id, fields)
+    if "warmup" in fields:
+        steps = ", ".join(f"day {r['from_day']}+: {r['cap']}" for r in json.loads(fields["warmup"]))
+        db.audit("warmup_plan", msg("audit_plan_set", steps=steps), account_id=account_id)
+    if "proxy" in fields and fields["proxy"] != acc["proxy"]:
+        db.audit("proxy_set", proxy_label(fields["proxy"]) or msg("audit_proxy_removed"),
+                 account_id=account_id)
+        push_proxy(account_id, fields["proxy"])
+    db.audit("account_settings", ", ".join(sorted(fields)), account_id=account_id)
+    _pace.pop(account_id, None)
+    return db.get_account(account_id)
+
+
+PROXY_SCHEMES = ("http", "https", "socks4", "socks4a", "socks5", "socks5h")
+
+
+def clean_proxy(raw, account_id: str | None = None) -> str | None:
+    """Validate a proxy URL. One proxy per account: two accounts never share an IP."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        parts = urlsplit(text)
+        port = parts.port
+    except ValueError:
+        raise ValueError(msg("proxy_format")) from None
+    if parts.scheme.lower() not in PROXY_SCHEMES:
+        raise ValueError(msg("proxy_scheme", schemes=", ".join(f"{s}://" for s in PROXY_SCHEMES)))
+    if not parts.hostname or not port:
+        raise ValueError(msg("proxy_host_port"))
+    if parts.path not in ("", "/") or parts.query or parts.fragment:
+        raise ValueError(msg("proxy_nothing_after"))
+    key = (parts.hostname.lower(), port)
+    for other in db.list_accounts():
+        if other["id"] == account_id or not other.get("proxy"):
+            continue
+        theirs = urlsplit(other["proxy"])
+        if (theirs.hostname or "").lower() == key[0] and theirs.port == key[1]:
+            raise ValueError(msg("proxy_shared", label=other["label"]))
+    return text
+
+
+def proxy_label(proxy: str | None) -> str:
+    """scheme://host:port — never the user name or password."""
+    if not proxy:
+        return ""
+    parts = urlsplit(proxy)
+    return f"{parts.scheme}://{parts.hostname}:{parts.port}"
+
+
+def push_proxy(account_id: str, proxy: str | None) -> None:
+    """Tell the gateway now; if it is down, the upkeep sync sends it later."""
+    try:
+        gateway.set_proxy(account_id, proxy)
+    except gateway.GatewayError:
+        pass
+
+
+def public_account(account: dict) -> dict:
+    """Account row safe for the browser: the proxy password never leaves the server."""
+    out = dict(account)
+    out["proxy"] = proxy_label(account.get("proxy"))
+    return out
+
+
+def set_account_mode(account_id: str, mode: str) -> None:
+    acc = db.get_account(account_id)
+    if acc is None:
+        raise ValueError(msg("account_not_found"))
+    if mode == "paused":
+        if acc["mode"] == "active":
+            db.update_account(account_id, {"mode": "paused"})
+    elif mode == "active":
+        if acc["mode"] == "stopped" or acc["health"] == "red":
+            health.review_resume(account_id)
+        elif acc["mode"] in ("paused", "retired"):
+            db.update_account(account_id, {"mode": "active"})
+    elif mode == "retired":
+        db.update_account(account_id, {"mode": "retired"})
+    else:
+        raise ValueError(msg("acc_unknown_mode"))
+    db.audit("account_mode", mode, account_id=account_id)
+    _wake.set()
+
+
+def account_view(account: dict, ctx: dict) -> dict:
+    cap = cap_for(account, ctx)
+    st = status()
+    return {
+        **public_account(account),
+        "age": cap.get("age"),
+        "plan": cap.get("plan"),
+        "planned_today": cap.get("planned"),
+        "warmup_held": cap.get("held", False),
+        "next_step": cap.get("next"),
+        "cap_today": cap["cap"],
+        "cap_why": cap["why"],
+        "sent_24h": ctx["acct_24h"][account["id"]],
+        "rest_today": bool(ctx["risk"].get("rest_day")) and risk.is_rest_day(account["id"], ctx["now"].date()),
+        "gate": account_gate(account, ctx),
+        "note": st["notes"].get(account["id"]),
+        "next_at": st["next_at"].get(account["id"]),
+        "windows_today": {
+            code: {"used": ctx["acct_window"][(account["id"], code)],
+                   "cap": risk.window_cap(account["id"], code, ctx["days"][code], ctx["risk"])}
+            for code in ctx["windows"]
+        },
+    }
+
+
+def accounts_view() -> list[dict]:
+    ctx = context(datetime.now(timezone.utc))
+    return [account_view(a, ctx) for a in db.list_accounts(include_retired=True)]
+
+
+# --- inbox ---------------------------------------------------------------------
+
+def conversations(only_unread: bool = False, search: str = "", leads_only: bool = False) -> list[dict]:
+    conn = db.connect()
+    try:
+        sql = (
+            "SELECT c.*, a.label account_label, "
+            "(SELECT data FROM leads WHERE phone=c.phone ORDER BY id LIMIT 1) lead_data, "
+            "(SELECT name FROM campaigns WHERE id=(SELECT campaign_id FROM leads WHERE phone=c.phone "
+            " ORDER BY id LIMIT 1)) campaign "
+            "FROM conversations c LEFT JOIN accounts a ON a.id=c.account_id WHERE c.last_in_at IS NOT NULL"
+        )
+        params: list = []
+        if only_unread:
+            sql += " AND c.unread > 0"
+        if leads_only:
+            sql += " AND EXISTS (SELECT 1 FROM leads WHERE phone=c.phone)"
+        if search:
+            sql += " AND (c.phone LIKE ? OR c.last_text LIKE ? OR c.contact_name LIKE ?)"
+            params += [f"%{search}%", f"%{search}%", f"%{search}%"]
+        rows = conn.execute(sql + " ORDER BY c.last_in_at DESC LIMIT 300", params).fetchall()
+    finally:
+        conn.close()
+    out = []
+    for r in rows:
+        data = json.loads(r["lead_data"] or "{}")
+        lower = {k.lower(): v for k, v in data.items()}
+        out.append({
+            "phone": r["phone"], "account_id": r["account_id"], "account": r["account_label"],
+            "name": lower.get("name") or lower.get("business_name") or lower.get("first_name")
+            or r["contact_name"] or "",
+            "lead": r["lead_data"] is not None,
+            "campaign": r["campaign"], "last_in_at": r["last_in_at"], "last_text": r["last_text"],
+            "unread": r["unread"], "opted_out": bool(r["opted_out"]),
+        })
+    return out
+
+
+def inbox_version() -> str:
+    """Changes whenever a message arrives, is sent, or gets a new tick: the Inbox redraws then."""
+    conn = db.connect()
+    try:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(id), 0), COUNT(*), "
+            "SUM(CASE WHEN status='read' THEN 1 ELSE 0 END), SUM(CASE WHEN status='delivered' THEN 1 ELSE 0 END), "
+            "(SELECT COALESCE(SUM(unread), 0) FROM conversations) FROM messages"
+        ).fetchone()
+    finally:
+        conn.close()
+    return "-".join(str(v or 0) for v in row)
+
+
+def thread(phone: str) -> dict:
+    conn = db.connect()
+    try:
+        chat = conn.execute(
+            "SELECT c.*, a.label account_label, a.conn_state FROM conversations c "
+            "LEFT JOIN accounts a ON a.id=c.account_id WHERE c.phone=?", (phone,)
+        ).fetchone()
+        if chat is None:
+            raise ValueError(msg("chat_not_found"))
+        msgs = [dict(r) for r in conn.execute(
+            "SELECT direction, kind, text, status, at, media, media_type FROM messages WHERE phone=? ORDER BY at, id",
+            (phone,))]
+        conn.execute("UPDATE conversations SET unread=0 WHERE phone=?", (phone,))
+    finally:
+        conn.close()
+    return {"phone": phone, "account": chat["account_label"], "account_id": chat["account_id"],
+            "conn_state": chat["conn_state"], "opted_out": bool(chat["opted_out"]), "messages": msgs}
+
+
+REPLY_TYPING_MS = 0  # dashboard replies go out at once; automatic campaign sends keep 2-12 s typing
+
+
+def reply(cfg: Config, phone: str, text: str) -> dict:
+    """A person answers a lead who wrote first, from the same account. Outside the caps.
+
+    LOCKED RULE (owner's decision — do not change): a reply always goes out from
+    the number that owns the chat (conversations.account_id = the first number the
+    person wrote to / was messaged from). Never another number, never a fallback
+    when that number is offline. Guarded by check_reply_same_number in selfcheck.
+    """
+    text = (text or "").strip()
+    if not text:
+        raise ValueError(msg("reply_empty"))
+    if len(text) > 4000:
+        raise ValueError(msg("reply_too_long"))
+    conn = db.connect()
+    try:
+        chat = conn.execute("SELECT * FROM conversations WHERE phone=?", (phone,)).fetchone()
+    finally:
+        conn.close()
+    if chat is None or not chat["last_in_at"]:
+        raise ValueError(msg("reply_wrote_first"))
+    if chat["opted_out"]:
+        raise ValueError(msg("reply_said_stop"))
+    account = db.get_account(chat["account_id"]) if chat["account_id"] else None
+    if account is None:
+        raise ValueError(msg("reply_no_owner"))
+    if account["conn_state"] != "connected":
+        raise ValueError(msg("reply_not_connected", label=account["label"]))
+    # Test mode (dry_run) blocks automatic campaign sends only. A reply typed here by a
+    # person, to someone who wrote first, always goes out.
+    try:
+        # A person's reply: no typing delay and it skips the campaign queue.
+        result = gateway.send(account["id"], phone, text, typing_ms=REPLY_TYPING_MS, priority=True)
+    except gateway.GatewayError as exc:
+        raise ValueError(msg("not_sent", error=exc)) from None
+    now = db.utcnow()
+    conn = db.connect()
+    try:
+        conn.execute(
+            "INSERT INTO messages (phone, account_id, direction, kind, text, wa_id, status, at) "
+            "VALUES (?, ?, 'out', 'dashboard', ?, ?, 'pending', ?)",
+            (phone, account["id"], text, result.get("wa_id"), now),
+        )
+        conn.execute("UPDATE conversations SET last_out_at=?, last_manual_at=?, unread=0 WHERE phone=?",
+                     (now, now, phone))
+    finally:
+        conn.close()
+    db.audit("inbox_reply", text[:80], account_id=account["id"], phone=phone)
+    return {"ok": True}
+
+
+MEDIA_MAX_BYTES = 16 * 1024 * 1024  # WhatsApp's limit for photos and videos
+
+
+def media_kind(mimetype: str, voice: bool = False) -> str:
+    if voice:
+        return "voice"  # recorded in the dashboard: sent as a WhatsApp voice note
+    if mimetype.startswith("image/") and mimetype != "image/svg+xml":
+        return "image"
+    if mimetype.startswith("video/"):
+        return "video"
+    if mimetype.startswith("audio/"):
+        return "audio"
+    return "document"
+
+
+def reply_media(cfg: Config, phone: str, file_name: str, mimetype: str, original: str, caption: str = "",
+                voice: bool = False) -> dict:
+    """Send a photo / video / document to someone who wrote first.
+
+    Same LOCKED RULE as reply(): it goes from the number that owns the chat, never
+    another one, and is refused when that number is offline.
+    """
+    caption = (caption or "").strip()[:4000]
+    conn = db.connect()
+    try:
+        chat = conn.execute("SELECT * FROM conversations WHERE phone=?", (phone,)).fetchone()
+    finally:
+        conn.close()
+    if chat is None or not chat["last_in_at"]:
+        raise ValueError(msg("reply_wrote_first"))
+    if chat["opted_out"]:
+        raise ValueError(msg("reply_said_stop"))
+    account = db.get_account(chat["account_id"]) if chat["account_id"] else None
+    if account is None:
+        raise ValueError(msg("reply_no_owner"))
+    if account["conn_state"] != "connected":
+        raise ValueError(msg("reply_not_connected", label=account["label"]))
+    kind = media_kind(mimetype, voice)
+    if kind == "voice":
+        caption = ""  # voice notes have no caption on WhatsApp
+    try:
+        result = gateway.send_media(account["id"], phone, file_name, kind, mimetype, original, caption)
+    except gateway.GatewayError as exc:
+        raise ValueError(msg("not_sent", error=exc)) from None
+    now = db.utcnow()
+    conn = db.connect()
+    try:
+        conn.execute(
+            "INSERT INTO messages (phone, account_id, direction, kind, text, wa_id, status, at, media, media_type) "
+            "VALUES (?, ?, 'out', 'dashboard', ?, ?, 'pending', ?, ?, ?)",
+            (phone, account["id"], caption, result.get("wa_id"), now, file_name, kind),
+        )
+        conn.execute("UPDATE conversations SET last_out_at=?, last_manual_at=?, unread=0 WHERE phone=?",
+                     (now, now, phone))
+    finally:
+        conn.close()
+    db.audit("inbox_reply", f"[{kind}] {original} {caption[:60]}".strip(), account_id=account["id"], phone=phone)
+    return {"ok": True, "media": file_name, "media_type": kind}
+
+
+# --- reports -------------------------------------------------------------------
+
+def campaign_report(campaign_id: int) -> dict:
+    campaign = db.get_campaign(campaign_id)
+    if campaign is None:
+        raise ValueError(msg("campaign_not_found"))
+    now = datetime.now(timezone.utc)
+    ctx = context(now)
+    conn = db.connect()
+    try:
+        total = conn.execute("SELECT COUNT(*) FROM leads WHERE campaign_id=?", (campaign_id,)).fetchone()[0]
+        warm = conn.execute("SELECT COUNT(*) FROM leads WHERE campaign_id=? AND warm=1",
+                            (campaign_id,)).fetchone()[0]
+        first = Counter({r["state"]: r["n"] for r in conn.execute(
+            "SELECT state, COUNT(*) n FROM sends WHERE campaign_id=? AND step=0 GROUP BY state", (campaign_id,))})
+        followups = conn.execute(
+            "SELECT COUNT(*) FROM sends WHERE campaign_id=? AND step>0 AND state='sent'", (campaign_id,)
+        ).fetchone()[0]
+        replied = conn.execute(
+            "SELECT COUNT(*) FROM sends s JOIN conversations c ON c.phone=s.phone "
+            "WHERE s.campaign_id=? AND s.step=0 AND s.state='sent' AND c.last_in_at >= s.sent_at",
+            (campaign_id,),
+        ).fetchone()[0]
+        opted = conn.execute(
+            "SELECT COUNT(*) FROM leads l JOIN conversations c ON c.phone=l.phone "
+            "WHERE l.campaign_id=? AND c.opted_out=1", (campaign_id,)
+        ).fetchone()[0]
+        delivery = Counter({(r["delivery"] or "pending"): r["n"] for r in conn.execute(
+            "SELECT delivery, COUNT(*) n FROM sends WHERE campaign_id=? AND state='sent' GROUP BY delivery",
+            (campaign_id,))})
+        by_account = [dict(r) for r in conn.execute(
+            "SELECT a.label, s.account_id, COUNT(*) sent, "
+            "SUM(CASE WHEN s.delivery IN ('delivered','read') THEN 1 ELSE 0 END) delivered "
+            "FROM sends s LEFT JOIN accounts a ON a.id=s.account_id "
+            "WHERE s.campaign_id=? AND s.state='sent' GROUP BY s.account_id ORDER BY sent DESC",
+            (campaign_id,))]
+        blocks = [dict(r) for r in conn.execute(
+            "SELECT b.*, a.label FROM campaign_blocks b LEFT JOIN accounts a ON a.id=b.account_id "
+            "WHERE b.campaign_id=?", (campaign_id,))]
+        by_day = [dict(r) for r in conn.execute(
+            "SELECT day, SUM(CASE WHEN step=0 AND state='sent' THEN 1 ELSE 0 END) new, "
+            "SUM(CASE WHEN step>0 AND state='sent' THEN 1 ELSE 0 END) followup, "
+            "SUM(CASE WHEN state IN ('failed','unknown','skipped') THEN 1 ELSE 0 END) problems, "
+            "SUM(CASE WHEN state='dry' THEN 1 ELSE 0 END) dry "
+            "FROM sends WHERE campaign_id=? GROUP BY day ORDER BY day DESC LIMIT 30", (campaign_id,))]
+    finally:
+        conn.close()
+    sent = first["sent"]
+    today = []
+    for code in ctx["windows"]:
+        lim = campaign["limits"].get(code) or {}
+        today.append({
+            "country": code,
+            "new": ctx["camp_country"][(campaign_id, code, "new")], "new_cap": lim.get("new", 0),
+            "followup": ctx["camp_country"][(campaign_id, code, "followup")],
+            "followup_cap": lim.get("followup", 0),
+        })
+    errors, warnings = risk.check_templates(campaign["templates"])
+    return {
+        "campaign": campaign,
+        "total": total, "warm": warm, "sent": sent,
+        "pending": max(0, total - sum(v for k, v in first.items() if k != "dry")),
+        "dry": first["dry"],
+        "problems": first["failed"] + first["unknown"] + first["skipped"],
+        "followups_sent": followups, "replied": replied, "opted_out": opted,
+        "reply_rate": round(100.0 * replied / sent, 1) if sent else None,
+        "delivered": delivery["delivered"] + delivery["read"], "read": delivery["read"],
+        "one_tick": delivery["server_ack"] + delivery["pending"], "delivery_errors": delivery["error"],
+        "by_account": by_account, "blocks": blocks, "today": today, "by_day": by_day,
+        "template_errors": errors, "template_warnings": warnings,
+    }
+
+
+def overview() -> dict:
+    now = datetime.now(timezone.utc)
+    ctx = context(now)
+    accounts = [account_view(a, ctx) for a in db.list_accounts()]
+    conn = db.connect()
+    try:
+        since = _iso(now - timedelta(hours=24))
+        sent_24h = conn.execute("SELECT COUNT(*) FROM sends WHERE state='sent' AND sent_at >= ?",
+                                (since,)).fetchone()[0]
+        replies_24h = conn.execute("SELECT COUNT(*) FROM messages WHERE direction='in' AND at >= ?",
+                                   (since,)).fetchone()[0]
+        unread = conn.execute("SELECT COUNT(*) FROM conversations WHERE unread > 0").fetchone()[0]
+        optouts_24h = conn.execute("SELECT COUNT(*) FROM conversations WHERE opted_out_at >= ?",
+                                   (since,)).fetchone()[0]
+        recent = [dict(r) for r in conn.execute(
+            "SELECT a.at, a.level, a.action, a.detail, a.phone, ac.label account FROM audit a "
+            "LEFT JOIN accounts ac ON ac.id=a.account_id "
+            "WHERE a.action NOT IN ('connection','dry_send') ORDER BY a.id DESC LIMIT 12")]
+    finally:
+        conn.close()
+    on, why = db.kill_switch()
+    campaigns = []
+    for c in db.list_campaigns():
+        campaigns.append({"id": c["id"], "name": c["name"], "active": c["active"],
+                          "lead_type": c["lead_type"]})
+    return {
+        "kill_switch": on, "kill_reason": why,
+        "dry_run": bool(_cfg and _cfg.dry_run), "enabled": bool(_cfg and _cfg.enabled),
+        "accounts": accounts, "campaigns": campaigns,
+        "sent_24h": sent_24h, "replies_24h": replies_24h, "unread": unread, "optouts_24h": optouts_24h,
+        "connected": sum(1 for a in accounts if a["conn_state"] == "connected"),
+        "red": sum(1 for a in accounts if a["health"] == "red"),
+        "yellow": sum(1 for a in accounts if a["health"] == "yellow"),
+        "worker": status(), "recent": recent,
+        "last_backup_at": db.get_setting("last_backup_at") or "",
+    }
+
+
+def _cell(value) -> str:
+    """Spreadsheet-safe: a cell starting with = + - @ would run as a formula."""
+    text = "" if value is None else str(value)
+    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") and not PHONE_CELL.match(text) else text
+
+
+def export_csv(campaign_id: int) -> str:
+    conn = db.connect()
+    try:
+        leads = conn.execute(
+            "SELECT l.*, a.label account FROM leads l LEFT JOIN accounts a ON a.id=l.account_id "
+            "WHERE l.campaign_id=? ORDER BY l.id", (campaign_id,)).fetchall()
+        sends: dict[int, dict[int, dict]] = {}
+        for row in conn.execute(
+            "SELECT lead_id, step, state, delivery, sent_at FROM sends WHERE campaign_id=?", (campaign_id,)
+        ):
+            sends.setdefault(row["lead_id"], {})[row["step"]] = dict(row)
+        chats = {r["phone"]: dict(r) for r in conn.execute("SELECT * FROM conversations")}
+    finally:
+        conn.close()
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(["phone", "name", "country", "time_zone", "warm", "account", "first", "first_delivery",
+                     "follow-up 1", "follow-up 2", "follow-up 3", "replied_at", "opted_out"])
+    for lead in leads:
+        data = {k.lower(): v for k, v in json.loads(lead["data"]).items()}
+        steps = sends.get(lead["id"], {})
+        chat = chats.get(lead["phone"]) or {}
+        first_at = (steps.get(0) or {}).get("sent_at")
+        replied = chat.get("last_in_at") if first_at and (chat.get("last_in_at") or "") >= first_at else ""
+        writer.writerow([_cell(v) for v in [
+            lead["phone"], data.get("name") or data.get("business_name", ""), lead["country"],
+            lead["tz"] or "main zone", "yes" if lead["warm"] else "", lead["account"] or "",
+            (steps.get(0) or {}).get("state", ""), (steps.get(0) or {}).get("delivery") or "",
+            *[(steps.get(i) or {}).get("state", "") for i in (1, 2, 3)],
+            replied or "", "yes" if chat.get("opted_out") else "",
+        ]])
+    return out.getvalue()
+
+
+# --- setup ---------------------------------------------------------------------
+
+def setup(cfg: Config) -> None:
+    global _cfg
+    _cfg = cfg
+    db.init(cfg.db_file)
+    gateway.configure(cfg.gateway_url, cfg.gateway_token)
+
+
+def today_utc() -> date:
+    return datetime.now(timezone.utc).date()

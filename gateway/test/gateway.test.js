@@ -1,0 +1,222 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { test } from 'node:test'
+import { Outbox } from '../src/outbox.js'
+import { createServer } from '../src/server.js'
+import { httpError, saveProxy, SessionManager } from '../src/sessions.js'
+import {
+  backoffMs,
+  closeAction,
+  isIgnoredJid,
+  jidToPhone,
+  messageText,
+  parseProxy,
+  phoneToJid,
+  statusWord,
+  typingMs,
+  validAccountId,
+} from '../src/util.js'
+
+test('phone and jid helpers', () => {
+  assert.equal(phoneToJid('+1 (555) 123-4567'), '15551234567@s.whatsapp.net')
+  assert.equal(phoneToJid('123'), null)
+  assert.equal(jidToPhone('447700900001:12@s.whatsapp.net'), '+447700900001')
+  assert.equal(jidToPhone('123456789@lid'), null)
+  assert.equal(jidToPhone(undefined), null)
+  assert.ok(isIgnoredJid('123-456@g.us'))
+  assert.ok(isIgnoredJid('status@broadcast'))
+  assert.ok(!isIgnoredJid('15551234567@s.whatsapp.net'))
+  assert.ok(validAccountId('acc_1') && !validAccountId('../x') && !validAccountId(''))
+})
+
+test('backoff grows, caps at 10 min, jitters', () => {
+  assert.equal(backoffMs(0, () => 0.5), 5000)
+  assert.equal(backoffMs(1, () => 0.5), 10000)
+  assert.equal(backoffMs(50, () => 0.5), 600000)
+  assert.equal(backoffMs(0, () => 0), 4000)
+  assert.equal(backoffMs(0, () => 1), 6000)
+})
+
+test('close codes never auto re-link', () => {
+  assert.equal(closeAction(401, true).state, 'logged_out')
+  assert.equal(closeAction(401, true).action, 'stop')
+  assert.equal(closeAction(403, true).state, 'banned')
+  assert.equal(closeAction(440, true).state, 'replaced')
+  assert.equal(closeAction(515, false).action, 'restart')
+  assert.equal(closeAction(408, true).action, 'reconnect')
+  assert.equal(closeAction(408, false).state, 'qr_expired')
+})
+
+test('message text and status words', () => {
+  assert.equal(messageText({ conversation: 'hi' }), 'hi')
+  assert.equal(messageText({ extendedTextMessage: { text: 'yo' } }), 'yo')
+  assert.equal(messageText({ imageMessage: {} }), '[image]')
+  assert.equal(messageText({ ephemeralMessage: { message: { conversation: 'eph' } } }), 'eph')
+  assert.equal(messageText({ protocolMessage: {} }), null)
+  assert.equal(statusWord(2), 'server_ack')
+  assert.equal(statusWord(3), 'delivered')
+  assert.equal(statusWord(4), 'read')
+  assert.equal(statusWord(0), 'error')
+  assert.equal(typingMs('x'.repeat(10)), 2000)
+  assert.equal(typingMs('x'.repeat(1000)), 12000)
+  assert.equal(typingMs('hi', 99999), 15000)
+})
+
+test('outbox keeps events until the dashboard accepts them', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'outbox-'))
+  const file = path.join(dir, 'outbox.json')
+  let up = false
+  const got = []
+  const fetchImpl = async (_url, opts) => {
+    if (!up) throw new Error('down')
+    assert.equal(opts.headers.authorization, 'Bearer tok')
+    got.push(...JSON.parse(opts.body).events)
+    return { ok: true, status: 200 }
+  }
+  const quiet = { warn() {}, error() {} }
+  const box = new Outbox({ file, url: 'http://x', token: 'tok', fetchImpl, log: quiet })
+  box.push({ type: 'message', account: 'a', phone: '+1', text: 'STOP' })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(box.queue.length, 1)
+  clearTimeout(box.retryTimer)
+  box.retryTimer = null
+  // survives a restart
+  const again = new Outbox({ file, url: 'http://x', token: 'tok', fetchImpl, log: quiet })
+  assert.equal(again.queue.length, 1)
+  up = true
+  await again.flush()
+  assert.equal(again.queue.length, 0)
+  assert.equal(got[0].text, 'STOP')
+  assert.ok(got[0].event_id)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('server: token required, routes, validation', async () => {
+  const sent = []
+  const fake = {
+    list: () => [{ id: 'a1', state: 'connected' }],
+    get: (id) => {
+      if (id !== 'a1') throw httpError(404, 'unknown account')
+      return {
+        info: () => ({ id, state: 'connected' }),
+        send: async (to, text) => {
+          sent.push({ to, text })
+          return { wa_id: 'W1' }
+        },
+      }
+    },
+    qrImage: async () => null,
+    start: async (id, proxy) => ({ id, state: 'linking', proxy }),
+  }
+  const token = 'x'.repeat(32)
+  const server = createServer({ manager: fake, token, version: 't' })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  const base = `http://127.0.0.1:${server.address().port}`
+  const auth = { authorization: `Bearer ${token}`, 'content-type': 'application/json' }
+  try {
+    assert.equal((await fetch(`${base}/health`)).status, 401)
+    assert.equal((await fetch(`${base}/health`, { headers: { authorization: 'Bearer wrong' } })).status, 401)
+    const health = await (await fetch(`${base}/health`, { headers: auth })).json()
+    assert.equal(health.ok, true)
+    const acct = await (await fetch(`${base}/accounts/a1`, { headers: auth })).json()
+    assert.equal(acct.state, 'connected')
+    assert.equal((await fetch(`${base}/accounts/zz`, { headers: auth })).status, 404)
+    const bad = await fetch(`${base}/accounts/a1/send`, { method: 'POST', headers: auth, body: '{"to":"+1"}' })
+    assert.equal(bad.status, 400)
+    const ok = await fetch(`${base}/accounts/a1/send`, {
+      method: 'POST', headers: auth, body: JSON.stringify({ to: '+15551234567', text: 'Hi' }),
+    })
+    assert.equal(ok.status, 200)
+    assert.equal((await ok.json()).wa_id, 'W1')
+    assert.deepEqual(sent, [{ to: '+15551234567', text: 'Hi' }])
+    const badProxy = await fetch(`${base}/accounts/a1/start`, { method: 'POST', headers: auth, body: '{"proxy":"ftp://x:1"}' })
+    assert.equal(badProxy.status, 400)
+    const withProxy = await fetch(`${base}/accounts/a1/start`, {
+      method: 'POST', headers: auth, body: JSON.stringify({ proxy: 'socks5://h:1080' }),
+    })
+    assert.equal((await withProxy.json()).proxy, 'socks5://h:1080')
+    const keep = await (await fetch(`${base}/accounts/a1/start`, { method: 'POST', headers: auth })).json()
+    assert.equal(keep.proxy, undefined)
+  } finally {
+    server.close()
+  }
+  assert.throws(() => createServer({ manager: fake, token: 'short' }))
+})
+
+test('proxy: parsed, label hides the password, bad URLs throw', () => {
+  assert.equal(parseProxy(''), null)
+  assert.equal(parseProxy(null), null)
+  const p = parseProxy('socks5://user:secret@10.0.0.1:1080')
+  assert.equal(p.label, 'socks5://10.0.0.1:1080')
+  assert.equal(p.scheme, 'socks5')
+  assert.ok(!p.label.includes('secret'))
+  assert.throws(() => parseProxy('ftp://h:21'))
+  assert.throws(() => parseProxy('socks5://hostonly'))
+  assert.throws(() => parseProxy('not a url'))
+})
+
+test('proxy: saved owner-only next to the session, read back by a new session', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-proxy-'))
+  const manager = new SessionManager({ sessionsDir: dir, outbox: null, log: { info() {}, warn() {}, error() {} } })
+  const res = await manager.setProxy('acc1', 'http://u:p@1.2.3.4:8080')
+  assert.equal(res.proxy, 'http://1.2.3.4:8080')
+  const file = path.join(dir, 'acc1', 'proxy.json')
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600)
+  const s = manager.get('acc1', true)
+  assert.equal(s.info().proxy, 'http://1.2.3.4:8080')
+  await assert.rejects(manager.setProxy('acc1', 'bogus://x'), (e) => e.status === 400)
+  saveProxy(path.join(dir, 'acc1'), null)
+  assert.ok(!fs.existsSync(file))
+  // A broken proxy file blocks connecting instead of falling back to a direct connection.
+  fs.writeFileSync(file, '{"url":"bogus://x"}')
+  const broken = new SessionManager({ sessionsDir: dir, outbox: null, log: { info() {}, warn() {}, error() {} } })
+  const b = broken.get('acc1', true)
+  b.wanted = true
+  await assert.rejects(b.connect(), /proxy setting is broken/)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('media: only files inside the media folder can be sent', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-media-'))
+  const media = path.join(dir, 'media')
+  fs.mkdirSync(media)
+  fs.writeFileSync(path.join(media, 'a.png'), 'x')
+  fs.writeFileSync(path.join(dir, 'secret.txt'), 'nope')
+  const manager = new SessionManager({ sessionsDir: path.join(dir, 's'), outbox: null, mediaDir: media,
+    log: { info() {}, warn() {}, error() {} } })
+  const s = manager.get('acc1', true)
+  const sent = []
+  s.state = 'connected'
+  s.sock = { sendMessage: async (jid, content) => { sent.push({ jid, content }); return { key: { id: 'X1' }, message: {} } } }
+  await assert.rejects(s.sendMedia({ phone: '+15551234567', file: '../secret.txt', kind: 'document' }), (e) => e.status === 400)
+  await assert.rejects(s.sendMedia({ phone: '+15551234567', file: 'missing.png', kind: 'image' }), (e) => e.status === 400)
+  const res = await s.sendMedia({ phone: '+15551234567', file: 'a.png', kind: 'image', mimetype: 'image/png', caption: 'hi' })
+  assert.equal(res.wa_id, 'X1')
+  assert.equal(sent[0].content.caption, 'hi')
+  assert.ok(Buffer.isBuffer(sent[0].content.image))
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('voice: a browser WebM recording is sent as an OGG Opus voice note', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const ffmpeg = (await import('ffmpeg-static')).default
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-voice-'))
+  const media = path.join(dir, 'media')
+  fs.mkdirSync(media)
+  execFileSync(ffmpeg, ['-loglevel', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1', '-c:a', 'libopus',
+    path.join(media, 'voice.webm')])
+  const manager = new SessionManager({ sessionsDir: path.join(dir, 's'), outbox: null, mediaDir: media,
+    log: { info() {}, warn() {}, error() {} } })
+  const s = manager.get('acc1', true)
+  const sent = []
+  s.state = 'connected'
+  s.sock = { sendMessage: async (jid, content) => { sent.push(content); return { key: { id: 'V1' }, message: {} } } }
+  await s.sendMedia({ phone: '+15551234567', file: 'voice.webm', kind: 'voice', mimetype: 'audio/webm' })
+  assert.equal(sent[0].ptt, true)
+  assert.equal(sent[0].mimetype, 'audio/ogg; codecs=opus')
+  assert.equal(sent[0].audio.subarray(0, 4).toString(), 'OggS') // a real Ogg file
+  assert.ok(!fs.existsSync(path.join(media, 'voice.webm.ogg'))) // temporary file cleaned up
+  fs.rmSync(dir, { recursive: true, force: true })
+})

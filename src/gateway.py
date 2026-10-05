@@ -1,0 +1,108 @@
+"""HTTP client for the local WA gateway (Node + Baileys on 127.0.0.1)."""
+
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.request
+
+from texts import msg
+
+_base = "http://127.0.0.1:8790"
+_token = ""
+
+
+class GatewayError(Exception):
+    """status: HTTP status, 0 = gateway not reachable (nothing was sent)."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+def configure(base_url: str, token: str) -> None:
+    global _base, _token
+    _base, _token = base_url.rstrip("/"), token
+
+
+def _call(method: str, path: str, body: dict | None = None, timeout: float = 15) -> dict:
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        _base + path,
+        data=data,
+        method=method,
+        headers={"authorization": f"Bearer {_token}", "content-type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as res:  # noqa: S310 — localhost only
+            return json.loads(res.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        try:
+            message = json.loads(exc.read() or b"{}").get("error") or str(exc)
+        except ValueError:
+            message = str(exc)
+        raise GatewayError(exc.code, message) from None
+    except (urllib.error.URLError, ConnectionError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise GatewayError(0, msg("gw_unreachable", reason=reason)) from None
+    except TimeoutError:
+        # The request reached the gateway; a send may or may not have gone out.
+        raise GatewayError(504, msg("gw_timeout")) from None
+
+
+def health() -> dict:
+    return _call("GET", "/health", timeout=3)
+
+
+def accounts() -> list[dict]:
+    return _call("GET", "/accounts", timeout=5).get("accounts", [])
+
+
+def account(account_id: str) -> dict:
+    return _call("GET", f"/accounts/{account_id}", timeout=5)
+
+
+def start(account_id: str, proxy: str | None = None) -> dict:
+    """proxy: the account's own proxy URL, or None for a direct connection."""
+    return _call("POST", f"/accounts/{account_id}/start", {"proxy": proxy})
+
+
+def relink(account_id: str, proxy: str | None = None) -> dict:
+    return _call("POST", f"/accounts/{account_id}/relink", {"proxy": proxy})
+
+
+def send_media(account_id: str, phone: str, file: str, kind: str, mimetype: str, filename: str,
+               caption: str = "") -> dict:
+    """Send a file that sits in uploads/media (by name). Returns {"wa_id", "at"}."""
+    return _call("POST", f"/accounts/{account_id}/send-media",
+                 {"to": phone, "file": file, "kind": kind, "mimetype": mimetype, "filename": filename,
+                  "caption": caption}, timeout=120)
+
+
+def pairing_code(account_id: str, phone: str) -> dict:
+    """Ask WhatsApp for an 8-character code to type on the phone instead of scanning."""
+    return _call("POST", f"/accounts/{account_id}/pair", {"phone": phone}, timeout=30)
+
+
+def set_proxy(account_id: str, proxy: str | None) -> dict:
+    """Save the proxy in the gateway; a running session reconnects through it."""
+    return _call("POST", f"/accounts/{account_id}/proxy", {"proxy": proxy})
+
+
+def stop(account_id: str) -> dict:
+    return _call("POST", f"/accounts/{account_id}/stop")
+
+
+def remove(account_id: str) -> dict:
+    return _call("DELETE", f"/accounts/{account_id}")
+
+
+def send(account_id: str, phone: str, text: str, typing_ms: int | None = None, priority: bool = False) -> dict:
+    """Shows typing (by default 2-12 s, scaled to length; typing_ms overrides), then sends.
+    Returns {"wa_id", "at"}."""
+    body = {"to": phone, "text": text}
+    if typing_ms is not None:
+        body["typing_ms"] = int(typing_ms)
+    if priority:
+        body["priority"] = True  # a person's reply: goes out at once, not after campaign sends
+    return _call("POST", f"/accounts/{account_id}/send", body, timeout=60)
