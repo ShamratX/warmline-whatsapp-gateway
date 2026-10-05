@@ -25,10 +25,11 @@ WhatsApp Business accounts (your SIMs, linked once by QR)
 
 ## 1. Install (once)
 
-Needs **Python 3.9+** and **Node.js 20+**. Set the computer to never sleep.
+Needs **git**, **Python 3.9+** and **Node.js 20+**. Set the computer to never sleep.
 
 ```bash
-cd ~/Desktop/wa-messenger
+git clone https://github.com/ShamratX/wa-messenger.git
+cd wa-messenger
 python3 -m venv .venv
 .venv/bin/python3 -m pip install -r requirements.txt
 .venv/bin/python3 wa.py setup
@@ -39,6 +40,23 @@ python3 -m venv .venv
 It starts in **dry run**: nothing is sent.
 
 Windows: use `.venv\Scripts\python.exe` instead of `.venv/bin/python3`.
+
+The repository is private: if the clone asks you to log in, run `gh auth login` first.
+Git carries only the code. `config.yaml`, `data/` and `gateway/sessions/` (your settings,
+chats and WhatsApp logins) are never in git.
+
+### Using it from more than one device
+
+Run the app on **one computer only** (the always-on one). A WhatsApp number can be
+connected in one place: the same number on two computers logs one of them out.
+Open the dashboard from your other computers and phone in a browser instead
+(see *HTTPS from outside your home* under Security).
+
+To move the app to a new computer: stop it on the old one, clone and install on the new
+one, then copy `config.yaml`, `data/` and `gateway/sessions/` from the old computer
+(USB stick, never git). Your numbers stay connected and your chats come with you.
+
+Updating the code on any computer: `git pull`, then restart the app.
 
 ## 2. Start
 
