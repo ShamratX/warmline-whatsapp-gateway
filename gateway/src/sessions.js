@@ -28,6 +28,7 @@ import {
   messageText,
   parseProxy,
   phoneToJid,
+  quoteOptions,
   quotedOf,
   reactionOf,
   safeMediaName,
@@ -433,7 +434,7 @@ class Session {
   }
 
   // Photo / video / document from the dashboard's media folder (never any other path).
-  async sendMedia({ phone, file, kind, mimetype, filename, caption }) {
+  async sendMedia({ phone, file, kind, mimetype, filename, caption, quote = null }) {
     if (this.state !== 'connected' || !this.sock) throw httpError(409, `account is ${this.state}`)
     const jid = phoneToJid(phone)
     if (!jid) throw httpError(400, 'invalid phone')
@@ -451,11 +452,38 @@ class Session {
     else if (kind === 'image') content = { image: fs.readFileSync(full), caption: text, mimetype }
     else if (kind === 'video') content = { video: fs.readFileSync(full), caption: text, mimetype }
     else content = { document: fs.readFileSync(full), mimetype: mimetype || 'application/octet-stream', fileName: filename || 'file', caption: text }
-    const msg = await this.sock.sendMessage(jid, content)
+    const msg = await this.sock.sendMessage(jid, content, quoteOptions(jid, quote))
     const id = msg?.key?.id
     if (!id) throw httpError(502, 'WhatsApp returned no message id')
     this.remember(id, msg.message)
     return { wa_id: id, at: new Date().toISOString() }
+  }
+
+  // React to a message with an emoji ('' takes the reaction back).
+  async react(phone, waId, fromMe, emoji) {
+    const sock = this.needLive()
+    const jid = phoneToJid(phone)
+    if (!jid || typeof waId !== 'string' || !waId) throw httpError(400, 'invalid request')
+    await sock.sendMessage(jid, { react: { text: String(emoji || '').slice(0, 16), key: { remoteJid: jid, fromMe: Boolean(fromMe), id: waId } } })
+    return { ok: true }
+  }
+
+  // Change the text of a message we sent (WhatsApp allows it for 15 minutes).
+  async edit(phone, waId, text) {
+    const sock = this.needLive()
+    const jid = phoneToJid(phone)
+    if (!jid || typeof waId !== 'string' || !waId || typeof text !== 'string' || !text.trim()) throw httpError(400, 'invalid request')
+    await sock.sendMessage(jid, { text, edit: { remoteJid: jid, fromMe: true, id: waId } })
+    return { ok: true }
+  }
+
+  // Delete a message we sent, for everyone in the chat.
+  async revoke(phone, waId) {
+    const sock = this.needLive()
+    const jid = phoneToJid(phone)
+    if (!jid || typeof waId !== 'string' || !waId) throw httpError(400, 'invalid request')
+    await sock.sendMessage(jid, { delete: { remoteJid: jid, fromMe: true, id: waId } })
+    return { ok: true }
   }
 
   remember(id, message) {
@@ -465,7 +493,7 @@ class Session {
 
   // priority = a person replying from the dashboard: no typing delay, never waits
   // behind automatic campaign sends (those stay one at a time with typing shown).
-  send(phone, text, typing, priority = false) {
+  send(phone, text, typing, priority = false, quote = null) {
     const run = async () => {
       if (this.state !== 'connected' || !this.sock) throw httpError(409, `account is ${this.state}`)
       if (this.restrictedUntil && new Date(this.restrictedUntil) > new Date()) {
@@ -488,7 +516,7 @@ class Session {
       if (sock !== this.sock) throw httpError(409, 'connection dropped before send')
       const started = Date.now()
       // linkPreview: null = never download a web page to build a preview first (that can take seconds)
-      const msg = await sock.sendMessage(jid, { text, linkPreview: null })
+      const msg = await sock.sendMessage(jid, { text, linkPreview: null }, quoteOptions(jid, quote))
       this.manager.log.info(`[${this.id}] ${priority ? 'reply' : 'campaign'} sent in ${Date.now() - started} ms` +
         (wait ? ` after ${wait} ms typing` : ''))
       const id = msg?.key?.id

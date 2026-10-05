@@ -18,7 +18,9 @@ from __future__ import annotations
 import csv
 import io
 import json
+import mimetypes
 import random
+import re
 import sqlite3
 import threading
 import time
@@ -1044,7 +1046,8 @@ def inbox_version() -> str:
             "SELECT COALESCE(MAX(id), 0), COUNT(*), "
             "SUM(CASE WHEN status='read' THEN 1 ELSE 0 END), SUM(CASE WHEN status='delivered' THEN 1 ELSE 0 END), "
             "(SELECT COALESCE(SUM(unread), 0) FROM conversations), "
-            "COALESCE(SUM(COALESCE(unicode(reaction_them), 0) + COALESCE(unicode(reaction_me), 0)), 0) FROM messages"
+            "COALESCE(SUM(COALESCE(unicode(reaction_them), 0) + COALESCE(unicode(reaction_me), 0)), 0), "
+            "COALESCE(SUM(edited), 0), COALESCE(SUM(deleted), 0), COALESCE(SUM(starred), 0) FROM messages"
         ).fetchone()
     finally:
         conn.close()
@@ -1068,7 +1071,8 @@ def thread(phone: str) -> dict:
             raise ValueError(msg("chat_not_found"))
         msgs = [dict(r) for r in conn.execute(
             "SELECT id, wa_id, direction, kind, text, status, at, media, media_type, reaction_them, reaction_me, "
-            "quote_wa_id, quote_text, deleted, edited, starred FROM messages WHERE phone=? ORDER BY at, id",
+            "quote_wa_id, quote_text, deleted, edited, starred FROM messages WHERE phone=? AND deleted != 2 "
+            "ORDER BY at, id",
             (phone,))]
         unread_ids = [r["wa_id"] for r in conn.execute(
             "SELECT wa_id FROM messages WHERE phone=? AND direction='in' AND kind='incoming' AND read_sent=0 "
@@ -1168,7 +1172,15 @@ def avatar(phone: str) -> str | None:
 REPLY_TYPING_MS = 0  # dashboard replies go out at once; automatic campaign sends keep 2-12 s typing
 
 
-def reply(cfg: Config, phone: str, text: str) -> dict:
+def clean_quote(quote) -> dict | None:
+    """The message a reply answers: {"wa_id", "from_me", "text"} or None."""
+    if not isinstance(quote, dict) or not quote.get("wa_id"):
+        return None
+    return {"wa_id": str(quote["wa_id"]), "from_me": bool(quote.get("from_me")),
+            "text": str(quote.get("text") or "")[:300]}
+
+
+def reply(cfg: Config, phone: str, text: str, quote: dict | None = None) -> dict:
     """A person answers a lead who wrote first, from the same account. Outside the caps.
 
     LOCKED RULE (owner's decision — do not change): a reply always goes out from
@@ -1199,16 +1211,18 @@ def reply(cfg: Config, phone: str, text: str) -> dict:
     # person, to someone who wrote first, always goes out.
     try:
         # A person's reply: no typing delay and it skips the campaign queue.
-        result = gateway.send(account["id"], phone, text, typing_ms=REPLY_TYPING_MS, priority=True)
+        quote = clean_quote(quote)
+        result = gateway.send(account["id"], phone, text, typing_ms=REPLY_TYPING_MS, priority=True, quote=quote)
     except gateway.GatewayError as exc:
         raise ValueError(msg("not_sent", error=exc)) from None
     now = db.utcnow()
     conn = db.connect()
     try:
         conn.execute(
-            "INSERT INTO messages (phone, account_id, direction, kind, text, wa_id, status, at) "
-            "VALUES (?, ?, 'out', 'dashboard', ?, ?, 'pending', ?)",
-            (phone, account["id"], text, result.get("wa_id"), now),
+            "INSERT INTO messages (phone, account_id, direction, kind, text, wa_id, status, at, quote_wa_id, quote_text) "
+            "VALUES (?, ?, 'out', 'dashboard', ?, ?, 'pending', ?, ?, ?)",
+            (phone, account["id"], text, result.get("wa_id"), now,
+             quote["wa_id"] if quote else None, quote["text"] if quote else None),
         )
         conn.execute("UPDATE conversations SET last_out_at=?, last_manual_at=?, unread=0 WHERE phone=?",
                      (now, now, phone))
@@ -1234,7 +1248,7 @@ def media_kind(mimetype: str, voice: bool = False) -> str:
 
 
 def reply_media(cfg: Config, phone: str, file_name: str, mimetype: str, original: str, caption: str = "",
-                voice: bool = False) -> dict:
+                voice: bool = False, quote: dict | None = None) -> dict:
     """Send a photo / video / document to someone who wrote first.
 
     Same LOCKED RULE as reply(): it goes from the number that owns the chat, never
@@ -1259,16 +1273,18 @@ def reply_media(cfg: Config, phone: str, file_name: str, mimetype: str, original
     if kind == "voice":
         caption = ""  # voice notes have no caption on WhatsApp
     try:
-        result = gateway.send_media(account["id"], phone, file_name, kind, mimetype, original, caption)
+        quote = clean_quote(quote)
+        result = gateway.send_media(account["id"], phone, file_name, kind, mimetype, original, caption, quote)
     except gateway.GatewayError as exc:
         raise ValueError(msg("not_sent", error=exc)) from None
     now = db.utcnow()
     conn = db.connect()
     try:
         conn.execute(
-            "INSERT INTO messages (phone, account_id, direction, kind, text, wa_id, status, at, media, media_type) "
-            "VALUES (?, ?, 'out', 'dashboard', ?, ?, 'pending', ?, ?, ?)",
-            (phone, account["id"], caption, result.get("wa_id"), now, file_name, kind),
+            "INSERT INTO messages (phone, account_id, direction, kind, text, wa_id, status, at, media, media_type, "
+            "quote_wa_id, quote_text) VALUES (?, ?, 'out', 'dashboard', ?, ?, 'pending', ?, ?, ?, ?, ?)",
+            (phone, account["id"], caption, result.get("wa_id"), now, file_name, kind,
+             quote["wa_id"] if quote else None, quote["text"] if quote else None),
         )
         conn.execute("UPDATE conversations SET last_out_at=?, last_manual_at=?, unread=0 WHERE phone=?",
                      (now, now, phone))
@@ -1276,6 +1292,157 @@ def reply_media(cfg: Config, phone: str, file_name: str, mimetype: str, original
         conn.close()
     db.audit("inbox_reply", f"[{kind}] {original} {caption[:60]}".strip(), account_id=account["id"], phone=phone)
     return {"ok": True, "media": file_name, "media_type": kind}
+
+
+# --- actions on one message: react, edit, delete, star, forward --------------------
+# All of them go out from the number that owns the chat (same rule as replies) and
+# are refused when that number is offline or the person said stop.
+
+def _message_row(message_id: int):
+    conn = db.connect()
+    try:
+        row = conn.execute("SELECT * FROM messages WHERE id=?", (message_id,)).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        raise ValueError(msg("msg_not_found"))
+    return row
+
+
+def _chat_account(phone: str) -> dict:
+    """The connected number that owns this chat, or the same plain error a reply gives."""
+    conn = db.connect()
+    try:
+        chat = conn.execute("SELECT * FROM conversations WHERE phone=?", (phone,)).fetchone()
+    finally:
+        conn.close()
+    if chat is None:
+        raise ValueError(msg("reply_wrote_first"))
+    if chat["opted_out"]:
+        raise ValueError(msg("reply_said_stop"))
+    account = db.get_account(chat["account_id"]) if chat["account_id"] else None
+    if account is None:
+        raise ValueError(msg("reply_no_owner"))
+    if account["conn_state"] != "connected":
+        raise ValueError(msg("reply_not_connected", label=account["label"]))
+    return account
+
+
+def react(message_id: int, emoji: str) -> dict:
+    """React with an emoji; the same emoji again takes the reaction back."""
+    row = _message_row(message_id)
+    if not row["wa_id"] or row["kind"] == "call" or row["deleted"]:
+        raise ValueError(msg("msg_cannot_react"))
+    account = _chat_account(row["phone"])
+    emoji = (emoji or "").strip()[:16]
+    send = "" if emoji == (row["reaction_me"] or "") else emoji
+    try:
+        gateway.react(account["id"], row["phone"], row["wa_id"], row["direction"] == "out", send)
+    except gateway.GatewayError as exc:
+        raise ValueError(msg("not_sent", error=exc)) from None
+    conn = db.connect()
+    try:
+        conn.execute("UPDATE messages SET reaction_me=? WHERE id=?", (send or None, message_id))
+    finally:
+        conn.close()
+    return {"ok": True, "reaction": send}
+
+
+EDIT_WINDOW = timedelta(minutes=15)  # WhatsApp lets you change a sent text for 15 minutes
+
+
+def edit_message(message_id: int, text: str) -> dict:
+    row = _message_row(message_id)
+    text = (text or "").strip()
+    if not text:
+        raise ValueError(msg("reply_empty"))
+    if len(text) > 4000:
+        raise ValueError(msg("reply_too_long"))
+    young = datetime.now(timezone.utc) - db.parse_utc(row["at"]) <= EDIT_WINDOW
+    if row["direction"] != "out" or row["kind"] not in ("dashboard", "bot", "phone") or row["media"] \
+            or row["deleted"] or not row["wa_id"] or not young:
+        raise ValueError(msg("msg_cannot_edit"))
+    account = _chat_account(row["phone"])
+    try:
+        gateway.edit(account["id"], row["phone"], row["wa_id"], text)
+    except gateway.GatewayError as exc:
+        raise ValueError(msg("not_sent", error=exc)) from None
+    conn = db.connect()
+    try:
+        conn.execute("UPDATE messages SET text=?, edited=1 WHERE id=?", (text, message_id))
+        conn.execute("UPDATE conversations SET last_text=? WHERE phone=? AND last_text=?",
+                     (text[:200], row["phone"], (row["text"] or "")[:200]))
+    finally:
+        conn.close()
+    db.audit("message_edited", text[:80], account_id=account["id"], phone=row["phone"])
+    return {"ok": True}
+
+
+def delete_message(message_id: int, everyone: bool) -> dict:
+    """everyone=True: gone for them too (only our own messages). Otherwise only hidden here."""
+    row = _message_row(message_id)
+    if not everyone:
+        conn = db.connect()
+        try:
+            conn.execute("UPDATE messages SET deleted=2 WHERE id=?", (message_id,))
+        finally:
+            conn.close()
+        return {"ok": True}
+    if row["direction"] != "out" or row["kind"] == "call" or not row["wa_id"]:
+        raise ValueError(msg("msg_cannot_delete_all"))
+    account = _chat_account(row["phone"])
+    try:
+        gateway.revoke(account["id"], row["phone"], row["wa_id"])
+    except gateway.GatewayError as exc:
+        raise ValueError(msg("not_sent", error=exc)) from None
+    conn = db.connect()
+    try:
+        conn.execute("UPDATE messages SET deleted=1, text='', media=NULL, media_type=NULL WHERE id=?", (message_id,))
+        conn.execute("UPDATE conversations SET last_text=? WHERE phone=? AND last_text=?",
+                     (msg("deleted_label"), row["phone"], (row["text"] or "")[:200]))
+    finally:
+        conn.close()
+    db.audit("message_deleted", row["text"][:80] if row["text"] else "", account_id=account["id"], phone=row["phone"])
+    return {"ok": True}
+
+
+def star_message(message_id: int, on: bool) -> dict:
+    _message_row(message_id)
+    conn = db.connect()
+    try:
+        conn.execute("UPDATE messages SET starred=? WHERE id=?", (1 if on else 0, message_id))
+    finally:
+        conn.close()
+    return {"ok": True, "starred": bool(on)}
+
+
+MEDIA_PREFIX = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{8}-")
+
+
+def forward_message(cfg: Config, message_id: int, phones: list[str]) -> dict:
+    """Send this message to other chats, each from the number that owns that chat."""
+    row = _message_row(message_id)
+    phones = [str(p) for p in dict.fromkeys(phones or [])]
+    if not phones:
+        raise ValueError(msg("forward_none"))
+    if len(phones) > 10:
+        raise ValueError(msg("forward_too_many"))
+    if row["kind"] == "call" or row["deleted"] or not (row["text"] or row["media"]):
+        raise ValueError(msg("forward_nothing"))
+    sent, failed = 0, []
+    for phone in phones:
+        try:
+            if row["media"]:
+                mime = mimetypes.guess_type(row["media"])[0] or "application/octet-stream"
+                reply_media(cfg, phone, row["media"], mime, MEDIA_PREFIX.sub("", row["media"]),
+                            row["text"] or "", voice=row["media_type"] == "voice")
+            else:
+                reply(cfg, phone, row["text"])
+            sent += 1
+        except ValueError as exc:
+            failed.append({"phone": phone, "error": str(exc)})
+    db.audit("message_forwarded", msg("audit_forwarded", what=(row["text"] or row["media"])[:60], n=sent))
+    return {"ok": True, "sent": sent, "failed": failed}
 
 
 # --- reports -------------------------------------------------------------------

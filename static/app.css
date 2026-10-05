@@ -326,3 +326,30 @@ details.adv[open] > summary { margin-bottom: 10px; }
 .bubble .text.deleted { font-style: italic; color: var(--fg-3); }
 .bubble-media.sticker { max-width: 150px; max-height: 150px; }
 @media (max-width: 860px) { .thread-head .back { display: inline-flex; } }
+
+/* Message menu, reply bar, forward list, search in chat */
+.bubble-menu-btn { position: absolute; top: 2px; right: 4px; width: 24px; height: 24px; border: 0; border-radius: 50%; background: var(--bubble-fade, rgba(127,127,127,.18)); color: var(--fg-2); display: grid; place-items: center; cursor: pointer; opacity: 0; transition: opacity .12s; padding: 0; }
+.bubble:hover .bubble-menu-btn, .bubble-menu-btn:focus-visible { opacity: 1; }
+@media (hover: none) { .bubble-menu-btn { opacity: .55; } }
+.bubble { padding-right: 28px; }
+.msg-menu { position: fixed; z-index: 60; min-width: 190px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 8px 28px rgba(0,0,0,.28); padding: 6px; display: grid; gap: 2px; }
+.msg-menu[hidden] { display: none; }
+.msg-react { display: flex; gap: 2px; padding: 2px 2px 6px; border-bottom: 1px solid var(--border); margin-bottom: 4px; }
+.msg-react button { font-size: 22px; background: none; border: 0; border-radius: 50%; width: 34px; height: 34px; cursor: pointer; }
+.msg-react button:hover, .msg-react button.on { background: var(--surface-2); }
+.msg-item { text-align: left; background: none; border: 0; padding: 8px 10px; border-radius: 8px; color: var(--fg); font-size: 14px; cursor: pointer; }
+.msg-item:hover { background: var(--surface-2); }
+.star { color: #f5b301; font-size: 12px; }
+.reply-bar { display: flex; align-items: center; gap: 8px; background: var(--surface-2); border-radius: 12px; padding: 6px 8px 6px 12px; border-left: 4px solid var(--accent); }
+.reply-quote { flex: 1; min-width: 0; font-size: 13px; }
+.reply-quote div { color: var(--fg-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.reply-bar[hidden] { display: none; }
+.fw-list { max-height: 320px; overflow-y: auto; margin: 10px 0; display: grid; gap: 2px; }
+.fw-row { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 8px; cursor: pointer; }
+.fw-row:hover { background: var(--surface-2); }
+.fw-row[hidden] { display: none; }
+.chat-search { display: flex; align-items: center; gap: 6px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--surface); }
+.chat-search[hidden] { display: none; }
+.chat-search input { flex: 1; }
+.msgs.searching .bubble:not(.hit) { opacity: .35; }
+.bubble.current { outline: 2px solid var(--accent); }

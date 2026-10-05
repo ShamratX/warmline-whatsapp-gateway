@@ -140,6 +140,14 @@ MESSAGES = {
     "reply_said_stop": "This person said stop. Do not message them again.",
     "reply_no_owner": "No number owns this chat",
     "reply_not_connected": "{label} is not connected - connect it to reply",
+    "msg_not_found": "Message not found",
+    "msg_cannot_react": "This message cannot get a reaction",
+    "msg_cannot_edit": "Only text you sent can be edited, and only for 15 minutes",
+    "msg_cannot_delete_all": "Only messages you sent can be deleted for everyone",
+    "forward_none": "Choose at least one chat",
+    "forward_too_many": "Forward to 10 chats at most",
+    "forward_nothing": "This message cannot be forwarded",
+    "audit_forwarded": "{what} to {n} chat(s)",
 
     # ---------- incoming messages (events.py) ----------
     "audit_linked": "linked as {phone}",

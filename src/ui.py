@@ -31,7 +31,8 @@ STATIC = ROOT / "static"
 # An agent login (team member) only answers chats: these endpoints and nothing else.
 AGENT_ENDPOINTS = {"index", "static_file", "favicon", "login", "logout", "api_me",
                    "api_inbox", "api_inbox_version", "api_thread", "api_reply", "api_reply_media", "api_media",
-                   "api_presence", "api_avatar"}
+                   "api_presence", "api_avatar", "api_msg_react", "api_msg_edit", "api_msg_delete",
+                   "api_msg_star", "api_forward"}
 USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{2,32}$")
 _DUMMY_HASH = generate_password_hash("not-a-real-password", method="pbkdf2:sha256:600000")
 _login_fails: dict[str, list[float]] = {}
@@ -473,7 +474,8 @@ def create_app(cfg: Config) -> Flask:
 
     @app.post("/api/inbox/<path:phone>/reply")
     def api_reply(phone: str):
-        return ok(engine.reply(cfg, phone, body().get("text", "")))
+        data = body()
+        return ok(engine.reply(cfg, phone, data.get("text", ""), data.get("quote")))
 
     @app.post("/api/inbox/<path:phone>/media")
     def api_reply_media(phone: str):
@@ -491,11 +493,35 @@ def create_app(cfg: Config) -> Flask:
             return fail(msg("file_too_big"))
         mimetype = file.mimetype or "application/octet-stream"
         try:
+            quote = {"wa_id": request.form.get("quote_wa_id"), "from_me": request.form.get("quote_from_me") == "1",
+                     "text": request.form.get("quote_text", "")}
             return ok(engine.reply_media(cfg, phone, name, mimetype, original, request.form.get("caption", ""),
-                                         voice=request.form.get("voice") == "1"))
+                                         voice=request.form.get("voice") == "1", quote=quote))
         except Exception:
             dest.unlink(missing_ok=True)
             raise
+
+    @app.post("/api/messages/<int:mid>/react")
+    def api_msg_react(mid: int):
+        return ok(engine.react(mid, str(body().get("emoji") or "")))
+
+    @app.post("/api/messages/<int:mid>/edit")
+    def api_msg_edit(mid: int):
+        return ok(engine.edit_message(mid, str(body().get("text") or "")))
+
+    @app.post("/api/messages/<int:mid>/delete")
+    def api_msg_delete(mid: int):
+        return ok(engine.delete_message(mid, bool(body().get("everyone"))))
+
+    @app.post("/api/messages/<int:mid>/star")
+    def api_msg_star(mid: int):
+        return ok(engine.star_message(mid, bool(body().get("on"))))
+
+    @app.post("/api/forward")
+    def api_forward():
+        data = body()
+        phones = data.get("phones")
+        return ok(engine.forward_message(cfg, int(data.get("message_id") or 0), phones if isinstance(phones, list) else []))
 
     @app.get("/api/presence/<path:phone>")
     def api_presence(phone: str):

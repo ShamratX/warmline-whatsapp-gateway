@@ -15,6 +15,7 @@ import {
   messageText,
   parseProxy,
   phoneToJid,
+  quoteOptions,
   quotedOf,
   reactionOf,
   safeMediaName,
@@ -265,4 +266,33 @@ test('safeMediaName: safe on disk and in a URL, keeps the extension', () => {
   assert.match(name('document', '../../etc/passwd', ''), /^[A-Za-z0-9._-]+$/)
   assert.equal(name('voice', '', 'audio/ogg; codecs=opus'), '20261006-124309-abcd1234-voice.ogg')
   assert.match(name('document', 'a b/c.txt', 'text/plain'), /^[A-Za-z0-9._-]+$/)
+})
+
+test('quote: a reply points at the message it answers', () => {
+  const jid = '15551234567@s.whatsapp.net'
+  assert.deepEqual(quoteOptions(jid, { wa_id: 'ABC', from_me: false, text: 'Price?' }),
+    { quoted: { key: { remoteJid: jid, fromMe: false, id: 'ABC' }, message: { conversation: 'Price?' } } })
+  assert.equal(quoteOptions(jid, null), undefined)
+  assert.equal(quoteOptions(jid, { text: 'no id' }), undefined)
+})
+
+test('actions: react, edit and delete use the message key of this chat', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-act-'))
+  const manager = new SessionManager({ sessionsDir: path.join(dir, 's'), outbox: null, log: { info() {}, warn() {}, error() {} } })
+  const s = manager.get('acc1', true)
+  const sent = []
+  s.state = 'connected'
+  s.sock = { sendMessage: async (jid, content, opts) => { sent.push({ jid, content, opts }); return { key: { id: 'X1' }, message: {} } } }
+  const jid = '15551234567@s.whatsapp.net'
+  await s.react('+15551234567', 'M1', false, '👍')
+  assert.deepEqual(sent[0].content, { react: { text: '👍', key: { remoteJid: jid, fromMe: false, id: 'M1' } } })
+  await s.edit('+15551234567', 'M2', 'new text')
+  assert.deepEqual(sent[1].content, { text: 'new text', edit: { remoteJid: jid, fromMe: true, id: 'M2' } })
+  await s.revoke('+15551234567', 'M3')
+  assert.deepEqual(sent[2].content, { delete: { remoteJid: jid, fromMe: true, id: 'M3' } })
+  await assert.rejects(s.edit('+15551234567', 'M2', '  '), (e) => e.status === 400)
+  await assert.rejects(s.react('bad', 'M1', false, '👍'), (e) => e.status === 400)
+  await s.send('+15551234567', 'answer', 0, true, { wa_id: 'M9', from_me: false, text: 'q' })
+  assert.equal(sent[3].opts.quoted.key.id, 'M9')
+  fs.rmSync(dir, { recursive: true, force: true })
 })

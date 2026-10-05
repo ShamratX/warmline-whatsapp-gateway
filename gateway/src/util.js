@@ -148,6 +148,17 @@ export function safeMediaName(kind, fileName, mimetype, now = new Date(), random
   return `${stamp}-${random().slice(0, 8)}-${base}`
 }
 
+// "Reply to this message": the options Baileys needs to quote a message we only know by id and text.
+export function quoteOptions(jid, quote) {
+  if (!quote || typeof quote.wa_id !== 'string' || !quote.wa_id) return undefined
+  return {
+    quoted: {
+      key: { remoteJid: jid, fromMe: Boolean(quote.from_me), id: quote.wa_id },
+      message: { conversation: String(quote.text || '').slice(0, 300) },
+    },
+  }
+}
+
 // A reaction is not a chat message: it belongs to the message it points at.
 // emoji '' = the reaction was taken back.
 export function reactionOf(message) {

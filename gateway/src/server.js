@@ -67,8 +67,11 @@ export function createServer({ manager, token, version }) {
     ['POST', /^\/accounts\/([^/]+)\/relink$/, async (m, body) => manager.relink(m[1], proxyArg(body))],
     ['POST', /^\/accounts\/([^/]+)\/send-media$/, async (m, body) => manager.get(m[1]).sendMedia({
       phone: body.to, file: body.file, kind: body.kind, mimetype: body.mimetype, filename: body.filename,
-      caption: typeof body.caption === 'string' ? body.caption.slice(0, MAX_TEXT) : '',
+      caption: typeof body.caption === 'string' ? body.caption.slice(0, MAX_TEXT) : '', quote: body.quote,
     })],
+    ['POST', /^\/accounts\/([^/]+)\/react$/, async (m, body) => manager.get(m[1]).react(body.phone, body.wa_id, body.from_me, body.emoji)],
+    ['POST', /^\/accounts\/([^/]+)\/edit$/, async (m, body) => manager.get(m[1]).edit(body.phone, body.wa_id, body.text)],
+    ['POST', /^\/accounts\/([^/]+)\/delete$/, async (m, body) => manager.get(m[1]).revoke(body.phone, body.wa_id)],
     ['POST', /^\/accounts\/([^/]+)\/presence$/, async (m, body) => manager.get(m[1]).subscribePresence(body.phone)],
     ['POST', /^\/accounts\/([^/]+)\/avatar$/, async (m, body) => manager.get(m[1]).avatar(body.phone)],
     ['POST', /^\/accounts\/([^/]+)\/about$/, async (m, body) => manager.get(m[1]).about(body.phone)],
@@ -85,7 +88,7 @@ export function createServer({ manager, token, version }) {
       if (!text.trim()) throw httpError(400, 'text is required')
       if (text.length > MAX_TEXT) throw httpError(400, 'text too long')
       const typing = body.typing_ms === undefined ? undefined : Number(body.typing_ms)
-      return manager.get(m[1]).send(body.to, text, typing, body.priority === true)
+      return manager.get(m[1]).send(body.to, text, typing, body.priority === true, body.quote)
     }],
   ]
 

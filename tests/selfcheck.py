@@ -54,7 +54,7 @@ sent_log: list[tuple] = []
 gw_mode = {"error": None}
 
 
-def fake_send(account_id, phone, text, typing_ms=None, priority=False):
+def fake_send(account_id, phone, text, typing_ms=None, priority=False, quote=None):
     if gw_mode["error"]:
         raise gateway.GatewayError(*gw_mode["error"])
     sent_log.append((account_id, phone, text))
@@ -938,7 +938,7 @@ def check_reply_same_number(tmp: Path) -> None:
     engine.setup(cfg)
     db.utcnow = lambda: ISO
     used = []
-    gateway.send = lambda aid, phone, text, typing_ms=None, priority=False: used.append((aid, phone, typing_ms, priority)) or {"wa_id": f"R{len(used)}", "at": ISO}
+    gateway.send = lambda aid, phone, text, typing_ms=None, priority=False, quote=None: used.append((aid, phone, typing_ms, priority)) or {"wa_id": f"R{len(used)}", "at": ISO}
     s1, s2 = engine.create_account("SIM 1"), engine.create_account("SIM 2")
     for acc, ph in ((s1, "+15550000101"), (s2, "+15550000102")):
         events.process([{"type": "connection", "account": acc["id"], "state": "connected", "phone": ph}])
@@ -973,7 +973,7 @@ def check_media(tmp: Path) -> None:
     engine.setup(cfg)
     db.utcnow = lambda: ISO
     sent = []
-    gateway.send_media = lambda aid, phone, file, kind, mime, name, caption="": sent.append(
+    gateway.send_media = lambda aid, phone, file, kind, mime, name, caption="", quote=None: sent.append(
         (aid, phone, kind, name, caption)) or {"wa_id": f"M{len(sent)}", "at": ISO}
     s1, s2 = engine.create_account("SIM 1"), engine.create_account("SIM 2")
     for acc, ph in ((s1, "+15550000201"), (s2, "+15550000202")):
@@ -1134,11 +1134,92 @@ def check_inbox_basics(tmp: Path) -> None:
     assert engine.avatar("+19999999999") is None
 
 
+def check_message_actions(tmp: Path) -> None:
+    """Reply-to, react, edit, delete, star, forward: each goes out from the number that owns the chat."""
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    db.utcnow = lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")
+    log = []
+    gateway.send = lambda aid, ph, text, typing_ms=None, priority=False, quote=None: log.append(("send", aid, ph, text, quote)) or {"wa_id": f"S{len(log)}"}
+    gateway.send_media = lambda aid, ph, file, kind, mime, name, caption="", quote=None: log.append(("media", aid, ph, file, kind, name, caption)) or {"wa_id": f"S{len(log)}"}
+    gateway.react = lambda aid, ph, wa, me, emoji: log.append(("react", aid, ph, wa, me, emoji)) or {"ok": True}
+    gateway.edit = lambda aid, ph, wa, text: log.append(("edit", aid, ph, wa, text)) or {"ok": True}
+    gateway.revoke = lambda aid, ph, wa: log.append(("revoke", aid, ph, wa)) or {"ok": True}
+    s1, s2 = engine.create_account("SIM 1"), engine.create_account("SIM 2")
+    for acc, ph in ((s1, "+15550000501"), (s2, "+15550000502")):
+        events.process([{"type": "connection", "account": acc["id"], "state": "connected", "phone": ph}])
+    P1, P2 = "+12025556601", "+12025556602"
+    events.process([{"type": "message", "account": s1["id"], "phone": P1, "text": "price?", "wa_id": "IN1"}])
+    events.process([{"type": "message", "account": s2["id"], "phone": P2, "text": "hello", "wa_id": "IN2"}])
+    ids = lambda ph: {m["wa_id"]: m["id"] for m in engine.thread(ph)["messages"]}
+    # Reply to a message: the quote is sent and stored.
+    engine.reply(cfg, P1, "It is 20", {"wa_id": "IN1", "from_me": False, "text": "price?"})
+    assert log[-1][4] == {"wa_id": "IN1", "from_me": False, "text": "price?"}
+    mine = [m for m in engine.thread(P1)["messages"] if m["direction"] == "out"][0]
+    assert mine["quote_wa_id"] == "IN1" and mine["quote_text"] == "price?"
+    # React: from the owning number; the same emoji again takes it back.
+    engine.react(ids(P1)["IN1"], "\U0001F44D")
+    assert log[-1] == ("react", s1["id"], P1, "IN1", False, "\U0001F44D")
+    assert engine.thread(P1)["messages"][0]["reaction_me"] == "\U0001F44D"
+    engine.react(ids(P1)["IN1"], "\U0001F44D")
+    assert log[-1][-1] == "" and engine.thread(P1)["messages"][0]["reaction_me"] is None
+    # Edit: only our own text, within 15 minutes.
+    out_id = mine["id"]
+    engine.edit_message(out_id, "It is 25")
+    assert log[-1] == ("edit", s1["id"], P1, mine["wa_id"], "It is 25")
+    assert [m for m in engine.thread(P1)["messages"] if m["id"] == out_id][0]["edited"] == 1
+    for bad in (ids(P1)["IN1"],):  # a message they sent
+        try:
+            engine.edit_message(bad, "x"); raise AssertionError("edited their message")
+        except ValueError:
+            pass
+    conn = db.connect(); conn.execute("UPDATE messages SET at='2020-01-01T00:00:00+00:00' WHERE id=?", (out_id,)); conn.close()
+    try:
+        engine.edit_message(out_id, "too late"); raise AssertionError("edited after 15 minutes")
+    except ValueError as exc:
+        assert "15 minutes" in str(exc)
+    # Star is only ours.
+    engine.star_message(ids(P1)["IN1"], True)
+    assert [m for m in engine.thread(P1)["messages"] if m["wa_id"] == "IN1"][0]["starred"] == 1
+    # Forward: text and files, each from the owner of the target chat.
+    n = len(log)
+    res = engine.forward_message(cfg, ids(P1)["IN1"], [P2])
+    assert res["sent"] == 1 and log[n] == ("send", s2["id"], P2, "price?", None), log[n:]
+    media = tmp / "uploads" / "media"; media.mkdir(parents=True)
+    (media / "20261006-124309-abcd1234-list.pdf").write_bytes(b"%PDF")
+    events.process([{"type": "message", "account": s1["id"], "phone": P1, "text": "see", "wa_id": "IN3",
+                     "media": "20261006-124309-abcd1234-list.pdf", "media_type": "document"}])
+    res = engine.forward_message(cfg, ids(P1)["IN3"], [P2, "+19990000000"])
+    assert res["sent"] == 1 and res["failed"][0]["phone"] == "+19990000000"
+    assert log[-1][:3] == ("media", s2["id"], P2) and log[-1][4] == "document" and log[-1][5] == "list.pdf"
+    # Delete for everyone: ours only; theirs can only be hidden here.
+    engine.delete_message(out_id, True)
+    assert log[-1] == ("revoke", s1["id"], P1, mine["wa_id"])
+    gone = [m for m in engine.thread(P1)["messages"] if m["id"] == out_id][0]
+    assert gone["deleted"] == 1 and gone["text"] == ""
+    try:
+        engine.delete_message(ids(P1)["IN1"], True); raise AssertionError("deleted their message for everyone")
+    except ValueError:
+        pass
+    engine.delete_message(ids(P1)["IN1"], False)
+    assert "IN1" not in ids(P1)  # hidden here only
+    # An offline number: nothing goes out, the same plain error as a reply.
+    db.update_account(s2["id"], {"conn_state": "reconnecting"})
+    for call in (lambda: engine.react(ids(P2)["IN2"], "\U0001F44D"), lambda: engine.forward_message(cfg, ids(P1)["IN3"], [P2])):
+        before = len(log)
+        res = None
+        try:
+            res = call()
+        except ValueError:
+            pass
+        assert len(log) == before and (res is None or res["sent"] == 0)
+
+
 def main() -> None:
     check_rules()
     for fn in (check_engine, check_dry_run, check_worker, check_api, check_zones, check_hold,
                check_proxy, check_team, check_migration, check_message_alerts,
-               check_reply_same_number, check_media, check_reactions, check_inbox_basics):
+               check_reply_same_number, check_media, check_reactions, check_inbox_basics, check_message_actions):
         with tempfile.TemporaryDirectory() as tmp:
             fn(Path(tmp))
         print(f"  ok  {fn.__name__}")

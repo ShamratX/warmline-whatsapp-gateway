@@ -72,11 +72,26 @@ def relink(account_id: str, proxy: str | None = None) -> dict:
 
 
 def send_media(account_id: str, phone: str, file: str, kind: str, mimetype: str, filename: str,
-               caption: str = "") -> dict:
+               caption: str = "", quote: dict | None = None) -> dict:
     """Send a file that sits in uploads/media (by name). Returns {"wa_id", "at"}."""
     return _call("POST", f"/accounts/{account_id}/send-media",
                  {"to": phone, "file": file, "kind": kind, "mimetype": mimetype, "filename": filename,
-                  "caption": caption}, timeout=120)
+                  "caption": caption, "quote": quote}, timeout=120)
+
+
+def react(account_id: str, phone: str, wa_id: str, from_me: bool, emoji: str) -> dict:
+    """React to a message; emoji "" takes the reaction back."""
+    return _call("POST", f"/accounts/{account_id}/react",
+                 {"phone": phone, "wa_id": wa_id, "from_me": from_me, "emoji": emoji}, timeout=20)
+
+
+def edit(account_id: str, phone: str, wa_id: str, text: str) -> dict:
+    return _call("POST", f"/accounts/{account_id}/edit", {"phone": phone, "wa_id": wa_id, "text": text}, timeout=20)
+
+
+def revoke(account_id: str, phone: str, wa_id: str) -> dict:
+    """Delete a message we sent, for everyone."""
+    return _call("POST", f"/accounts/{account_id}/delete", {"phone": phone, "wa_id": wa_id}, timeout=20)
 
 
 def presence(account_id: str, phone: str) -> dict:
@@ -116,7 +131,8 @@ def remove(account_id: str) -> dict:
     return _call("DELETE", f"/accounts/{account_id}")
 
 
-def send(account_id: str, phone: str, text: str, typing_ms: int | None = None, priority: bool = False) -> dict:
+def send(account_id: str, phone: str, text: str, typing_ms: int | None = None, priority: bool = False,
+         quote: dict | None = None) -> dict:
     """Shows typing (by default 2-12 s, scaled to length; typing_ms overrides), then sends.
     Returns {"wa_id", "at"}."""
     body = {"to": phone, "text": text}
@@ -124,4 +140,6 @@ def send(account_id: str, phone: str, text: str, typing_ms: int | None = None, p
         body["typing_ms"] = int(typing_ms)
     if priority:
         body["priority"] = True  # a person's reply: goes out at once, not after campaign sends
+    if quote:
+        body["quote"] = quote  # {"wa_id", "from_me", "text"}: the message this answers
     return _call("POST", f"/accounts/{account_id}/send", body, timeout=60)

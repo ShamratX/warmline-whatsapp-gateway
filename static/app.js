@@ -925,6 +925,9 @@ function avatarHtml(phone, name, size = 40) {
   const initial = (String(name || '').trim().match(/[\p{L}\p{N}]/u) || [''])[0].toUpperCase()
   return `<span class="avatar" style="--h:${hue};width:${size}px;height:${size}px;font-size:${Math.round(size * 0.42)}px"><span>${esc(initial)}</span><img src="/api/avatar/${encodeURIComponent(phone)}" alt="" loading="lazy"></span>`
 }
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('.msg-menu')) $$('.msg-menu').forEach((m) => { m.hidden = true })
+})
 document.addEventListener('error', (e) => { if (e.target.matches?.('.avatar img')) e.target.remove() }, true) // no picture: keep the initials
 
 const KIND = { bot: t('kind_bot'), phone: t('kind_phone') }
@@ -937,8 +940,9 @@ function bubbleHtml(m) {
   const body = m.deleted
     ? `<div class="text deleted">${esc(out ? t('th_deleted_you') : t('th_deleted_them'))}</div>`
     : `${m.quote_text ? `<div class="quote">${esc(m.quote_text)}</div>` : ''}${mediaHtml(m.media, m.media_type)}${m.text ? `<div class="text">${waFormat(m.text)}</div>` : ''}`
-  return `<div class="bubble ${out ? 'out' : ''}${reaction ? ' has-reaction' : ''}" data-id="${m.id ?? ''}">${body}
-    <div class="meta">${m.edited && !m.deleted ? `${esc(t('th_edited'))} · ` : ''}${KIND[m.kind] ? `${esc(KIND[m.kind])} · ` : ''}${esc(when(m.at))}${out && !m.deleted ? ticksHtml(m.status) : ''}</div>
+  return `<div class="bubble ${out ? 'out' : ''}${reaction ? ' has-reaction' : ''}" data-id="${m.id ?? ''}">
+    ${m.id ? `<button type="button" class="bubble-menu-btn" data-menu="${m.id}" aria-label="${esc(t('menu_open'))}"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="m7 10 5 5 5-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>` : ''}${body}
+    <div class="meta">${m.starred ? '<span class="star" aria-hidden="true">★</span> ' : ''}${m.edited && !m.deleted ? `${esc(t('th_edited'))} · ` : ''}${KIND[m.kind] ? `${esc(KIND[m.kind])} · ` : ''}${esc(when(m.at))}${out && !m.deleted ? ticksHtml(m.status) : ''}</div>
     ${reaction ? `<span class="reaction-badge">${esc(m.reaction_them || '')}${esc(m.reaction_me || '')}</span>` : ''}</div>`
 }
 
@@ -951,10 +955,15 @@ async function renderThread(phone) {
   box.innerHTML = `
     <div class="thread-head"><a class="btn ghost small back" href="#/inbox">←</a>${avatarHtml(th.phone, th.name || th.phone, 40)}
       <div class="grow"><b>${esc(th.name || th.phone)}</b><div class="small muted" id="presence-line">${defaultLine}</div></div>
-      ${th.opted_out ? `<span class="pill bad">${tx('th_said_stop')}</span>` : ''}</div>
+      ${th.opted_out ? `<span class="pill bad">${tx('th_said_stop')}</span>` : ''}
+      <button type="button" class="icon-btn" id="chat-search-btn" aria-label="${tx('search_chat')}" title="${tx('search_chat')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6" fill="none" stroke="currentColor" stroke-width="2"/><path d="m15 15 5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button></div>
+    <div class="chat-search" id="chat-search" hidden><input type="text" id="cs-input" placeholder="${tx('search_placeholder')}" autocomplete="off"><span class="small muted" id="cs-count"></span>
+      <button type="button" class="icon-btn" id="cs-prev" aria-label="${tx('search_prev')}">↑</button><button type="button" class="icon-btn" id="cs-next" aria-label="${tx('search_next')}">↓</button>
+      <button type="button" class="icon-btn" id="cs-close" aria-label="${tx('search_close')}">✕</button></div>
     <div class="msgs" id="msgs">${th.messages.map(bubbleHtml).join('')}</div>
     <div class="compose">${th.opted_out ? `<p class="small" style="color:var(--danger);margin:0">${tx('th_opted_out')}</p>`
       : th.conn_state !== 'connected' ? `<p class="small" style="color:var(--warn);margin:0">${tx('th_not_connected', { account: esc(th.account || t('th_the_account')) })}</p>` : ''}
+      <div class="reply-bar" id="reply-bar" hidden></div>
       <div class="attach-preview" id="attach-preview" hidden></div>
       <div class="emoji-panel" id="emoji-panel" hidden>${EMOJI.map((e) => `<button type="button" data-emoji="${e}">${e}</button>`).join('')}</div>
       <div class="attach-menu" id="attach-menu" hidden>
@@ -999,6 +1008,7 @@ async function renderThread(phone) {
   const input = $('#reply')
   let file = null
   let recorder = null
+  let replyTo = null // the message the next send answers: { wa_id, from_me, text }
   // Like WhatsApp: empty box shows the mic; typing (or a chosen file) shows the send arrow.
   const swap = () => {
     const showSend = Boolean(input.value.trim() || file || recorder)
@@ -1110,7 +1120,10 @@ async function renderThread(phone) {
     const bubble = document.createElement('div')
     bubble.className = 'bubble out'
     const localMedia = sendingFile ? mediaHtml(null, null, sendingFile) : ''
-    bubble.innerHTML = `${localMedia}${text.trim() ? `<div class="text">${waFormat(text)}</div>` : ''}<div class="meta">${esc(when(new Date().toISOString()))}${ticksHtml('pending')}</div>`
+    const answering = replyTo
+    replyTo = null
+    showReplyBar()
+    bubble.innerHTML = `${answering ? `<div class="quote">${esc(answering.text)}</div>` : ''}${localMedia}${text.trim() ? `<div class="text">${waFormat(text)}</div>` : ''}<div class="meta">${esc(when(new Date().toISOString()))}${ticksHtml('pending')}</div>`
     msgs.append(bubble)
     msgs.scrollTop = msgs.scrollHeight
     input.focus()
@@ -1121,9 +1134,10 @@ async function renderThread(phone) {
       form.append('file', sendingFile)
       form.append('caption', text)
       if (voice) form.append('voice', '1')
+      if (answering) { form.append('quote_wa_id', answering.wa_id); form.append('quote_from_me', answering.from_me ? '1' : '0'); form.append('quote_text', answering.text) }
       request = api('POST', `/api/inbox/${encodeURIComponent(phone)}/media`, form, true)
     } else {
-      request = api('POST', `/api/inbox/${encodeURIComponent(phone)}/reply`, { text })
+      request = api('POST', `/api/inbox/${encodeURIComponent(phone)}/reply`, { text, quote: answering || undefined })
     }
     request
       .finally(() => { inflight -= 1 })
@@ -1135,6 +1149,129 @@ async function renderThread(phone) {
       })
   }
   $('#send').addEventListener('click', send)
+
+  // ---- reply bar and the menu on every message ----
+  const byId = new Map(th.messages.map((m) => [String(m.id), m]))
+  const shownText = (m) => waPlain(m.text) || (m.media_type ? t(`media_${m.media_type}`) : '')
+  function showReplyBar() {
+    const bar = $('#reply-bar')
+    if (!replyTo) { bar.hidden = true; bar.innerHTML = ''; return }
+    bar.hidden = false
+    bar.innerHTML = `<div class="reply-quote"><b>${esc(replyTo.from_me ? t('reply_to_you') : (th.name || th.phone))}</b><div>${esc(replyTo.text)}</div></div>
+      <button type="button" class="btn ghost small" id="reply-x" aria-label="${esc(t('reply_cancel'))}">✕</button>`
+    $('#reply-x').addEventListener('click', () => { replyTo = null; showReplyBar() })
+    input.focus()
+  }
+  const refreshChat = () => renderInbox(phone) // redraws, keeps what you typed
+  const menu = document.createElement('div')
+  menu.className = 'msg-menu'
+  menu.hidden = true
+  box.append(menu)
+
+  function openMenu(m, button) {
+    const own = m.direction === 'out'
+    const live = Boolean(m.wa_id) && canReply && !m.deleted
+    const young = Date.now() - new Date(m.at).getTime() <= 15 * 60 * 1000
+    const items = [
+      live && ['reply', 'menu_reply'],
+      !m.deleted && m.text && ['copy', 'menu_copy'],
+      !m.deleted && (m.text || m.media) && ['forward', 'menu_forward'],
+      !m.deleted && ['star', m.starred ? 'menu_unstar' : 'menu_star'],
+      live && own && !m.media && young && ['edit', 'menu_edit'],
+      ['delete', 'menu_delete'],
+    ].filter(Boolean)
+    menu.innerHTML = `${live ? `<div class="msg-react">${['👍', '❤️', '😂', '😮', '😢', '🙏'].map((e) => `<button type="button" data-react="${e}" class="${m.reaction_me === e ? 'on' : ''}">${e}</button>`).join('')}</div>` : ''}
+      ${items.map(([act, key]) => `<button type="button" class="msg-item" data-act="${act}">${esc(t(key))}</button>`).join('')}`
+    menu.hidden = false
+    const r = button.getBoundingClientRect()
+    const w = menu.offsetWidth, h = menu.offsetHeight
+    menu.style.left = `${Math.max(8, Math.min(window.innerWidth - w - 8, r.right - w))}px`
+    const below = r.bottom + h + 8 <= window.innerHeight
+    menu.style.top = `${Math.max(8, Math.min(window.innerHeight - h - 8, below ? r.bottom + 4 : r.top - h - 4))}px`
+    $$('[data-react]', menu).forEach((b) => b.addEventListener('click', async () => {
+      menu.hidden = true
+      if (await act(null, () => api('POST', `/api/messages/${m.id}/react`, { emoji: b.dataset.react }))) refreshChat()
+    }))
+    $$('[data-act]', menu).forEach((b) => b.addEventListener('click', () => { menu.hidden = true; messageAction(b.dataset.act, m) }))
+  }
+
+  async function messageAction(what, m) {
+    if (what === 'reply') {
+      replyTo = { wa_id: m.wa_id, from_me: m.direction === 'out', text: shownText(m).slice(0, 300) }
+      showReplyBar()
+    } else if (what === 'copy') {
+      await navigator.clipboard?.writeText(m.text).then(() => toast(t('copied')), () => {})
+    } else if (what === 'star') {
+      if (await act(null, () => api('POST', `/api/messages/${m.id}/star`, { on: !m.starred }))) refreshChat()
+    } else if (what === 'edit') {
+      modal(`<h2>${tx('edit_title')}</h2><p class="muted">${tx('edit_text')}</p><textarea id="edit-text" rows="4" style="width:100%">${esc(m.text)}</textarea>
+        <div class="actions"><button class="btn" data-close>${tx('btn_cancel')}</button><button class="btn primary" id="edit-save">${tx('btn_save')}</button></div>`,
+      (el, close) => $('#edit-save', el).addEventListener('click', async (e) => {
+        if (await act(e.target, () => api('POST', `/api/messages/${m.id}/edit`, { text: $('#edit-text', el).value }))) { close(); refreshChat() }
+      }))
+    } else if (what === 'delete') {
+      const own = m.direction === 'out' && m.wa_id && canReply && !m.deleted
+      modal(`<h2>${tx('del_title')}</h2><p class="muted">${tx('del_text')}</p>
+        <div class="actions"><button class="btn" data-close>${tx('btn_cancel')}</button><button class="btn" id="del-me">${tx('del_me')}</button>
+        ${own ? `<button class="btn danger solid" id="del-all">${tx('del_everyone')}</button>` : ''}</div>`,
+      (el, close) => {
+        const go = (everyone) => async (e) => {
+          if (await act(e.target, () => api('POST', `/api/messages/${m.id}/delete`, { everyone }))) { close(); refreshChat() }
+        }
+        $('#del-me', el).addEventListener('click', go(false))
+        $('#del-all', el)?.addEventListener('click', go(true))
+      })
+    } else if (what === 'forward') {
+      const { items } = await api('GET', '/api/inbox')
+      modal(`<h2>${tx('fw_title')}</h2><input type="text" id="fw-q" placeholder="${tx('fw_search')}" autocomplete="off">
+        <div class="fw-list">${items.length ? items.map((i) => `<label class="fw-row" data-key="${esc(`${i.name || ''} ${i.phone}`.toLowerCase())}"><input type="checkbox" value="${esc(i.phone)}">${avatarHtml(i.phone, i.name || i.phone, 34)}<span class="grow">${esc(i.name || i.phone)}<span class="small muted"> ${esc(i.phone)}</span></span></label>`).join('') : `<p class="muted">${tx('fw_none')}</p>`}</div>
+        <div class="actions"><button class="btn" data-close>${tx('btn_cancel')}</button><button class="btn primary" id="fw-go">${tx('fw_send')}</button></div>`,
+      (el, close) => {
+        $('#fw-q', el).addEventListener('input', (e) => {
+          const q = e.target.value.trim().toLowerCase()
+          $$('.fw-row', el).forEach((row) => { row.hidden = Boolean(q) && !row.dataset.key.includes(q) })
+        })
+        $('#fw-go', el).addEventListener('click', async (e) => {
+          const phones = $$('.fw-list input:checked', el).map((c) => c.value)
+          const res = await act(e.target, () => api('POST', '/api/forward', { message_id: m.id, phones }))
+          if (!res) return
+          close()
+          toast(res.failed.length ? t('fw_failed', { n: res.failed.length, errors: res.failed.map((f) => f.error).join('; ') }) : t('fw_done', { n: res.sent }), res.failed.length > 0)
+        })
+      })
+    }
+  }
+  msgs.addEventListener('click', (e) => {
+    const button = e.target.closest('[data-menu]')
+    if (button) { e.stopPropagation(); const m = byId.get(button.dataset.menu); if (m) openMenu(m, button) }
+  })
+
+  // ---- search in this chat ----
+  const search = $('#chat-search')
+  let hits = []
+  let at = 0
+  const markHits = () => {
+    const q = $('#cs-input').value.trim().toLowerCase()
+    $$('.bubble', msgs).forEach((b) => b.classList.remove('hit', 'current'))
+    hits = q ? $$('.bubble', msgs).filter((b) => (b.querySelector('.text')?.textContent || '').toLowerCase().includes(q)) : []
+    msgs.classList.toggle('searching', Boolean(q))
+    hits.forEach((b) => b.classList.add('hit'))
+    at = Math.max(0, hits.length - 1) // start at the newest match
+    showHit()
+  }
+  const showHit = () => {
+    $$('.bubble.current', msgs).forEach((b) => b.classList.remove('current'))
+    $('#cs-count').textContent = !$('#cs-input').value.trim() ? '' : hits.length ? t('search_count', { n: at + 1, total: hits.length }) : t('search_none')
+    if (hits[at]) { hits[at].classList.add('current'); hits[at].scrollIntoView({ block: 'center' }) }
+  }
+  const step = (d) => { if (hits.length) { at = (at + d + hits.length) % hits.length; showHit() } }
+  const closeSearch = () => { search.hidden = true; $('#cs-input').value = ''; markHits() }
+  $('#chat-search-btn').addEventListener('click', () => { search.hidden = !search.hidden; if (search.hidden) closeSearch(); else $('#cs-input').focus() })
+  $('#cs-input').addEventListener('input', markHits)
+  $('#cs-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); step(e.shiftKey ? 1 : -1) } if (e.key === 'Escape') closeSearch() })
+  $('#cs-next').addEventListener('click', () => step(-1))
+  $('#cs-prev').addEventListener('click', () => step(1))
+  $('#cs-close').addEventListener('click', closeSearch)
   // Like WhatsApp: Enter sends, Shift+Enter adds a new line (ignored while typing with an input method).
   $('#reply').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send() }
