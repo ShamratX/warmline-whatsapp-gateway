@@ -168,6 +168,34 @@ def _incoming(conn, account_id: str, event: dict) -> None:
         db.audit("reply", text[:80], account_id=account_id, campaign_id=campaign_id, phone=phone, conn=conn)
 
 
+def _reaction(conn, account_id: str, event: dict) -> None:
+    """A reaction sits on the message it points at (a badge), not as a chat message of its own.
+
+    Counts like before for the rest of the app: their reaction is a sign they answered
+    (it stops follow-ups); a reaction a person makes on the phone means they took over.
+    """
+    phone = str(event.get("phone") or "")
+    target = event.get("wa_id")
+    if not phone or not target:
+        return
+    emoji = str(event.get("emoji") or "").strip()[:16] or None  # None = reaction taken back
+    by_me = bool(event.get("from_me"))
+    row = conn.execute("SELECT id, text FROM messages WHERE wa_id=? AND phone=? ORDER BY id LIMIT 1",
+                       (target, phone)).fetchone()
+    if row is None:
+        return  # a message we never stored (older than the app)
+    conn.execute(f"UPDATE messages SET {'reaction_me' if by_me else 'reaction_them'}=? WHERE id=?", (emoji, row["id"]))
+    at = event.get("at") or db.utcnow()
+    if by_me:
+        conn.execute(
+            "UPDATE conversations SET last_out_at=MAX(COALESCE(last_out_at, ''), ?), "
+            "last_manual_at=MAX(COALESCE(last_manual_at, ''), ?) WHERE phone=?", (at, at, phone))
+    elif emoji:
+        conn.execute("UPDATE conversations SET last_in_at=MAX(COALESCE(last_in_at, ''), ?) WHERE phone=?", (at, phone))
+        quote = (row["text"] or "")[:80]
+        _forward(conn, account_id, phone, msg("fwd_reaction", emoji=emoji, quote=quote), _is_lead(conn, phone))
+
+
 def _outgoing_manual(conn, account_id: str, event: dict) -> None:
     """A person typed on the phone: stored in the Inbox; for a lead, follow-ups stop."""
     phone = str(event.get("phone") or "")
@@ -209,6 +237,7 @@ HANDLERS = {
     "restriction": _restriction,
     "message": _incoming,
     "outgoing_manual": _outgoing_manual,
+    "reaction": _reaction,
     "receipt": _receipt,
 }
 

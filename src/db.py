@@ -132,7 +132,9 @@ CREATE TABLE IF NOT EXISTS messages (
   status     TEXT,
   at         TEXT NOT NULL,
   media      TEXT,                     -- file name in uploads/media (photos, videos, documents we sent)
-  media_type TEXT                      -- image|video|document
+  media_type TEXT,                     -- image|video|document
+  reaction_them TEXT,                  -- emoji they reacted with to this message
+  reaction_me   TEXT                   -- emoji a person reacted with, on the phone
 );
 
 -- Phones messaged by a campaign that was later deleted. Never contacted again.
@@ -281,6 +283,8 @@ ADDED_COLUMNS = [
     ("conversations", "contact_name", "TEXT"),
     ("messages", "media", "TEXT"),
     ("messages", "media_type", "TEXT"),
+    ("messages", "reaction_them", "TEXT"),
+    ("messages", "reaction_me", "TEXT"),
 ]
 
 # States that mean "a message went out, or may have" — they count toward limits.

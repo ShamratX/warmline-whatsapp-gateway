@@ -14,6 +14,7 @@ import {
   messageText,
   parseProxy,
   phoneToJid,
+  reactionOf,
   statusWord,
   typingMs,
   validAccountId,
@@ -219,4 +220,14 @@ test('voice: a browser WebM recording is sent as an OGG Opus voice note', async 
   assert.equal(sent[0].audio.subarray(0, 4).toString(), 'OggS') // a real Ogg file
   assert.ok(!fs.existsSync(path.join(media, 'voice.webm.ogg'))) // temporary file cleaned up
   fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('reaction: points at the reacted message, never shows as chat text', () => {
+  const r = { reactionMessage: { key: { id: 'MSG1' }, text: '😂' } }
+  assert.deepEqual(reactionOf(r), { target: 'MSG1', emoji: '😂' })
+  assert.deepEqual(reactionOf({ ephemeralMessage: { message: r } }), { target: 'MSG1', emoji: '😂' })
+  assert.deepEqual(reactionOf({ reactionMessage: { key: { id: 'MSG1' }, text: '' } }), { target: 'MSG1', emoji: '' })
+  assert.equal(reactionOf({ conversation: 'hi' }), null)
+  assert.equal(reactionOf(undefined), null)
+  assert.equal(messageText(r), null) // not a text bubble any more
 })

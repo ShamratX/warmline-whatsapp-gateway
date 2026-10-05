@@ -301,3 +301,8 @@ details.adv[open] > summary { margin-bottom: 10px; }
 .rec-bar .grow { flex: 1; }
 .bubble .text code { font-family: var(--mono); font-size: 13px; background: var(--surface-2); padding: 1px 4px; border-radius: 4px; }
 .bubble .text code.wa-mono { display: inline-block; white-space: pre-wrap; background: transparent; padding: 0; }
+
+/* Reaction badge on the message that was reacted to, like WhatsApp */
+.bubble { position: relative; }
+.bubble.has-reaction { margin-bottom: 12px; }
+.reaction-badge { position: absolute; bottom: -12px; right: 12px; background: var(--surface); border: 1px solid var(--border); border-radius: 999px; padding: 0 6px; font-size: 15px; line-height: 22px; box-shadow: 0 1px 2px rgba(0, 0, 0, .15); }

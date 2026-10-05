@@ -55,12 +55,20 @@ export function messageText(message) {
   }
   if (m.audioMessage) return '[voice note]'
   if (m.stickerMessage) return '[sticker]'
-  if (m.reactionMessage) return m.reactionMessage.text ? `[reaction ${m.reactionMessage.text}]` : null
   if (m.contactMessage) return '[contact]'
   if (m.locationMessage) return '[location]'
   if (m.buttonsResponseMessage?.selectedDisplayText) return m.buttonsResponseMessage.selectedDisplayText
   if (m.listResponseMessage?.title) return m.listResponseMessage.title
   return null // protocol messages, key distribution, edits we do not need
+}
+
+// A reaction is not a chat message: it belongs to the message it points at.
+// emoji '' = the reaction was taken back.
+export function reactionOf(message) {
+  const m = message?.ephemeralMessage?.message || message?.viewOnceMessage?.message || message
+  const r = m?.reactionMessage
+  if (!r?.key?.id) return null
+  return { target: r.key.id, emoji: typeof r.text === 'string' ? r.text : '' }
 }
 
 // Typing time before a send: ~35 ms per character, clamped to 2-12 s.

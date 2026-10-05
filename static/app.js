@@ -913,7 +913,7 @@ async function renderThread(phone) {
   box.innerHTML = `
     <div class="thread-head"><a class="btn ghost small" href="#/inbox">←</a><b class="mono">${esc(th.phone)}</b>
       <span class="grow small muted">${tx('th_via', { account: esc(th.account || '—') })}</span>${th.opted_out ? `<span class="pill bad">${tx('th_said_stop')}</span>` : ''}</div>
-    <div class="msgs" id="msgs">${th.messages.map((m) => `<div class="bubble ${m.direction === 'out' ? 'out' : ''}">${mediaHtml(m.media, m.media_type)}${m.text ? `<div class="text">${waFormat(m.text)}</div>` : ''}<div class="meta">${KIND[m.kind] ? `${KIND[m.kind]} · ` : ''}${when(m.at)}${m.direction === 'out' && m.status ? ` · ${TICKS[m.status] || ''}` : ''}</div></div>`).join('')}</div>
+    <div class="msgs" id="msgs">${th.messages.map((m) => `<div class="bubble ${m.direction === 'out' ? 'out' : ''}${m.reaction_them || m.reaction_me ? ' has-reaction' : ''}">${mediaHtml(m.media, m.media_type)}${m.text ? `<div class="text">${waFormat(m.text)}</div>` : ''}<div class="meta">${KIND[m.kind] ? `${KIND[m.kind]} · ` : ''}${when(m.at)}${m.direction === 'out' && m.status ? ` · ${TICKS[m.status] || ''}` : ''}</div>${m.reaction_them || m.reaction_me ? `<span class="reaction-badge">${esc(m.reaction_them || '')}${esc(m.reaction_me || '')}</span>` : ''}</div>`).join('')}</div>
     <div class="compose">${th.opted_out ? `<p class="small" style="color:var(--danger);margin:0">${tx('th_opted_out')}</p>`
       : th.conn_state !== 'connected' ? `<p class="small" style="color:var(--warn);margin:0">${tx('th_not_connected', { account: esc(th.account || t('th_the_account')) })}</p>` : ''}
       <div class="attach-preview" id="attach-preview" hidden></div>

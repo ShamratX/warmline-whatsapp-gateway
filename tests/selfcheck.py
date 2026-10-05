@@ -1003,11 +1003,51 @@ def check_media(tmp: Path) -> None:
     assert no.status_code == 400 and len(sent) == 3
 
 
+def check_reactions(tmp: Path) -> None:
+    """A reaction is a badge on the reacted message, not a chat message of its own."""
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    db.utcnow = lambda: ISO
+    sent_alerts = []
+    alerts.notify_message = lambda text: sent_alerts.append(text)
+    a = engine.create_account("SIM R")
+    events.process([{"type": "connection", "account": a["id"], "state": "connected", "phone": "+15550000301"}])
+    phone = "+12025557701"
+    events.process([{"type": "message", "account": a["id"], "phone": phone, "text": "Is it available?", "wa_id": "IN1"}])
+    sent_alerts.clear()
+    v0 = engine.inbox_version()
+    # They react to their own message.
+    events.process([{"type": "reaction", "account": a["id"], "phone": phone, "wa_id": "IN1", "emoji": "\U0001F602",
+                     "from_me": False, "at": ISO}])
+    msgs = engine.thread(phone)["messages"]
+    assert len(msgs) == 1, msgs  # no extra bubble
+    assert msgs[0]["reaction_them"] == "\U0001F602" and msgs[0]["reaction_me"] is None
+    assert engine.inbox_version() != v0  # the open Inbox redraws
+    assert len(sent_alerts) == 1 and "\U0001F602" in sent_alerts[0] and "Is it available?" in sent_alerts[0]
+    # Changing the emoji replaces it; taking it back clears it.
+    events.process([{"type": "reaction", "account": a["id"], "phone": phone, "wa_id": "IN1", "emoji": "\u2764\ufe0f"}])
+    assert engine.thread(phone)["messages"][0]["reaction_them"] == "\u2764\ufe0f"
+    events.process([{"type": "reaction", "account": a["id"], "phone": phone, "wa_id": "IN1", "emoji": ""}])
+    assert engine.thread(phone)["messages"][0]["reaction_them"] is None
+    # A person reacts on the phone: badge on that message, the chat counts as taken over.
+    events.process([{"type": "reaction", "account": a["id"], "phone": phone, "wa_id": "IN1", "emoji": "\U0001F44D",
+                     "from_me": True, "at": ISO}])
+    assert engine.thread(phone)["messages"][0]["reaction_me"] == "\U0001F44D"
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT last_manual_at FROM conversations WHERE phone=?", (phone,)).fetchone()[0] == ISO
+    finally:
+        conn.close()
+    # A reaction to a message we never stored is ignored (no crash, no bubble).
+    events.process([{"type": "reaction", "account": a["id"], "phone": phone, "wa_id": "NOPE", "emoji": "\U0001F602"}])
+    assert len(engine.thread(phone)["messages"]) == 1
+
+
 def main() -> None:
     check_rules()
     for fn in (check_engine, check_dry_run, check_worker, check_api, check_zones, check_hold,
                check_proxy, check_team, check_migration, check_message_alerts,
-               check_reply_same_number, check_media):
+               check_reply_same_number, check_media, check_reactions):
         with tempfile.TemporaryDirectory() as tmp:
             fn(Path(tmp))
         print(f"  ok  {fn.__name__}")

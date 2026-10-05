@@ -1044,7 +1044,8 @@ def inbox_version() -> str:
         row = conn.execute(
             "SELECT COALESCE(MAX(id), 0), COUNT(*), "
             "SUM(CASE WHEN status='read' THEN 1 ELSE 0 END), SUM(CASE WHEN status='delivered' THEN 1 ELSE 0 END), "
-            "(SELECT COALESCE(SUM(unread), 0) FROM conversations) FROM messages"
+            "(SELECT COALESCE(SUM(unread), 0) FROM conversations), "
+            "COALESCE(SUM(COALESCE(unicode(reaction_them), 0) + COALESCE(unicode(reaction_me), 0)), 0) FROM messages"
         ).fetchone()
     finally:
         conn.close()
@@ -1061,7 +1062,8 @@ def thread(phone: str) -> dict:
         if chat is None:
             raise ValueError(msg("chat_not_found"))
         msgs = [dict(r) for r in conn.execute(
-            "SELECT direction, kind, text, status, at, media, media_type FROM messages WHERE phone=? ORDER BY at, id",
+            "SELECT direction, kind, text, status, at, media, media_type, reaction_them, reaction_me "
+            "FROM messages WHERE phone=? ORDER BY at, id",
             (phone,))]
         conn.execute("UPDATE conversations SET unread=0 WHERE phone=?", (phone,))
     finally:

@@ -149,6 +149,7 @@ MESSAGES = {
     "audit_opt_out": "{text} - never messaged again by any account",
     "fwd_not_lead": "(not a lead)",
     "fwd_message": "💬 {account}: message from {who}{tag}\n\n{text}",
+    "fwd_reaction": "{emoji} reaction to: {quote}",
 
     # ---------- phone alerts (alerts.py) ----------
     "alert_no_channel": "No alert channel set. Add a Telegram bot or a push URL in Settings.",

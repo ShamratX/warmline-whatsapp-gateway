@@ -24,6 +24,7 @@ import {
   messageText,
   parseProxy,
   phoneToJid,
+  reactionOf,
   statusWord,
   typingMs,
   validAccountId,
@@ -264,13 +265,19 @@ class Session {
     for (const msg of messages) {
       const key = msg.key || {}
       if (isIgnoredJid(key.remoteJid)) continue
-      const text = messageText(msg.message)
-      if (text === null) continue
+      const reaction = reactionOf(msg.message)
+      const text = reaction ? null : messageText(msg.message)
+      if (!reaction && text === null) continue
       const phone = await this.phoneOf(sock, key)
       if (!phone) continue
       const at = msg.messageTimestamp
         ? new Date(Number(msg.messageTimestamp) * 1000).toISOString()
         : new Date().toISOString()
+      if (reaction) {
+        // Shown as a badge on the reacted message, like in WhatsApp (by them, or by a person on the phone).
+        this.manager.emit({ type: 'reaction', account: this.id, phone, wa_id: reaction.target, emoji: reaction.emoji, from_me: Boolean(key.fromMe), at })
+        continue
+      }
       if (key.fromMe) {
         if (this.sent.has(key.id)) continue // our own send echoing back
         // Typed on the phone or WhatsApp Web by a person: the chat is theirs now.
