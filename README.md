@@ -33,7 +33,8 @@ Every direct chat your numbers receive, leads and others. You answer from the nu
 - **Chat list:** filters (All, Unread, Favourites, Leads, Archived, your own lists), pin, mute, archive, mark unread, clear and delete chat, contact info with About, block.
 - **Sending:** text with *bold* _italic_ ~strike~, emojis, photos, videos, documents, voice notes, stickers, view-once photos, a location, a contact card, a poll, a WhatsApp call link, and ready-made answers (type `/shortcut`).
 - **Calls cannot be made or answered here.** The WhatsApp library has no call support. A call you miss appears as a line in the chat (and an alert); answer it on the phone. The call link is only a link: the call happens in the WhatsApp app.
-- Not built: Status, Channels, Communities, group chats. Poll votes are not shown.
+- **Left rail:** Chats, Calls (calls your numbers received, with "call back in WhatsApp"), Overview, Campaigns, Activity, Business tools (your lists and quick replies), Media (every photo, video, voice note and document of every chat), Settings, and the round picture at the bottom (Numbers, mode, log out).
+- Not built: Status, Channels, Communities, Ads, group chats. Poll votes are not shown. The round + in the chat list only opens an existing chat: new people are messaged by campaigns.
 
 ## 1. Install (once)
 

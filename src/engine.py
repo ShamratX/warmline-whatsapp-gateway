@@ -1013,6 +1013,8 @@ def conversations(only_unread: bool = False, search: str = "", leads_only: bool 
         sql = (
             "SELECT c.*, a.label account_label, "
             "MAX(COALESCE(c.last_in_at, ''), COALESCE(c.last_out_at, '')) last_at, "
+            "(SELECT direction FROM messages m WHERE m.phone=c.phone AND m.deleted != 2 ORDER BY m.at DESC, m.id DESC LIMIT 1) last_dir, "
+            "(SELECT status FROM messages m WHERE m.phone=c.phone AND m.deleted != 2 ORDER BY m.at DESC, m.id DESC LIMIT 1) last_status, "
             "(SELECT data FROM leads WHERE phone=c.phone ORDER BY id LIMIT 1) lead_data, "
             "(SELECT name FROM campaigns WHERE id=(SELECT campaign_id FROM leads WHERE phone=c.phone "
             " ORDER BY id LIMIT 1)) campaign "
@@ -1050,10 +1052,68 @@ def conversations(only_unread: bool = False, search: str = "", leads_only: bool 
         "name": _chat_name(r["lead_data"], r["contact_name"]),
         "lead": r["lead_data"] is not None,
         "campaign": r["campaign"], "last_in_at": r["last_in_at"], "last_at": r["last_at"], "last_text": r["last_text"],
+        "last_dir": r["last_dir"], "last_status": r["last_status"],
         "unread": r["unread"], "opted_out": bool(r["opted_out"]),
         "pinned": bool(r["pinned"]), "muted": bool(r["muted"]), "archived": bool(r["archived"]),
         "favourite": bool(r["favourite"]), "blocked": bool(r["blocked"]), "labels": labels.get(r["phone"], []),
     } for r in rows]
+
+
+def archived_count() -> int:
+    conn = db.connect()
+    try:
+        return conn.execute("SELECT COUNT(*) FROM conversations WHERE archived=1 AND hidden=0 AND last_in_at IS NOT NULL").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def mark_all_read() -> int:
+    """Every chat's unread count goes to zero (in the dashboard)."""
+    conn = db.connect()
+    try:
+        return conn.execute("UPDATE conversations SET unread=0 WHERE unread > 0").rowcount
+    finally:
+        conn.close()
+
+
+def _named_rows(sql: str, params: tuple = ()) -> list[dict]:
+    """Message rows with the chat's name and the number it belongs to, for the Calls / Media / Starred lists."""
+    conn = db.connect()
+    try:
+        rows = conn.execute(
+            "SELECT m.id, m.phone, m.direction, m.text, m.at, m.status, m.media, m.media_type, a.label account_label, "
+            "c.contact_name, (SELECT data FROM leads WHERE phone=m.phone ORDER BY id LIMIT 1) lead_data "
+            "FROM messages m LEFT JOIN conversations c ON c.phone=m.phone LEFT JOIN accounts a ON a.id=m.account_id "
+            + sql, params).fetchall()
+    finally:
+        conn.close()
+    return [{"id": r["id"], "phone": r["phone"], "name": _chat_name(r["lead_data"], r["contact_name"]),
+             "account": r["account_label"], "direction": r["direction"], "text": r["text"], "at": r["at"],
+             "status": r["status"], "media": r["media"], "media_type": r["media_type"]} for r in rows]
+
+
+def calls_list(limit: int = 200) -> list[dict]:
+    """Calls people made to your numbers (they cannot be answered here)."""
+    items = _named_rows("WHERE m.kind='call' ORDER BY m.at DESC, m.id DESC LIMIT ?", (limit,))
+    for i in items:
+        i["video"] = i["media_type"] == "call-video"
+    return items
+
+
+MEDIA_KINDS = {"photos": ("image", "sticker"), "videos": ("video",), "audio": ("voice", "audio"), "documents": ("document",)}
+
+
+def media_library(kind: str = "all", limit: int = 300) -> list[dict]:
+    """Every photo, video, voice note and document of every chat, newest first."""
+    types = MEDIA_KINDS.get(kind)
+    marks = ",".join("?" * len(types)) if types else ""
+    where = f"WHERE m.media IS NOT NULL AND m.deleted=0 AND m.media_type IN ({marks}) " if types else \
+        "WHERE m.media IS NOT NULL AND m.deleted=0 "
+    return _named_rows(where + "ORDER BY m.at DESC, m.id DESC LIMIT ?", (*(types or ()), limit))
+
+
+def starred_list(limit: int = 300) -> list[dict]:
+    return _named_rows("WHERE m.starred=1 AND m.deleted=0 ORDER BY m.at DESC, m.id DESC LIMIT ?", (limit,))
 
 
 # --- chat actions: pin, mute, archive, favourite, mark unread, clear, delete, block, lists --------

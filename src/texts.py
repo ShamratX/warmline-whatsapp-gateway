@@ -190,6 +190,8 @@ MESSAGES = {
     "call_voice_answered": "📞 Voice call (answered on the phone)",
     "call_video_answered": "🎥 Video call (answered on the phone)",
     "deleted_label": "🚫 This message was deleted",
+    "last_reacted_you": "You reacted {emoji} to: “{quote}”",
+    "last_reacted_them": "Reacted {emoji} to: “{quote}”",
     "call_alert": "{label} - answer it on the phone, the dashboard cannot take calls",
 
     # ---------- phone alerts (alerts.py) ----------

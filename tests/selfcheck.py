@@ -1428,11 +1428,65 @@ def check_extras(tmp: Path) -> None:
     assert client.get("/api/quick-replies").get_json()["items"] == []
 
 
+def check_pages_data(tmp: Path) -> None:
+    """Calls, Media and Starred lists; archived count; read all; the chat list preview."""
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    db.utcnow = lambda: ISO
+    alerts.notify_message = lambda text: None
+    a = engine.create_account("SIM P")
+    events.process([{"type": "connection", "account": a["id"], "state": "connected", "phone": "+15550000801"}])
+    aid, J, K = a["id"], "+12025559901", "+12025559902"
+    events.process([{"type": "message", "account": aid, "phone": J, "text": "price?", "wa_id": "J1", "name": "Jane", "at": NOW.isoformat()},
+                    {"type": "message", "account": aid, "phone": K, "text": "", "wa_id": "K1", "media": "k.pdf", "media_type": "document",
+                     "name": "Kim", "at": (NOW + timedelta(minutes=1)).isoformat()},
+                    {"type": "message", "account": aid, "phone": K, "text": "", "wa_id": "K2", "media": "k.jpg", "media_type": "image",
+                     "at": (NOW + timedelta(minutes=2)).isoformat()},
+                    {"type": "message", "account": aid, "phone": K, "text": "", "wa_id": "K3", "media": "k.ogg", "media_type": "voice",
+                     "at": (NOW + timedelta(minutes=3)).isoformat()}])
+    # Calls: kind, outcome and the person.
+    events.process([{"type": "call", "account": aid, "phone": J, "call_id": "C1", "status": "offer", "video": True, "at": ISO},
+                    {"type": "call", "account": aid, "phone": J, "call_id": "C1", "status": "timeout", "video": True},
+                    {"type": "call", "account": aid, "phone": K, "call_id": "C2", "status": "offer", "video": False, "at": ISO},
+                    {"type": "call", "account": aid, "phone": K, "call_id": "C2", "status": "accept", "video": False}])
+    calls = {c["phone"]: c for c in engine.calls_list()}
+    assert calls[J]["video"] is True and calls[J]["status"] == "missed" and calls[J]["name"] == "Jane"
+    assert calls[K]["video"] is False and calls[K]["status"] == "answered"
+    # Media library: by kind, with the chat's name.
+    assert [m["media"] for m in engine.media_library("photos")] == ["k.jpg"]
+    assert [m["media"] for m in engine.media_library("documents")] == ["k.pdf"]
+    assert [m["media"] for m in engine.media_library("audio")] == ["k.ogg"]
+    assert engine.media_library("videos") == []
+    assert len(engine.media_library()) == 3 and engine.media_library()[0]["media"] == "k.ogg"  # newest first
+    assert {m["name"] for m in engine.media_library("documents")} == {"Kim"}
+    # Starred across chats.
+    conn = db.connect(); mid = conn.execute("SELECT id FROM messages WHERE wa_id='J1'").fetchone()[0]; conn.close()
+    assert engine.starred_list() == []
+    engine.star_message(mid, True)
+    assert [(m["name"], m["text"]) for m in engine.starred_list()] == [("Jane", "price?")]
+    # Archived count and "mark all as read".
+    assert engine.archived_count() == 0
+    engine.chat_action(K, "archive")
+    assert engine.archived_count() == 1
+    assert engine.mark_all_read() >= 1 and engine.conversations(only_unread=True) == []
+    # The chat list preview: who wrote last, its ticks, and reactions as a line.
+    gateway.send = lambda aid_, ph, text, typing_ms=None, priority=False, quote=None: {"wa_id": "OUT1"}
+    engine.reply(cfg, J, "It is 20")
+    jane = [c for c in engine.conversations() if c["phone"] == J][0]
+    assert jane["last_dir"] == "out" and jane["last_status"] == "pending"
+    events.process([{"type": "receipt", "account": aid, "wa_id": "OUT1", "status": "read"}])
+    assert [c for c in engine.conversations() if c["phone"] == J][0]["last_status"] == "read"
+    events.process([{"type": "reaction", "account": aid, "phone": J, "wa_id": "J1", "emoji": "\U0001F44D", "from_me": True, "at": ISO}])
+    assert [c for c in engine.conversations() if c["phone"] == J][0]["last_text"] == "You reacted \U0001F44D to: \u201cprice?\u201d"
+    events.process([{"type": "reaction", "account": aid, "phone": J, "wa_id": "OUT1", "emoji": "\u2764\ufe0f", "from_me": False, "at": ISO}])
+    assert [c for c in engine.conversations() if c["phone"] == J][0]["last_text"] == "Reacted \u2764\ufe0f to: \u201cIt is 20\u201d"
+
+
 def main() -> None:
     check_rules()
     for fn in (check_engine, check_dry_run, check_worker, check_api, check_zones, check_hold,
                check_proxy, check_team, check_migration, check_message_alerts,
-               check_reply_same_number, check_media, check_reactions, check_inbox_basics, check_message_actions, check_chat_list, check_extras):
+               check_reply_same_number, check_media, check_reactions, check_inbox_basics, check_message_actions, check_chat_list, check_extras, check_pages_data):
         with tempfile.TemporaryDirectory() as tmp:
             fn(Path(tmp))
         print(f"  ok  {fn.__name__}")

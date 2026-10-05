@@ -34,7 +34,7 @@ AGENT_ENDPOINTS = {"index", "static_file", "favicon", "login", "logout", "api_me
                    "api_presence", "api_avatar", "api_msg_react", "api_msg_edit", "api_msg_delete",
                    "api_msg_star", "api_forward", "api_chat_action", "api_contact", "api_labels", "api_label_create",
                    "api_label_delete", "api_chat_labels", "api_send_place", "api_send_contact", "api_send_poll",
-                   "api_call_link", "api_quick_replies"}
+                   "api_call_link", "api_quick_replies", "api_starred", "api_mark_all_read"}
 USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{2,32}$")
 _DUMMY_HASH = generate_password_hash("not-a-real-password", method="pbkdf2:sha256:600000")
 _login_fails: dict[str, list[float]] = {}
@@ -464,7 +464,7 @@ def create_app(cfg: Config) -> Flask:
     @app.get("/api/inbox")
     def api_inbox():
         label = request.args.get("label")
-        return ok({"items": engine.conversations(
+        return ok({"archived": engine.archived_count(), "items": engine.conversations(
             request.args.get("unread") == "1", request.args.get("q", ""), request.args.get("leads") == "1",
             view="archived" if request.args.get("archived") == "1" else "chats",
             label_id=int(label) if label and label.isdigit() else None,
@@ -594,6 +594,22 @@ def create_app(cfg: Config) -> Flask:
     def api_chat_labels(phone: str):
         ids = body().get("label_ids")
         return ok(engine.set_chat_labels(phone, ids if isinstance(ids, list) else []))
+
+    @app.get("/api/calls")
+    def api_calls():
+        return ok({"items": engine.calls_list()})
+
+    @app.get("/api/media-library")
+    def api_media_library():
+        return ok({"items": engine.media_library(request.args.get("kind", "all"))})
+
+    @app.get("/api/starred")
+    def api_starred():
+        return ok({"items": engine.starred_list()})
+
+    @app.post("/api/inbox/read-all")
+    def api_mark_all_read():
+        return ok({"chats": engine.mark_all_read()})
 
     @app.get("/api/presence/<path:phone>")
     def api_presence(phone: str):

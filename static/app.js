@@ -107,6 +107,18 @@ function waPlain(text) {
   return tmp.textContent
 }
 
+// Time of the last message in the chat list, like WhatsApp: time today, "Yesterday", weekday, then dd/mm/yyyy.
+function chatTime(iso) {
+  if (!iso) return ''
+  const d = new Date(iso), now = new Date()
+  const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime()
+  const diff = Math.round((day(now) - day(d)) / 86400000)
+  if (diff <= 0) return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  if (diff === 1) return t('time_yesterday')
+  if (diff < 7) return d.toLocaleDateString([], { weekday: 'long' })
+  return d.toLocaleDateString('en-GB')
+}
+
 function ago(iso) {
   if (!iso) return '—'
   const s = (Date.now() - new Date(iso).getTime()) / 1000
@@ -149,6 +161,7 @@ let current = ''
 const routes = {
   overview: renderOverview, accounts: renderAccounts, campaigns: renderCampaigns,
   inbox: renderInbox, activity: renderActivity, settings: renderSettings,
+  calls: renderCalls, media: renderMedia, tools: renderTools,
 }
 
 let me = { role: 'admin', auth: false }
@@ -187,25 +200,42 @@ async function refreshFoot() {
     const o = await api('GET', '/api/me')
     me = o
     $$('[data-nav]').forEach((a) => { a.hidden = o.role !== 'admin' && a.dataset.nav !== 'inbox' })
+    $$('.rail-sep').forEach((x) => { x.hidden = o.role !== 'admin' })
     const badge = $('#unread-count')
     badge.hidden = !o.unread
     badge.textContent = o.unread
-    $('#side-foot').innerHTML = `
-      <div>${o.dry_run ? `<span class="pill warn" title="${th('foot_test_mode_tip')}">${th('foot_test_mode')}</span>` : `<span class="pill ok">${th('foot_live')}</span>`}
-        ${o.kill_switch ? `<span class="pill bad">${th('foot_kill_on')}</span>` : ''}</div>
-      <div>${th('foot_link')} ${o.gateway_ok ? th('foot_link_running') : `<span style="color:var(--danger)">${th('foot_link_down')}</span>`}</div>
-      ${o.auth ? `<div>${esc(o.user || '')}${o.role !== 'admin' ? ` ${th('foot_inbox_role')}` : ''} · <a href="#" id="logout">${th('foot_logout')}</a></div>` : ''}`
-    $('#logout')?.addEventListener('click', async (e) => {
-      e.preventDefault()
-      await api('POST', '/api/logout', {})
-      location.href = '/login'
-    })
+    // the round picture at the bottom: a dot shows if everything is fine (green), test mode (amber) or the link is down (red)
+    $('#status-dot').className = `status-dot ${!o.gateway_ok || o.kill_switch ? 'bad' : o.dry_run ? 'warn' : ''}`
     return o
   } catch {
     return null
   }
 }
 setInterval(refreshFoot, 15000)
+
+// The round picture at the bottom of the rail: numbers, what mode the app is in, log out.
+$('#profile-btn').addEventListener('click', (e) => {
+  e.stopPropagation()
+  $$('.pop-menu').forEach((m) => m.remove())
+  const menu = document.createElement('div')
+  menu.className = 'msg-menu pop-menu profile-menu'
+  menu.innerHTML = `${me.role === 'admin' ? `<a class="msg-item" href="#/accounts">${esc(t('profile_numbers'))}</a>` : ''}
+    <div class="menu-info small">${me.dry_run ? `<span class="pill warn" title="${esc(t('foot_test_mode_tip'))}">${esc(t('foot_test_mode'))}</span>` : `<span class="pill ok">${esc(t('foot_live'))}</span>`}
+      ${me.kill_switch ? `<span class="pill bad">${esc(t('foot_kill_on'))}</span>` : ''}</div>
+    <div class="menu-info small">${esc(t('foot_link'))} ${me.gateway_ok ? esc(t('foot_link_running')) : `<span style="color:var(--danger)">${esc(t('foot_link_down'))}</span>`}</div>
+    ${me.auth ? `<div class="menu-info small">${esc(me.user || '')}${me.role !== 'admin' ? ` ${esc(t('foot_inbox_role'))}` : ''}</div><button type="button" class="msg-item" id="logout">${esc(t('foot_logout'))}</button>` : ''}`
+  document.body.append(menu)
+  const r = e.currentTarget.getBoundingClientRect()
+  const w = menu.offsetWidth, h = menu.offsetHeight
+  menu.style.left = `${Math.max(8, Math.min(window.innerWidth - w - 8, r.right + 6))}px`
+  menu.style.top = `${Math.max(8, Math.min(window.innerHeight - h - 8, r.bottom - h))}px`
+  $$('a.msg-item', menu).forEach((a) => a.addEventListener('click', () => menu.remove()))
+  $('#logout', menu)?.addEventListener('click', async () => {
+    await api('POST', '/api/logout', {})
+    location.href = '/login'
+  })
+})
+$$('[data-nav]').forEach((a) => { a.title = a.querySelector('.nav-label')?.textContent || '' }) // the name when you point at an icon
 
 // ---------- overview ----------
 async function renderOverview() {
@@ -847,21 +877,26 @@ async function renderInbox(phone) {
   if (filter === 'leads') params.set('leads', '1')
   if (filter === 'archived') params.set('archived', '1')
   if (filter.startsWith('label:')) params.set('label', filter.slice(6))
-  const [{ items }, { labels }] = await Promise.all([api('GET', `/api/inbox?${params}`), api('GET', '/api/labels')])
+  const [{ items, archived }, { labels }] = await Promise.all([api('GET', `/api/inbox?${params}`), api('GET', '/api/labels')])
   inboxPhone = phone || ''
   const chips = [['all', t('flt_all')], ['unread', t('flt_unread')], ['fav', t('flt_fav')], ['leads', t('flt_leads')],
-    ['archived', t('flt_archived')], ...labels.map((l) => [`label:${l.id}`, l.name, l.color])]
+    ...labels.map((l) => [`label:${l.id}`, l.name, l.color])]
   view.innerHTML = `
-    <div class="page-head"><h1 class="grow">${th('inbox_title')}</h1><span class="small muted">${th('inbox_intro')}</span></div>
     <div class="card inbox ${phone ? 'has-thread' : ''}">
-      <div class="inbox-list"><div class="inbox-tools">
+      <div class="inbox-list"><div class="list-head">
+          ${filter === 'archived' ? `<button type="button" class="icon-btn" data-filter="all" aria-label="${th('list_back')}">←</button><h2 class="grow">${th('list_archived')}</h2>`
+            : `<h2 class="grow">${th('list_title')}</h2>
+              <button type="button" class="icon-btn" id="list-menu-btn" aria-label="${th('list_menu')}" title="${th('list_menu')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="12" cy="5" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="19" r="1.8" fill="currentColor"/></svg></button>
+              <button type="button" class="round-btn" id="new-chat-btn" aria-label="${th('list_new_chat')}" title="${th('list_new_chat')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button>`}
+        </div><div class="inbox-tools">
         <input type="text" id="q" placeholder="${th('inbox_search')}" value="${esc(q)}">
-        <div class="filter-chips">${chips.map(([k, name, color]) => `<button type="button" class="filter-chip${filter === k ? ' on' : ''}" data-filter="${esc(k)}">${color ? `<span class="dot-color" style="background:${esc(color)}"></span>` : ''}${esc(name)}</button>`).join('')}
-          <button type="button" class="filter-chip add" id="new-list" title="${th('flt_new_list')}" aria-label="${th('flt_new_list')}">＋</button></div></div>
+        ${filter === 'archived' ? '' : `<div class="filter-chips">${chips.map(([k, name, color]) => `<button type="button" class="filter-chip${filter === k ? ' on' : ''}" data-filter="${esc(k)}">${color ? `<span class="dot-color" style="background:${esc(color)}"></span>` : ''}${esc(name)}</button>`).join('')}
+          <button type="button" class="filter-chip add" id="new-list" title="${th('flt_new_list')}" aria-label="${th('flt_new_list')}">＋</button></div>`}</div>
+        ${filter === 'archived' || q ? '' : `<button type="button" class="archived-row" data-filter="archived"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4" width="17" height="4.5" rx="1"/><path d="M5 8.5V19h14V8.5M10 12.5h4"/></svg><span class="grow">${th('list_archived')}</span>${archived ? `<span class="small muted">${archived}</span>` : ''}</button>`}
         ${items.length ? items.map((i) => `<a class="conv ${i.phone === phone ? 'on' : ''}" href="#/inbox/${encodeURIComponent(i.phone)}">
           ${avatarHtml(i.phone, i.name || i.phone, 46)}<div class="conv-body">
-          <div class="conv-top"><b>${esc(i.name || i.phone)}</b><span class="small ${i.unread && !i.muted ? 'new' : 'muted'}">${ago(i.last_at || i.last_in_at)}</span></div>
-          <div class="conv-text">${i.opted_out ? `<span class="pill bad plain">${th('inbox_said_stop')}</span> ` : ''}${esc(waPlain(i.last_text))}</div>
+          <div class="conv-top"><b>${esc(i.name || i.phone)}</b><span class="small ${i.unread && !i.muted ? 'new' : 'muted'}">${esc(chatTime(i.last_at || i.last_in_at))}</span></div>
+          <div class="conv-text">${i.opted_out ? `<span class="pill bad plain">${th('inbox_said_stop')}</span> ` : ''}${i.last_dir === 'out' && i.last_status ? `${ticksHtml(i.last_status)} ` : ''}${esc(waPlain(i.last_text))}</div>
           <div class="small muted conv-meta">${esc(i.account || '')}${i.campaign ? ` · ${esc(i.campaign)}` : ` · <span class="pill plain">${th('inbox_not_lead')}</span>`}${i.labels.map((l) => ` <span class="list-tag" style="--c:${esc(l.color)}">${esc(l.name)}</span>`).join('')}</div></div>
           <div class="conv-side">${i.pinned ? `<span title="${th('conv_pinned')}">📌</span>` : ''}${i.muted ? `<span title="${th('conv_muted')}">🔇</span>` : ''}${i.unread ? `<span class="badge${i.muted ? ' quiet' : ''}">${i.unread}</span>` : ''}</div>
           <button type="button" class="conv-menu-btn" data-conv-menu="${esc(i.phone)}" aria-label="${th('conv_menu')}"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="m7 10 5 5 5-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button></a>`).join('')
@@ -872,7 +907,16 @@ async function renderInbox(phone) {
   let searchTimer = null
   $('#q').addEventListener('input', (e) => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { sessionStorage.setItem('inbox-q', e.target.value); renderInbox(phone) }, 350) })
   $$('[data-filter]').forEach((b) => b.addEventListener('click', () => { sessionStorage.setItem('inbox-filter', b.dataset.filter); renderInbox(phone) }))
-  $('#new-list').addEventListener('click', () => labelsModal(null, []))
+  $('#new-list')?.addEventListener('click', () => labelsModal(null, []))
+  $('#new-chat-btn')?.addEventListener('click', () => newChatModal(items))
+  $('#list-menu-btn')?.addEventListener('click', (e) => {
+    e.stopPropagation()
+    popMenu(e.currentTarget, [['starred', 'list_starred'], ['readall', 'list_mark_all'], ['archived', 'list_archived']], async (what) => {
+      if (what === 'starred') starredAllModal()
+      else if (what === 'archived') { sessionStorage.setItem('inbox-filter', 'archived'); renderInbox(phone) }
+      else if (await act(null, () => api('POST', '/api/inbox/read-all', {}))) renderInbox(phone)
+    })
+  })
   const byPhone = new Map(items.map((i) => [i.phone, i]))
   $('.inbox-list').addEventListener('click', (e) => {
     const button = e.target.closest('[data-conv-menu]')
@@ -918,8 +962,8 @@ function mediaHtml(name, type, localFile) {
   }
   if (!name) return ''
   const src = `/api/media/${encodeURIComponent(name)}`
-  if (type === 'sticker') return `<img class="bubble-media sticker" src="${src}" alt="${th('media_photo')}">`
-  if (type === 'image') return `<a href="${src}" target="_blank" rel="noopener"><img class="bubble-media" src="${src}" alt="${th('media_photo')}"></a>`
+  if (type === 'sticker') return `<img class="bubble-media sticker" src="${src}" alt="${th('media_photo_alt')}">`
+  if (type === 'image') return `<a href="${src}" target="_blank" rel="noopener"><img class="bubble-media" src="${src}" alt="${th('media_photo_alt')}"></a>`
   if (type === 'video') return `<video class="bubble-media" src="${src}" controls preload="metadata"></video>`
   if (type === 'voice' || type === 'audio') return `<audio class="bubble-audio" src="${src}" controls preload="metadata"></audio>`
   const shown = name.replace(/^\d{8}-\d{6}-[0-9a-f]{8}-/, '')
@@ -1026,6 +1070,29 @@ async function runChatAction(phone, action, ctx = {}) {
   else refresh()
 }
 
+// "+" next to Chats: pick a chat. (New people are messaged by campaigns; this dashboard answers people who wrote.)
+function newChatModal(items) {
+  modal(`<h2>${th('newchat_title')}</h2><p class="muted">${th('newchat_text')}</p>
+    <input type="text" id="nc-q" placeholder="${th('newchat_search')}" autocomplete="off">
+    <div class="fw-list">${items.map((i) => `<a class="fw-row" href="#/inbox/${encodeURIComponent(i.phone)}" data-key="${esc(`${i.name || ''} ${i.phone}`.toLowerCase())}">${avatarHtml(i.phone, i.name || i.phone, 34)}<span class="grow">${esc(i.name || i.phone)}<span class="small muted"> ${esc(i.phone)}</span></span></a>`).join('')}</div>
+    <div class="actions"><button class="btn" data-close>${th('btn_close')}</button></div>`,
+  (el, close) => {
+    $('#nc-q', el).addEventListener('input', (e) => {
+      const q = e.target.value.trim().toLowerCase()
+      $$('.fw-row', el).forEach((row) => { row.hidden = Boolean(q) && !row.dataset.key.includes(q) })
+    })
+    $$('.fw-row', el).forEach((row) => row.addEventListener('click', close))
+  })
+}
+
+// Starred messages of every chat.
+async function starredAllModal() {
+  const { items } = await api('GET', '/api/starred')
+  modal(`<h2>${th('starred_title')}</h2><div class="star-list">${items.length ? items.map((x) => `<a class="star-row" href="#/inbox/${encodeURIComponent(x.phone)}"><span class="small muted">${esc(x.name || x.phone)} · ${esc(when(x.at))}</span><div>${esc(waPlain(x.text) || (x.media_type ? t(`media_${x.media_type}`) : ''))}</div></a>`).join('') : `<p class="muted">${th('starred_none')}</p>`}</div>
+    <div class="actions"><button class="btn" data-close>${th('btn_close')}</button></div>`,
+  (el, close) => $$('.star-row', el).forEach((row) => row.addEventListener('click', close)))
+}
+
 // "Add to list": tick the lists this chat is on; make or delete lists here too. phone null = only make a list.
 async function labelsModal(phone, current) {
   const { labels } = await api('GET', '/api/labels')
@@ -1100,10 +1167,11 @@ async function renderThread(phone) {
     <div class="thread-head"><a class="btn ghost small back" href="#/inbox">←</a>${avatarHtml(th.phone, th.name || th.phone, 40)}
       <div class="grow"><b>${esc(th.name || th.phone)}</b><div class="small muted" id="presence-line">${defaultLine}</div></div>
       ${th.opted_out ? `<span class="pill bad">${tx('th_said_stop')}</span>` : ''}
+      <button type="button" class="list-btn" id="add-list-btn" aria-haspopup="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h14v17l-7-4-7 4z"/></svg><span>${tx('add_to_list')}</span><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="m7 10 5 5 5-5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
       <button type="button" class="icon-btn" id="call-video-btn" aria-label="${tx('call_video')}" title="${tx('call_video')}"><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><rect x="3" y="6" width="12" height="12" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="m15 10.5 6-3.5v10l-6-3.5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg></button>
       <button type="button" class="icon-btn" id="call-voice-btn" aria-label="${tx('call_voice')}" title="${tx('call_voice')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M6.6 3.5 9 3l1.6 4-1.7 1.4a11 11 0 0 0 5.7 5.7l1.4-1.7 4 1.6-.5 2.4a2.5 2.5 0 0 1-2.5 2A15.5 15.5 0 0 1 4.6 6 2.5 2.5 0 0 1 6.6 3.5z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></svg></button>
-      <button type="button" class="icon-btn" id="chat-menu-btn" aria-label="${tx('chat_menu')}" title="${tx('chat_menu')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="12" cy="5" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="19" r="1.8" fill="currentColor"/></svg></button>
-      <button type="button" class="icon-btn" id="chat-search-btn" aria-label="${tx('search_chat')}" title="${tx('search_chat')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6" fill="none" stroke="currentColor" stroke-width="2"/><path d="m15 15 5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button></div>
+      <button type="button" class="icon-btn" id="chat-search-btn" aria-label="${tx('search_chat')}" title="${tx('search_chat')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6" fill="none" stroke="currentColor" stroke-width="2"/><path d="m15 15 5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+      <button type="button" class="icon-btn" id="chat-menu-btn" aria-label="${tx('chat_menu')}" title="${tx('chat_menu')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="12" cy="5" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="19" r="1.8" fill="currentColor"/></svg></button></div>
     <div class="chat-search" id="chat-search" hidden><input type="text" id="cs-input" placeholder="${tx('search_placeholder')}" autocomplete="off"><span class="small muted" id="cs-count"></span>
       <button type="button" class="icon-btn" id="cs-prev" aria-label="${tx('search_prev')}">↑</button><button type="button" class="icon-btn" id="cs-next" aria-label="${tx('search_next')}">↓</button>
       <button type="button" class="icon-btn" id="cs-close" aria-label="${tx('search_close')}">✕</button></div>
@@ -1130,7 +1198,7 @@ async function renderThread(phone) {
           <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path fill="currentColor" d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6z"/></svg></button>
         <button type="button" class="icon-btn" id="emoji-btn" aria-label="${tx('th_emoji')}" title="${tx('th_emoji')}" ${canReply ? '' : 'disabled'}>
           <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.8" d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z"/><circle cx="9" cy="10" r="1.3" fill="currentColor"/><circle cx="15" cy="10" r="1.3" fill="currentColor"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M8 14.5c1 1.5 2.4 2.2 4 2.2s3-.7 4-2.2"/></svg></button>
-        <textarea id="reply" rows="1" aria-label="${tx('th_reply')}" ${canReply ? '' : 'disabled'}></textarea>
+        <textarea id="reply" rows="1" aria-label="${tx('th_reply')}" placeholder="${tx('th_type')}" ${canReply ? '' : 'disabled'}></textarea>
         <div class="rec-bar" id="rec-bar" hidden><span class="rec-dot"></span><span id="rec-time">0:00</span><span class="grow small muted">${tx('th_recording')}</span>
           <button type="button" class="icon-btn" id="rec-cancel" aria-label="${tx('th_delete_recording')}" title="${tx('th_delete')}">🗑️</button></div>
       <button class="send-btn" id="mic" aria-label="${tx('th_record')}" title="${tx('th_voice')}" ${canReply ? '' : 'disabled'}>
@@ -1536,6 +1604,29 @@ async function renderThread(phone) {
   }))
   $('#call-voice-btn').addEventListener('click', () => callWindow('voice'))
   $('#call-video-btn').addEventListener('click', () => callWindow('video'))
+  // "Add to list": tick or untick the lists of this chat right here
+  $('#add-list-btn').addEventListener('click', async (e) => {
+    e.stopPropagation()
+    $$('.pop-menu').forEach((m) => m.remove())
+    const { labels } = await api('GET', '/api/labels')
+    const on = new Set((th.labels || []).map((l) => l.id))
+    const menu = document.createElement('div')
+    menu.className = 'msg-menu pop-menu'
+    menu.innerHTML = `${labels.length ? labels.map((l) => `<label class="list-row"><input type="checkbox" value="${l.id}" ${on.has(l.id) ? 'checked' : ''}><span class="dot-color" style="background:${esc(l.color)}"></span><span class="grow">${esc(l.name)}</span></label>`).join('') : `<div class="menu-info small">${tx('lists_none')}</div>`}
+      <button type="button" class="msg-item" id="pm-new">${tx('flt_new_list')}</button>`
+    document.body.append(menu)
+    const r = e.currentTarget.getBoundingClientRect()
+    menu.style.left = `${Math.max(8, Math.min(window.innerWidth - menu.offsetWidth - 8, r.right - menu.offsetWidth))}px`
+    menu.style.top = `${r.bottom + 4}px`
+    $$('input', menu).forEach((box) => box.addEventListener('change', async () => {
+      const ids = $$('input:checked', menu).map((c) => Number(c.value))
+      if (await act(null, () => api('POST', `/api/inbox/${encodeURIComponent(phone)}/labels`, { label_ids: ids }))) {
+        th.labels = labels.filter((l) => ids.includes(l.id))
+        refreshChat()
+      }
+    }))
+    $('#pm-new', menu).addEventListener('click', () => { menu.remove(); labelsModal(phone, [...on]) })
+  })
   $('#unblock-btn')?.addEventListener('click', () => runChatAction(phone, 'unblock', { name: th.name || th.phone }))
   // Like WhatsApp: Enter sends, Shift+Enter adds a new line (ignored while typing with an input method).
   $('#reply').addEventListener('keydown', (e) => {
@@ -1578,6 +1669,68 @@ async function renderActivity() {
   let searchTimer = null
   $('#f-q').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(apply, 400) })
   every(15000, renderActivity)
+}
+
+// ---------- calls ----------
+const CALL_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.6 3.5 9 3l1.6 4-1.7 1.4a11 11 0 0 0 5.7 5.7l1.4-1.7 4 1.6-.5 2.4a2.5 2.5 0 0 1-2.5 2A15.5 15.5 0 0 1 4.6 6 2.5 2.5 0 0 1 6.6 3.5z"/></svg>'
+const VIDEO_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="6" width="12" height="12" rx="2.5"/><path d="m15 10.5 6-3.5v10l-6-3.5z"/></svg>'
+async function renderCalls() {
+  const { items } = await api('GET', '/api/calls')
+  view.innerHTML = `
+    <div class="page-head"><h1 class="grow">${th('calls_title')}</h1></div>
+    <p class="muted">${th('calls_intro')}</p>
+    <div class="card list-card">${items.length ? items.map((c) => `<div class="call-row">${avatarHtml(c.phone, c.name || c.phone, 44)}
+      <div class="grow"><b>${esc(c.name || c.phone)}</b>
+        <div class="small ${c.status === 'missed' ? 'bad-text' : 'muted'}">${c.video ? VIDEO_ICON : CALL_ICON} ${esc(t(c.video ? 'calls_video' : 'calls_voice'))} · ${esc(t(`call_status_${c.status || 'incoming'}`))} · ${esc(c.account || '')}</div></div>
+      <span class="small muted">${esc(when(c.at))}</span>
+      <a class="btn small" href="#/inbox/${encodeURIComponent(c.phone)}">${th('calls_open_chat')}</a>
+      <a class="btn small" target="_blank" rel="noopener" href="https://wa.me/${esc(String(c.phone).replace(/\D/g, ''))}">${th('calls_call_back')}</a></div>`).join('') : `<p class="muted">${th('calls_none')}</p>`}</div>`
+  every(10000, renderCalls)
+}
+
+// ---------- media: every photo, video, voice note and document ----------
+async function renderMedia() {
+  const kind = sessionStorage.getItem('media-kind') || 'all'
+  const { items } = await api('GET', `/api/media-library?kind=${encodeURIComponent(kind)}`)
+  const tabs = ['all', 'photos', 'videos', 'audio', 'documents']
+  view.innerHTML = `
+    <div class="page-head"><h1 class="grow">${th('media_title')}</h1></div>
+    <p class="muted">${th('media_intro')}</p>
+    <div class="filter-chips" style="margin-bottom:12px">${tabs.map((k) => `<button type="button" class="filter-chip${kind === k ? ' on' : ''}" data-kind="${k}">${esc(t(`mtab_${k}`))}</button>`).join('')}</div>
+    ${items.length ? `<div class="media-grid">${items.map((m) => {
+    const src = `/api/media/${encodeURIComponent(m.media)}`
+    const shown = m.media_type === 'image' || m.media_type === 'sticker' ? `<a href="${src}" target="_blank" rel="noopener"><img src="${src}" alt="" loading="lazy"></a>`
+      : m.media_type === 'video' ? `<video src="${src}" controls preload="metadata"></video>`
+        : m.media_type === 'voice' || m.media_type === 'audio' ? `<audio src="${src}" controls preload="none"></audio>`
+          : `<a class="bubble-doc" href="${src}" target="_blank" rel="noopener">📄 ${esc(m.media.replace(/^\d{8}-\d{6}-[0-9a-f]{8}-/, ''))}</a>`
+    return `<div class="media-card"><div class="media-view">${shown}</div>
+        <div class="small muted">${esc(m.name || m.phone)} · ${esc(when(m.at))}</div>
+        <a class="small" href="#/inbox/${encodeURIComponent(m.phone)}">${th('media_open_chat')}</a></div>`
+  }).join('')}</div>` : `<div class="card empty"><p class="muted">${th('media_none')}</p></div>`}`
+  $$('[data-kind]').forEach((b) => b.addEventListener('click', () => { sessionStorage.setItem('media-kind', b.dataset.kind); renderMedia() }))
+  every(15000, renderMedia)
+}
+
+// ---------- business tools: lists and quick replies ----------
+async function renderTools() {
+  const { labels } = await api('GET', '/api/labels')
+  view.innerHTML = `
+    <div class="page-head"><h1 class="grow">${th('tools_title')}</h1></div>
+    <p class="muted">${th('tools_intro')}</p>
+    <div class="card"><h2>${th('tools_lists')}</h2><p class="small muted">${th('tools_lists_text')}</p>
+      ${labels.length ? labels.map((l) => `<div class="list-row"><span class="dot-color" style="background:${esc(l.color)}"></span><span class="grow">${esc(l.name)}</span>
+        <span class="small muted">${th('tools_list_chats', { n: l.chats })}</span>
+        <button type="button" class="btn small ghost" data-del-label="${l.id}" data-name="${esc(l.name)}">${th('btn_delete')}</button></div>`).join('') : `<p class="small muted">${th('tools_lists_none')}</p>`}
+      <div class="row" style="gap:8px;margin-top:10px"><input type="text" id="tl-name" placeholder="${th('tools_list_name')}" maxlength="30" style="max-width:260px"><input type="color" id="tl-color" value="#25d366"><button type="button" class="btn primary small" id="tl-add">${th('tools_list_add')}</button></div></div>
+    <div class="card" id="qrep"></div>`
+  $('#tl-add').addEventListener('click', async (e) => {
+    if (await act(e.target, () => api('POST', '/api/labels', { name: $('#tl-name').value, color: $('#tl-color').value }))) renderTools()
+  })
+  $$('[data-del-label]').forEach((b) => b.addEventListener('click', async () => {
+    if (!(await confirmBox(t('lists_delete_title', { name: b.dataset.name }), th('lists_delete_text'), t('btn_delete'), true))) return
+    if (await act(b, () => api('DELETE', `/api/labels/${b.dataset.delLabel}`))) renderTools()
+  }))
+  renderQuickReplies($('#qrep'))
 }
 
 // ---------- settings ----------
@@ -1664,7 +1817,6 @@ async function renderSettings() {
         <div class="row" style="margin-top:12px"><button class="btn" id="backup">${th('set_backup_now')}</button></div></div>
     </div>
     <div class="card" id="team"><h2>${th('team_title')}</h2><p class="small muted">${th('set_loading')}</p></div>
-    <div class="card" id="qrep"><h2>${th('qrep_title')}</h2><p class="small muted">${th('set_loading')}</p></div>
     <div class="card"><h2>${th('set_mode')}</h2><p class="small muted">${th('set_mode_now')} <b>${s.dry_run ? th('set_mode_test') : th('set_mode_live')}</b>${s.enabled ? '' : ` · <b>${th('set_mode_disabled')}</b>`}.
       ${th('set_mode_change')}</p></div>`
 
@@ -1692,11 +1844,9 @@ async function renderSettings() {
   $('#test-alerts').addEventListener('click', (e) => act(e.target, () => api('POST', '/api/settings/alerts/test', {}), t('set_test_sent')))
   $('#backup').addEventListener('click', async (e) => { if (await act(e.target, () => api('POST', '/api/backups', {}), t('set_backup_done'))) renderSettings() })
   renderTeam()
-  renderQuickReplies()
 }
 
-async function renderQuickReplies() {
-  const box = $('#qrep')
+async function renderQuickReplies(box) {
   const { items } = await api('GET', '/api/quick-replies')
   box.innerHTML = `<h2>${th('qrep_title')}</h2><p class="small muted">${th('qrep_text')}</p>
     ${items.length ? `<div class="tw"><table><tbody>${items.map((i) => `<tr><td class="mono nowrap">/${esc(i.shortcut)}</td><td>${esc(i.text)}</td>
@@ -1705,10 +1855,10 @@ async function renderQuickReplies() {
       <label class="f">${th('qrep_message')}<textarea id="qr-text" rows="2"></textarea></label></div>
     <div class="row" style="margin-top:10px"><button type="button" class="btn primary" id="qr-save">${th('qrep_save')}</button></div>`
   $('#qr-save', box).addEventListener('click', async (e) => {
-    if (await act(e.target, () => api('POST', '/api/quick-replies', { shortcut: $('#qr-short', box).value, text: $('#qr-text', box).value }), t('qrep_saved'))) renderQuickReplies()
+    if (await act(e.target, () => api('POST', '/api/quick-replies', { shortcut: $('#qr-short', box).value, text: $('#qr-text', box).value }), t('qrep_saved'))) renderQuickReplies(box)
   })
   $$('[data-qdel]', box).forEach((b) => b.addEventListener('click', async () => {
-    if (await act(b, () => api('DELETE', `/api/quick-replies/${b.dataset.qdel}`), t('qrep_deleted'))) renderQuickReplies()
+    if (await act(b, () => api('DELETE', `/api/quick-replies/${b.dataset.qdel}`), t('qrep_deleted'))) renderQuickReplies(box)
   }))
 }
 

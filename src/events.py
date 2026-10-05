@@ -228,12 +228,17 @@ def _reaction(conn, account_id: str, event: dict) -> None:
         return  # a message we never stored (older than the app)
     conn.execute(f"UPDATE messages SET {'reaction_me' if by_me else 'reaction_them'}=? WHERE id=?", (emoji, row["id"]))
     at = event.get("at") or db.utcnow()
+    quote_text = (row["text"] or "")[:60]
     if by_me:
         conn.execute(
             "UPDATE conversations SET last_out_at=MAX(COALESCE(last_out_at, ''), ?), "
             "last_manual_at=MAX(COALESCE(last_manual_at, ''), ?) WHERE phone=?", (at, at, phone))
+        if emoji:  # the chat list shows it like WhatsApp: "You reacted 👍 to: ..."
+            conn.execute("UPDATE conversations SET last_text=? WHERE phone=?",
+                         (msg("last_reacted_you", emoji=emoji, quote=quote_text), phone))
     elif emoji:
-        conn.execute("UPDATE conversations SET last_in_at=MAX(COALESCE(last_in_at, ''), ?) WHERE phone=?", (at, phone))
+        conn.execute("UPDATE conversations SET last_in_at=MAX(COALESCE(last_in_at, ''), ?), last_text=? WHERE phone=?",
+                     (at, msg("last_reacted_them", emoji=emoji, quote=quote_text), phone))
         quote = (row["text"] or "")[:80]
         _forward(conn, account_id, phone, msg("fwd_reaction", emoji=emoji, quote=quote), _is_lead(conn, phone))
 
@@ -273,8 +278,8 @@ def _call(conn, account_id: str, event: dict) -> None:
     at = event.get("at") or db.utcnow()
     if row is None and status == "offer":
         label = msg(f"call_{kind}_incoming")
-        conn.execute("INSERT INTO messages (phone, account_id, direction, kind, text, wa_id, at) "
-                     "VALUES (?, ?, 'in', 'call', ?, ?, ?)", (phone, account_id, label, call_id, at))
+        conn.execute("INSERT INTO messages (phone, account_id, direction, kind, text, wa_id, at, status, media_type) "
+                     "VALUES (?, ?, 'in', 'call', ?, ?, ?, 'incoming', ?)", (phone, account_id, label, call_id, at, f"call-{kind}"))
         conn.execute(
             "INSERT INTO conversations (phone, account_id, last_in_at, last_text, unread) VALUES (?, ?, ?, ?, 1) "
             "ON CONFLICT(phone) DO UPDATE SET account_id=COALESCE(account_id, excluded.account_id), "
@@ -285,7 +290,7 @@ def _call(conn, account_id: str, event: dict) -> None:
     elif row is not None and status in ("timeout", "reject", "accept"):
         state = {"timeout": "missed", "reject": "declined", "accept": "answered"}[status]
         label = msg(f"call_{kind}_{state}")
-        conn.execute("UPDATE messages SET text=? WHERE id=?", (label, row["id"]))
+        conn.execute("UPDATE messages SET text=?, status=? WHERE id=?", (label, state, row["id"]))
         conn.execute("UPDATE conversations SET last_text=? WHERE phone=?", (label, phone))
 
 
