@@ -3,9 +3,12 @@
 // down until the dashboard asks for a new QR.
 
 import fs from 'node:fs'
+import https from 'node:https'
 import path from 'node:path'
 import makeWASocket, {
   Browsers,
+  downloadMediaMessage,
+  WAMessageStubType,
   isLidUser,
   makeCacheableSignalKeyStore,
   useMultiFileAuthState,
@@ -21,10 +24,13 @@ import {
   closeAction,
   isIgnoredJid,
   jidToPhone,
+  mediaOf,
   messageText,
   parseProxy,
   phoneToJid,
+  quotedOf,
   reactionOf,
+  safeMediaName,
   statusWord,
   typingMs,
   validAccountId,
@@ -33,6 +39,8 @@ import {
 const SENT_MEMORY = 2000 // ids of our own sends kept to tell bot sends from hand-typed ones
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const PROXY_FILE = 'proxy.json'
+const MAX_DOWNLOAD = 40 * 1024 * 1024 // bigger incoming files are shown as text only
+const MAX_AVATAR = 2 * 1024 * 1024
 const run = promisify(execFile)
 
 // Browser recordings (WebM / MP4) -> OGG Opus mono, the only format WhatsApp plays as a voice note.
@@ -97,6 +105,24 @@ export function saveProxy(dir, raw) {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
   fs.writeFileSync(file, JSON.stringify({ url: proxy.url }), { mode: 0o600 })
   return proxy
+}
+
+function fetchBuffer(url, agent, limit) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(url, { agent, timeout: 8000 }, (res) => {
+      if (res.statusCode !== 200) { res.resume(); return reject(httpError(404, 'no picture')) }
+      const chunks = []
+      let size = 0
+      res.on('data', (c) => {
+        size += c.length
+        if (size > limit) { req.destroy(); reject(httpError(413, 'picture too big')) } else chunks.push(c)
+      })
+      res.on('end', () => resolve(Buffer.concat(chunks)))
+      res.on('error', reject)
+    })
+    req.on('timeout', () => req.destroy(new Error('picture timeout')))
+    req.on('error', reject)
+  })
 }
 
 function proxyAgent(proxy) {
@@ -184,6 +210,8 @@ class Session {
     sock.ev.on('connection.update', (u) => this.onConnection(sock, u))
     sock.ev.on('messages.upsert', (u) => this.onMessages(sock, u).catch((e) => this.manager.log.error(`[${this.id}] upsert: ${e.message}`)))
     sock.ev.on('messages.update', (updates) => this.onUpdates(updates))
+    sock.ev.on('presence.update', (u) => this.onPresence(sock, u).catch(() => {}))
+    sock.ev.on('call', (calls) => this.onCalls(sock, calls).catch((e) => this.manager.log.error(`[${this.id}] call: ${e.message}`)))
   }
 
   async onConnection(sock, update) {
@@ -278,24 +306,130 @@ class Session {
         this.manager.emit({ type: 'reaction', account: this.id, phone, wa_id: reaction.target, emoji: reaction.emoji, from_me: Boolean(key.fromMe), at })
         continue
       }
+      if (key.fromMe && this.sent.has(key.id)) continue // our own send echoing back
+      // Photos, videos, voice notes, documents, stickers: saved to the media folder (live messages only).
+      const media = mediaOf(msg.message)
+      let file = null
+      if (media && type === 'notify') file = await this.saveMedia(sock, msg, media).catch((e) => { this.manager.log.warn(`[${this.id}] media: ${e.message}`); return null })
+      const body = file ? media.caption : text
+      const quoted = quotedOf(msg.message)
+      const extra = {
+        ...(file ? { media: file, media_type: media.kind } : {}),
+        ...(quoted ? { quote_id: quoted.id, quote_text: quoted.text } : {}),
+      }
       if (key.fromMe) {
-        if (this.sent.has(key.id)) continue // our own send echoing back
         // Typed on the phone or WhatsApp Web by a person: the chat is theirs now.
-        this.manager.emit({ type: 'outgoing_manual', account: this.id, phone, text, wa_id: key.id, at })
+        this.manager.emit({ type: 'outgoing_manual', account: this.id, phone, text: body, wa_id: key.id, at, ...extra })
       } else {
         const name = typeof msg.pushName === 'string' ? msg.pushName.slice(0, 80) : null
-        this.manager.emit({ type: 'message', account: this.id, phone, text, wa_id: key.id, at, name })
+        this.manager.emit({ type: 'message', account: this.id, phone, text: body, wa_id: key.id, at, name, ...extra })
       }
+    }
+  }
+
+  async saveMedia(sock, msg, media) {
+    const dir = this.manager.mediaDir
+    if (!dir || (media.size && media.size > MAX_DOWNLOAD)) return null
+    const data = await downloadMediaMessage(msg, 'buffer', {}, { logger: this.manager.baileysLogger, reuploadRequest: sock.updateMediaMessage })
+    if (!data?.length || data.length > MAX_DOWNLOAD) return null
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const name = safeMediaName(media.kind, media.fileName, media.mimetype)
+    fs.writeFileSync(path.join(dir, name), data, { mode: 0o600 })
+    return name
+  }
+
+  // Typing / online / last seen of someone we subscribed to (live only, never queued).
+  async onPresence(sock, { id, presences }) {
+    if (isIgnoredJid(id)) return
+    const phone = await this.phoneOf(sock, { remoteJid: id })
+    if (!phone) return
+    for (const p of Object.values(presences || {})) {
+      this.manager.emitLive({ type: 'presence', account: this.id, phone, state: p?.lastKnownPresence || 'unavailable', last_seen: p?.lastSeen || null })
+    }
+  }
+
+  // Calls cannot be answered here; the chat only gets a line "missed call" and the dashboard can alert you.
+  async onCalls(sock, calls) {
+    for (const c of calls || []) {
+      if (c.isGroup) continue
+      const phone = await this.phoneOf(sock, { remoteJid: c.chatId || c.from })
+      if (!phone) continue
+      this.manager.emit({
+        type: 'call', account: this.id, phone, call_id: c.id, status: c.status, video: Boolean(c.isVideo),
+        at: c.date ? new Date(c.date).toISOString() : undefined,
+      })
     }
   }
 
   onUpdates(updates) {
     for (const { key, update } of updates) {
-      if (!key?.fromMe || update?.status === undefined || update.status === null) continue
+      if (!key) continue
+      if (update?.messageStubType === WAMessageStubType.REVOKE) {
+        this.manager.emit({ type: 'message_deleted', account: this.id, wa_id: key.id, from_me: Boolean(key.fromMe) })
+        continue
+      }
+      const edited = update?.message?.editedMessage?.message
+      if (edited) {
+        const text = messageText(edited)
+        if (text !== null) this.manager.emit({ type: 'message_edited', account: this.id, wa_id: key.id, text, from_me: Boolean(key.fromMe) })
+        continue
+      }
+      if (!key.fromMe || update?.status === undefined || update.status === null) continue
       if (!this.sent.has(key.id)) continue
       const status = statusWord(update.status)
       if (status) this.manager.emit({ type: 'receipt', account: this.id, wa_id: key.id, status })
     }
+  }
+
+  needLive() {
+    if (this.state !== 'connected' || !this.sock) throw httpError(409, `account is ${this.state}`)
+    return this.sock
+  }
+
+  async subscribePresence(phone) {
+    const sock = this.needLive()
+    const jid = phoneToJid(phone)
+    if (!jid) throw httpError(400, 'invalid phone')
+    await sock.presenceSubscribe(jid)
+    return { ok: true }
+  }
+
+  // Profile picture, fetched through the account's own proxy and saved as avatar-<digits>.jpg.
+  async avatar(phone) {
+    const sock = this.needLive()
+    const jid = phoneToJid(phone)
+    if (!jid || !this.manager.mediaDir) throw httpError(400, 'invalid request')
+    let url
+    try {
+      url = await sock.profilePictureUrl(jid, 'preview')
+    } catch {
+      throw httpError(404, 'no picture')
+    }
+    if (!url) throw httpError(404, 'no picture')
+    const data = await fetchBuffer(url, proxyAgent(this.proxy), MAX_AVATAR)
+    fs.mkdirSync(this.manager.mediaDir, { recursive: true, mode: 0o700 })
+    const name = `avatar-${jid.split('@')[0]}.jpg`
+    fs.writeFileSync(path.join(this.manager.mediaDir, name), data, { mode: 0o600 })
+    return { file: name }
+  }
+
+  async about(phone) {
+    const sock = this.needLive()
+    const jid = phoneToJid(phone)
+    if (!jid) throw httpError(400, 'invalid phone')
+    const list = await sock.fetchStatus(jid).catch(() => null)
+    const status = list?.[0]?.status
+    return { about: typeof status?.status === 'string' ? status.status : '', set_at: status?.setAt ? new Date(status.setAt).toISOString() : null }
+  }
+
+  // Blue ticks for the customer: the messages were read.
+  async markRead(phone, ids) {
+    const sock = this.needLive()
+    const jid = phoneToJid(phone)
+    if (!jid) throw httpError(400, 'invalid phone')
+    const keys = (Array.isArray(ids) ? ids : []).slice(0, 100).filter((id) => typeof id === 'string').map((id) => ({ remoteJid: jid, id, fromMe: false }))
+    if (keys.length) await sock.readMessages(keys)
+    return { ok: true, count: keys.length }
   }
 
   // Photo / video / document from the dashboard's media folder (never any other path).
@@ -444,6 +578,10 @@ export class SessionManager {
 
   emit(event) {
     this.outbox?.push(event)
+  }
+
+  emitLive(event) {
+    this.outbox?.pushLive(event)
   }
 
   get(id, create = false) {

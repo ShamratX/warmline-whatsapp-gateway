@@ -1043,11 +1043,102 @@ def check_reactions(tmp: Path) -> None:
     assert len(engine.thread(phone)["messages"]) == 1
 
 
+def check_inbox_basics(tmp: Path) -> None:
+    """Incoming files, replies, calls, edits/deletes, typing, blue ticks, profile pictures."""
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    db.utcnow = lambda: ISO
+    forwarded = []
+    alerts.notify_message = lambda text: forwarded.append(text)
+    a = engine.create_account("SIM B")
+    events.process([{"type": "connection", "account": a["id"], "state": "connected", "phone": "+15550000401"}])
+    aid, phone = a["id"], "+12025558801"
+    # A photo with no caption: shown by name in the list and the alert, kept as a file in the chat.
+    events.process([{"type": "message", "account": aid, "phone": phone, "text": "", "wa_id": "P1",
+                     "media": "20261006-124309-abcd1234-image.jpg", "media_type": "image", "name": "Jane"}])
+    events.process([{"type": "message", "account": aid, "phone": phone, "text": "yes please", "wa_id": "P2",
+                     "quote_id": "OUT1", "quote_text": "Is it still free?"}])
+    msgs = engine.thread(phone)["messages"]
+    assert msgs[0]["media"] == "20261006-124309-abcd1234-image.jpg" and msgs[0]["media_type"] == "image"
+    assert msgs[1]["quote_wa_id"] == "OUT1" and msgs[1]["quote_text"] == "Is it still free?"
+    assert "\U0001F4F7 Photo" in forwarded[0]
+    assert engine.thread(phone)["name"] == "Jane"
+    # Calls: a line in the chat, an alert, then the outcome.
+    forwarded.clear()
+    events.process([{"type": "call", "account": aid, "phone": phone, "call_id": "C1", "status": "offer", "video": False}])
+    assert any("Incoming voice call" in m["text"] for m in engine.thread(phone)["messages"]) and len(forwarded) == 1
+    events.process([{"type": "call", "account": aid, "phone": phone, "call_id": "C1", "status": "offer", "video": False}])
+    assert len(forwarded) == 1  # the same call is not announced twice
+    events.process([{"type": "call", "account": aid, "phone": phone, "call_id": "C1", "status": "timeout", "video": False}])
+    assert any(m["text"] == "\U0001F4DE Missed voice call" for m in engine.thread(phone)["messages"])
+    # Edited and deleted by them.
+    events.process([{"type": "message_edited", "account": aid, "wa_id": "P2", "text": "yes, please!"}])
+    events.process([{"type": "message_deleted", "account": aid, "wa_id": "P1"}])
+    by = {m["wa_id"]: m for m in engine.thread(phone)["messages"]}
+    assert by["P2"]["text"] == "yes, please!" and by["P2"]["edited"] == 1
+    assert by["P1"]["deleted"] == 1 and by["P1"]["media"] is None and by["P1"]["text"] == ""
+    events.process([{"type": "message", "account": aid, "phone": phone, "text": "oops wrong chat", "wa_id": "P3"}])
+    events.process([{"type": "message_deleted", "account": aid, "wa_id": "P3"}])
+    last = [c for c in engine.conversations() if c["phone"] == phone][0]["last_text"]
+    assert "deleted" in last and "oops" not in last, last  # the chat list shows no words of a deleted message
+    # Typing / online.
+    asked = []
+    gateway.presence = lambda acc, ph: asked.append((acc, ph)) or {"ok": True}
+    assert engine.presence(phone)["state"] == "unknown" and asked == [(aid, phone)]
+    engine.presence(phone)
+    assert len(asked) == 1  # asked once, not on every poll
+    events.process([{"type": "presence", "account": aid, "phone": phone, "state": "composing"}])
+    assert engine.presence(phone)["state"] == "typing"
+    events.process([{"type": "presence", "account": aid, "phone": phone, "state": "available"}])
+    assert engine.presence(phone)["state"] == "online"
+    events.process([{"type": "presence", "account": aid, "phone": phone, "state": "unavailable", "last_seen": 1790000000}])
+    assert engine.presence(phone) == {"state": "offline", "last_seen": 1790000000}
+    # Blue ticks: opening the chat tells the customer once.
+    reads = []
+    gateway.read = lambda acc, ph, ids: reads.append((acc, ph, sorted(ids))) or {"ok": True}
+    events.process([{"type": "message", "account": aid, "phone": "+12025558802", "text": "hello", "wa_id": "Q1"}])
+    engine.thread("+12025558802")
+    for _ in range(50):
+        if reads:
+            break
+        time.sleep(0.05)
+    assert reads == [(aid, "+12025558802", ["Q1"])], reads
+    time.sleep(0.2)
+    engine.thread("+12025558802")
+    time.sleep(0.2)
+    assert len(reads) == 1  # already sent
+    r = db.risk()
+    r["send_read_receipts"] = False
+    db.set_json("risk", r)
+    events.process([{"type": "message", "account": aid, "phone": "+12025558803", "text": "hi", "wa_id": "Q2"}])
+    engine.thread("+12025558803")
+    time.sleep(0.3)
+    assert len(reads) == 1  # switched off in Settings
+    # Profile pictures: fetched once, kept a week; "no picture" is not asked again for a day.
+    media = tmp / "uploads" / "media"
+    media.mkdir(parents=True)
+    calls = []
+
+    def fake_avatar(acc, ph):
+        calls.append(ph)
+        if ph == "+12025558802":
+            raise gateway.GatewayError(404, "no picture")
+        (media / "avatar-12025558801.jpg").write_bytes(b"jpg")
+        return {"file": "avatar-12025558801.jpg"}
+
+    gateway.avatar = fake_avatar
+    assert engine.avatar(phone) == "avatar-12025558801.jpg" and engine.avatar(phone) == "avatar-12025558801.jpg"
+    assert calls == [phone]
+    assert engine.avatar("+12025558802") is None and engine.avatar("+12025558802") is None
+    assert calls == [phone, "+12025558802"]
+    assert engine.avatar("+19999999999") is None
+
+
 def main() -> None:
     check_rules()
     for fn in (check_engine, check_dry_run, check_worker, check_api, check_zones, check_hold,
                check_proxy, check_team, check_migration, check_message_alerts,
-               check_reply_same_number, check_media, check_reactions):
+               check_reply_same_number, check_media, check_reactions, check_inbox_basics):
         with tempfile.TemporaryDirectory() as tmp:
             fn(Path(tmp))
         print(f"  ok  {fn.__name__}")

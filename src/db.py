@@ -118,7 +118,10 @@ CREATE TABLE IF NOT EXISTS conversations (
   opted_out_at   TEXT,
   negative       INTEGER NOT NULL DEFAULT 0,
   unread         INTEGER NOT NULL DEFAULT 0,
-  contact_name   TEXT                  -- their WhatsApp profile name
+  contact_name   TEXT,                 -- their WhatsApp profile name
+  avatar         TEXT,                 -- profile picture file in uploads/media
+  avatar_at      TEXT,
+  avatar_tried_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -134,7 +137,13 @@ CREATE TABLE IF NOT EXISTS messages (
   media      TEXT,                     -- file name in uploads/media (photos, videos, documents we sent)
   media_type TEXT,                     -- image|video|document
   reaction_them TEXT,                  -- emoji they reacted with to this message
-  reaction_me   TEXT                   -- emoji a person reacted with, on the phone
+  reaction_me   TEXT,                  -- emoji a person reacted with, on the phone
+  quote_wa_id   TEXT,                  -- the message this one answers (reply)
+  quote_text    TEXT,
+  deleted       INTEGER NOT NULL DEFAULT 0,   -- "this message was deleted"
+  edited        INTEGER NOT NULL DEFAULT 0,
+  starred       INTEGER NOT NULL DEFAULT 0,   -- starred in the dashboard
+  read_sent     INTEGER NOT NULL DEFAULT 0    -- blue ticks already sent for this incoming message
 );
 
 -- Phones messaged by a campaign that was later deleted. Never contacted again.
@@ -231,6 +240,7 @@ DEFAULT_RISK = {
     "reconnect_quiet_minutes": 5,
     "rest_day": True,            # one random rest day per account per week
     "require_proxy": False,      # True = an account without its own proxy sends nothing
+    "send_read_receipts": True,  # opening a chat in the dashboard shows blue ticks to the customer
     "cold_factor": 0.5,          # cold campaigns use this share of caps
     "low_reply_rate": 3.0,       # %, after reply_min_sends
     "reply_min_sends": 50,
@@ -285,6 +295,15 @@ ADDED_COLUMNS = [
     ("messages", "media_type", "TEXT"),
     ("messages", "reaction_them", "TEXT"),
     ("messages", "reaction_me", "TEXT"),
+    ("messages", "quote_wa_id", "TEXT"),
+    ("messages", "quote_text", "TEXT"),
+    ("messages", "deleted", "INTEGER NOT NULL DEFAULT 0"),
+    ("messages", "edited", "INTEGER NOT NULL DEFAULT 0"),
+    ("messages", "starred", "INTEGER NOT NULL DEFAULT 0"),
+    ("messages", "read_sent", "INTEGER NOT NULL DEFAULT 0"),
+    ("conversations", "avatar", "TEXT"),
+    ("conversations", "avatar_at", "TEXT"),
+    ("conversations", "avatar_tried_at", "TEXT"),
 ]
 
 # States that mean "a message went out, or may have" — they count toward limits.

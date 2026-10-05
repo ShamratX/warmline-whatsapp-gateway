@@ -79,6 +79,25 @@ def send_media(account_id: str, phone: str, file: str, kind: str, mimetype: str,
                   "caption": caption}, timeout=120)
 
 
+def presence(account_id: str, phone: str) -> dict:
+    """Start watching typing / online of this person (events come back by themselves)."""
+    return _call("POST", f"/accounts/{account_id}/presence", {"phone": phone}, timeout=10)
+
+
+def avatar(account_id: str, phone: str) -> dict:
+    """Fetch the profile picture into uploads/media. Returns {"file"}; 404 = no picture."""
+    return _call("POST", f"/accounts/{account_id}/avatar", {"phone": phone}, timeout=20)
+
+
+def about(account_id: str, phone: str) -> dict:
+    return _call("POST", f"/accounts/{account_id}/about", {"phone": phone}, timeout=15)
+
+
+def read(account_id: str, phone: str, ids: list[str]) -> dict:
+    """Show blue ticks to the customer for these incoming messages."""
+    return _call("POST", f"/accounts/{account_id}/read", {"phone": phone, "ids": ids}, timeout=15)
+
+
 def pairing_code(account_id: str, phone: str) -> dict:
     """Ask WhatsApp for an 8-character code to type on the phone instead of scanning."""
     return _call("POST", f"/accounts/{account_id}/pair", {"phone": phone}, timeout=30)

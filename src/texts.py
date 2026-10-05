@@ -151,6 +151,24 @@ MESSAGES = {
     "fwd_message": "💬 {account}: message from {who}{tag}\n\n{text}",
     "fwd_reaction": "{emoji} reaction to: {quote}",
 
+    # ---------- what the chat list shows for files, calls (events.py) ----------
+    "media_image": "📷 Photo",
+    "media_video": "🎥 Video",
+    "media_voice": "🎤 Voice message",
+    "media_audio": "🎵 Audio",
+    "media_document": "📄 Document",
+    "media_sticker": "Sticker",
+    "call_voice_incoming": "📞 Incoming voice call",
+    "call_video_incoming": "🎥 Incoming video call",
+    "call_voice_missed": "📞 Missed voice call",
+    "call_video_missed": "🎥 Missed video call",
+    "call_voice_declined": "📞 Declined voice call",
+    "call_video_declined": "🎥 Declined video call",
+    "call_voice_answered": "📞 Voice call (answered on the phone)",
+    "call_video_answered": "🎥 Video call (answered on the phone)",
+    "deleted_label": "🚫 This message was deleted",
+    "call_alert": "{label} - answer it on the phone, the dashboard cannot take calls",
+
     # ---------- phone alerts (alerts.py) ----------
     "alert_no_channel": "No alert channel set. Add a Telegram bot or a push URL in Settings.",
     "alert_prefix": "WA Messenger: {text}",

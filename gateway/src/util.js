@@ -44,10 +44,27 @@ export function statusWord(status) {
   return STATUS_WORDS[status] || null
 }
 
-// Text of an incoming message; media and other types get a short marker.
+// The real content of a message: peel off the "disappearing" / "view once" / "document with caption" wrappers.
+export function unwrapMessage(message) {
+  let m = message
+  for (let i = 0; i < 5 && m; i++) {
+    const inner =
+      m.ephemeralMessage?.message ||
+      m.viewOnceMessage?.message ||
+      m.viewOnceMessageV2?.message ||
+      m.viewOnceMessageV2Extension?.message ||
+      m.documentWithCaptionMessage?.message
+    if (!inner) break
+    m = inner
+  }
+  return m
+}
+
+// Text of an incoming message; media, places, contacts and polls get a readable line.
 export function messageText(message) {
   if (!message) return null
-  const m = message.ephemeralMessage?.message || message.viewOnceMessage?.message || message
+  const m = unwrapMessage(message)
+  if (!m) return null
   if (m.conversation) return m.conversation
   if (m.extendedTextMessage?.text) return m.extendedTextMessage.text
   for (const kind of ['imageMessage', 'videoMessage', 'documentMessage']) {
@@ -55,11 +72,80 @@ export function messageText(message) {
   }
   if (m.audioMessage) return '[voice note]'
   if (m.stickerMessage) return '[sticker]'
-  if (m.contactMessage) return '[contact]'
-  if (m.locationMessage) return '[location]'
+  const place = m.locationMessage || m.liveLocationMessage
+  if (place) {
+    const where = [place.name, place.address].filter(Boolean).join(', ')
+    const map = Number.isFinite(place.degreesLatitude) ? `https://maps.google.com/?q=${place.degreesLatitude},${place.degreesLongitude}` : ''
+    return `📍 ${[where, map].filter(Boolean).join(' ') || '[location]'}`
+  }
+  if (m.contactMessage) return `👤 ${m.contactMessage.displayName || '[contact]'}${vcardNumber(m.contactMessage.vcard)}`
+  if (m.contactsArrayMessage) {
+    const names = (m.contactsArrayMessage.contacts || []).map((c) => c.displayName).filter(Boolean)
+    return `👤 ${names.join(', ') || '[contacts]'}`
+  }
+  const poll = m.pollCreationMessage || m.pollCreationMessageV2 || m.pollCreationMessageV3
+  if (poll) return `📊 ${poll.name || ''}\n${(poll.options || []).map((o) => `• ${o.optionName}`).join('\n')}`.trim()
   if (m.buttonsResponseMessage?.selectedDisplayText) return m.buttonsResponseMessage.selectedDisplayText
   if (m.listResponseMessage?.title) return m.listResponseMessage.title
-  return null // protocol messages, key distribution, edits we do not need
+  return null // protocol messages, key distribution
+}
+
+function vcardNumber(vcard) {
+  const hit = String(vcard || '').match(/TEL[^:]*:([+\d][\d\s()-]*)/)
+  return hit ? ` ${hit[1].trim()}` : ''
+}
+
+// Photo / video / voice note / audio / document / sticker inside a message, or null.
+const MEDIA_KINDS = [
+  ['imageMessage', 'image'],
+  ['videoMessage', 'video'],
+  ['audioMessage', 'audio'],
+  ['documentMessage', 'document'],
+  ['stickerMessage', 'sticker'],
+]
+export function mediaOf(message) {
+  const m = unwrapMessage(message)
+  for (const [key, kind] of MEDIA_KINDS) {
+    const x = m?.[key]
+    if (!x) continue
+    return {
+      kind: key === 'audioMessage' && x.ptt ? 'voice' : kind,
+      mimetype: x.mimetype || '',
+      fileName: x.fileName || '',
+      caption: x.caption || '',
+      size: Number(x.fileLength) || 0,
+    }
+  }
+  return null
+}
+
+// The message this one answers ("reply" in WhatsApp): { id, text } or null.
+export function quotedOf(message) {
+  const m = unwrapMessage(message)
+  if (!m) return null
+  for (const content of Object.values(m)) {
+    const info = content && typeof content === 'object' ? content.contextInfo : null
+    if (info?.stanzaId) return { id: info.stanzaId, text: (messageText(info.quotedMessage) || '').slice(0, 300) }
+  }
+  return null
+}
+
+const EXT = {
+  'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif',
+  'video/mp4': 'mp4', 'video/3gpp': '3gp', 'video/quicktime': 'mov',
+  'audio/ogg': 'ogg', 'audio/mpeg': 'mp3', 'audio/mp4': 'm4a', 'audio/aac': 'aac', 'audio/amr': 'amr',
+  'application/pdf': 'pdf',
+}
+
+// A file name that is safe on disk and in a URL: 20261006-124300-1a2b3c4d-name.ext
+export function safeMediaName(kind, fileName, mimetype, now = new Date(), random = () => Math.random().toString(16).slice(2, 10).padEnd(8, '0')) {
+  const stamp = now.toISOString().replace(/\.\d+Z$/, '').replace(/[-:]/g, '').replace('T', '-')
+  let base = String(fileName || '').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/\.{2,}/g, '.').replace(/^\.+/, '').slice(0, 60)
+  const mime = String(mimetype || '').split(';')[0].trim().toLowerCase()
+  const ext = EXT[mime] || (base.includes('.') ? '' : 'bin')
+  if (!base) base = kind
+  if (ext && !base.toLowerCase().endsWith(`.${ext}`)) base = `${base.replace(/\.[A-Za-z0-9]{1,5}$/, '')}.${ext}`
+  return `${stamp}-${random().slice(0, 8)}-${base}`
 }
 
 // A reaction is not a chat message: it belongs to the message it points at.

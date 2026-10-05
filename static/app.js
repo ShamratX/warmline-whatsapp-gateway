@@ -155,6 +155,7 @@ let me = { role: 'admin', auth: false }
 async function route() {
   clearInterval(timer)
   timer = null
+  clearInterval(presenceTimer)
   const home = me.role === 'admin' ? 'overview' : 'inbox'
   const parts = (location.hash.replace(/^#\/?/, '') || home).split('/')
   let name = routes[parts[0]] ? parts[0] : home
@@ -849,9 +850,10 @@ async function renderInbox(phone) {
         <div class="row" style="gap:14px"><label class="check small"><input type="checkbox" id="unread" ${unread ? 'checked' : ''}> ${th('inbox_unread_only')}</label>
           <label class="check small"><input type="checkbox" id="leads-only" ${leadsOnly ? 'checked' : ''}> ${th('inbox_leads_only')}</label></div></div>
         ${items.length ? items.map((i) => `<a class="conv ${i.phone === phone ? 'on' : ''}" href="#/inbox/${encodeURIComponent(i.phone)}">
+          ${avatarHtml(i.phone, i.name || i.phone, 44)}<div class="conv-body">
           <div class="conv-top"><b>${esc(i.name || i.phone)}</b>${i.unread ? `<span class="dot" title="${th('inbox_unread')}"></span>` : ''}<span class="small muted">${ago(i.last_in_at)}</span></div>
           <div class="conv-text">${i.opted_out ? `<span class="pill bad plain">${th('inbox_said_stop')}</span> ` : ''}${esc(waPlain(i.last_text))}</div>
-          <div class="small muted">${esc(i.account || '')}${i.campaign ? ` · ${esc(i.campaign)}` : ` · <span class="pill plain">${th('inbox_not_lead')}</span>`}</div></a>`).join('')
+          <div class="small muted">${esc(i.account || '')}${i.campaign ? ` · ${esc(i.campaign)}` : ` · <span class="pill plain">${th('inbox_not_lead')}</span>`}</div></div></a>`).join('')
           : `<div class="empty">${th('inbox_empty')}</div>`}
       </div>
       <div class="thread" id="thread">${phone ? '<div class="empty"><div class="spinner" style="margin:auto"></div></div>' : `<div class="empty">${th('inbox_pick')}</div>`}</div>
@@ -896,6 +898,7 @@ function mediaHtml(name, type, localFile) {
   }
   if (!name) return ''
   const src = `/api/media/${encodeURIComponent(name)}`
+  if (type === 'sticker') return `<img class="bubble-media sticker" src="${src}" alt="${th('media_photo')}">`
   if (type === 'image') return `<a href="${src}" target="_blank" rel="noopener"><img class="bubble-media" src="${src}" alt="${th('media_photo')}"></a>`
   if (type === 'video') return `<video class="bubble-media" src="${src}" controls preload="metadata"></video>`
   if (type === 'voice' || type === 'audio') return `<audio class="bubble-audio" src="${src}" controls preload="metadata"></audio>`
@@ -903,17 +906,53 @@ function mediaHtml(name, type, localFile) {
   return `<a class="bubble-doc" href="${src}" target="_blank" rel="noopener">📄 ${esc(shown)}</a>`
 }
 
-const TICKS = { pending: t('tick_pending'), server_ack: t('tick_server_ack'), delivered: t('tick_delivered'), read: t('tick_read'), error: t('tick_error') }
-const KIND = { bot: t('kind_bot'), dashboard: t('kind_dashboard'), phone: t('kind_phone'), incoming: '' }
+// Ticks like WhatsApp: clock = sending, one grey tick = sent, two grey = delivered, two blue = read.
+const TICK_SVG = {
+  pending: '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 4.5V8l2.3 1.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+  server_ack: '<svg viewBox="0 0 16 11" width="16" height="11" aria-hidden="true"><path d="M3.5 5.8 7 9.3 14.5 1.7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  delivered: '<svg viewBox="0 0 18 11" width="18" height="11" aria-hidden="true"><path d="M1 5.8 4.5 9.3 12 1.7M7 8.3l1.1 1 7.4-7.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  error: '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="currentColor"/><path d="M8 4.5v4.2M8 10.8v.1" stroke="#fff" stroke-width="1.7" stroke-linecap="round"/></svg>',
+}
+TICK_SVG.read = TICK_SVG.delivered
+function ticksHtml(status) {
+  if (!TICK_SVG[status]) return ''
+  return `<span class="ticks ${status}" title="${esc(t(`tick_${status}`))}">${TICK_SVG[status]}</span>`
+}
 
+// Round picture: initials first, the profile picture on top when WhatsApp has one.
+function avatarHtml(phone, name, size = 40) {
+  const hue = [...String(phone)].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 0)
+  const initial = (String(name || '').trim().match(/[\p{L}\p{N}]/u) || [''])[0].toUpperCase()
+  return `<span class="avatar" style="--h:${hue};width:${size}px;height:${size}px;font-size:${Math.round(size * 0.42)}px"><span>${esc(initial)}</span><img src="/api/avatar/${encodeURIComponent(phone)}" alt="" loading="lazy"></span>`
+}
+document.addEventListener('error', (e) => { if (e.target.matches?.('.avatar img')) e.target.remove() }, true) // no picture: keep the initials
+
+const KIND = { bot: t('kind_bot'), phone: t('kind_phone') }
+
+// One chat bubble: text, file, the message it answers, ticks, reaction badge. A call is a centered line.
+function bubbleHtml(m) {
+  if (m.kind === 'call') return `<div class="call-pill">${esc(m.text)} · ${esc(when(m.at))}</div>`
+  const out = m.direction === 'out'
+  const reaction = m.reaction_them || m.reaction_me
+  const body = m.deleted
+    ? `<div class="text deleted">${esc(out ? t('th_deleted_you') : t('th_deleted_them'))}</div>`
+    : `${m.quote_text ? `<div class="quote">${esc(m.quote_text)}</div>` : ''}${mediaHtml(m.media, m.media_type)}${m.text ? `<div class="text">${waFormat(m.text)}</div>` : ''}`
+  return `<div class="bubble ${out ? 'out' : ''}${reaction ? ' has-reaction' : ''}" data-id="${m.id ?? ''}">${body}
+    <div class="meta">${m.edited && !m.deleted ? `${esc(t('th_edited'))} · ` : ''}${KIND[m.kind] ? `${esc(KIND[m.kind])} · ` : ''}${esc(when(m.at))}${out && !m.deleted ? ticksHtml(m.status) : ''}</div>
+    ${reaction ? `<span class="reaction-badge">${esc(m.reaction_them || '')}${esc(m.reaction_me || '')}</span>` : ''}</div>`
+}
+
+let presenceTimer = null
 async function renderThread(phone) {
   const th = await api('GET', `/api/inbox/${encodeURIComponent(phone)}`)
   const box = $('#thread')
+  const defaultLine = tx('pres_default', { phone: esc(th.phone), account: esc(th.account || '—') })
   const canReply = !th.opted_out && th.conn_state === 'connected'
   box.innerHTML = `
-    <div class="thread-head"><a class="btn ghost small" href="#/inbox">←</a><b class="mono">${esc(th.phone)}</b>
-      <span class="grow small muted">${tx('th_via', { account: esc(th.account || '—') })}</span>${th.opted_out ? `<span class="pill bad">${tx('th_said_stop')}</span>` : ''}</div>
-    <div class="msgs" id="msgs">${th.messages.map((m) => `<div class="bubble ${m.direction === 'out' ? 'out' : ''}${m.reaction_them || m.reaction_me ? ' has-reaction' : ''}">${mediaHtml(m.media, m.media_type)}${m.text ? `<div class="text">${waFormat(m.text)}</div>` : ''}<div class="meta">${KIND[m.kind] ? `${KIND[m.kind]} · ` : ''}${when(m.at)}${m.direction === 'out' && m.status ? ` · ${TICKS[m.status] || ''}` : ''}</div>${m.reaction_them || m.reaction_me ? `<span class="reaction-badge">${esc(m.reaction_them || '')}${esc(m.reaction_me || '')}</span>` : ''}</div>`).join('')}</div>
+    <div class="thread-head"><a class="btn ghost small back" href="#/inbox">←</a>${avatarHtml(th.phone, th.name || th.phone, 40)}
+      <div class="grow"><b>${esc(th.name || th.phone)}</b><div class="small muted" id="presence-line">${defaultLine}</div></div>
+      ${th.opted_out ? `<span class="pill bad">${tx('th_said_stop')}</span>` : ''}</div>
+    <div class="msgs" id="msgs">${th.messages.map(bubbleHtml).join('')}</div>
     <div class="compose">${th.opted_out ? `<p class="small" style="color:var(--danger);margin:0">${tx('th_opted_out')}</p>`
       : th.conn_state !== 'connected' ? `<p class="small" style="color:var(--warn);margin:0">${tx('th_not_connected', { account: esc(th.account || t('th_the_account')) })}</p>` : ''}
       <div class="attach-preview" id="attach-preview" hidden></div>
@@ -937,6 +976,26 @@ async function renderThread(phone) {
       <span class="small muted">${tx('th_reply_from', { account: esc(th.account || '—') })}</span></div>`
   const msgs = $('#msgs')
   msgs.scrollTop = msgs.scrollHeight
+  // pictures and videos load a moment later and push the end down: stay at the end while that happens
+  $$('img, video', msgs).forEach((el) => el.addEventListener(el.tagName === 'IMG' ? 'load' : 'loadedmetadata', () => {
+    if (msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight < 600) msgs.scrollTop = msgs.scrollHeight
+  }, { once: true }))
+  // typing / online / last seen under the name, checked every 3 seconds while this chat is open
+  clearInterval(presenceTimer)
+  const showPresence = async () => {
+    const line = $('#presence-line')
+    if (!line) return clearInterval(presenceTimer)
+    const p = await api('GET', `/api/presence/${encodeURIComponent(phone)}`).catch(() => null)
+    if (!p) return
+    const green = p.state === 'typing' || p.state === 'recording'
+    line.classList.toggle('live', green)
+    line.innerHTML = p.state === 'typing' ? tx('pres_typing') : p.state === 'recording' ? tx('pres_recording')
+      : p.state === 'online' ? tx('pres_online')
+        : p.state === 'offline' && p.last_seen ? tx('pres_last_seen', { time: esc(when(new Date(p.last_seen * 1000).toISOString())) })
+          : defaultLine
+  }
+  showPresence()
+  presenceTimer = setInterval(showPresence, 3000)
   const input = $('#reply')
   let file = null
   let recorder = null
@@ -1051,7 +1110,7 @@ async function renderThread(phone) {
     const bubble = document.createElement('div')
     bubble.className = 'bubble out'
     const localMedia = sendingFile ? mediaHtml(null, null, sendingFile) : ''
-    bubble.innerHTML = `${localMedia}${text.trim() ? `<div class="text">${waFormat(text)}</div>` : ''}<div class="meta">${tx('th_sending')}</div>`
+    bubble.innerHTML = `${localMedia}${text.trim() ? `<div class="text">${waFormat(text)}</div>` : ''}<div class="meta">${esc(when(new Date().toISOString()))}${ticksHtml('pending')}</div>`
     msgs.append(bubble)
     msgs.scrollTop = msgs.scrollHeight
     input.focus()
@@ -1068,7 +1127,7 @@ async function renderThread(phone) {
     }
     request
       .finally(() => { inflight -= 1 })
-      .then(() => { $('.meta', bubble).textContent = t('th_sent') })
+      .then(() => { $('.ticks', bubble).outerHTML = ticksHtml('server_ack') })
       .catch((err) => {
         $('.meta', bubble).innerHTML = `<span style="color:var(--danger)">${tx('th_not_sent')}</span>`
         toast(err.message, true)
@@ -1170,6 +1229,7 @@ async function renderSettings() {
         ${s.risk.warmup.map((r) => warmRow(r)).join('')}</tbody></table></div>
       <div class="row" style="margin-top:8px"><button class="btn small" id="add-warm">${th('btn_add_step')}</button></div>
       <label class="check" style="margin-top:12px"><input type="checkbox" id="rest_day" ${s.risk.rest_day ? 'checked' : ''}> ${th('set_rest_day')}</label>
+      <label class="check" style="margin-top:6px"><input type="checkbox" id="read_receipts" ${s.risk.send_read_receipts ? 'checked' : ''}> ${th('set_read_receipts')}</label>
       <label class="check" style="margin-top:6px"><input type="checkbox" id="require_proxy" ${s.risk.require_proxy ? 'checked' : ''}> ${th('set_require_proxy')}</label>
       ${RISK_FIELDS.map(([title, fields]) => `<h3>${title}</h3><div class="form-grid">${fields.map(([k, l, h]) => `
         <label class="f">${esc(l)}${h ? `<span class="hint">${esc(h)}</span>` : ''}<input type="number" step="any" data-risk="${k}" value="${s.risk[k]}"></label>`).join('')}</div>`).join('')}
@@ -1210,7 +1270,7 @@ async function renderSettings() {
   $('#add-warm').addEventListener('click', () => $('#warm').insertAdjacentHTML('beforeend', warmRow({ from_day: '', cap: '' })))
   $('#warm').addEventListener('click', (e) => e.target.matches('[data-rmw]') && e.target.closest('tr').remove())
   $('#save-risk').addEventListener('click', (e) => {
-    const risk = { rest_day: $('#rest_day').checked, require_proxy: $('#require_proxy').checked, warmup: $$('#warm tr').map((tr) => ({ from_day: Number($('[data-f]', tr).value), cap: Number($('[data-c]', tr).value) })) }
+    const risk = { rest_day: $('#rest_day').checked, send_read_receipts: $('#read_receipts').checked, require_proxy: $('#require_proxy').checked, warmup: $$('#warm tr').map((tr) => ({ from_day: Number($('[data-f]', tr).value), cap: Number($('[data-c]', tr).value) })) }
     $$('[data-risk]').forEach((i) => { risk[i.dataset.risk] = Number(i.value) })
     act(e.target, () => api('POST', '/api/settings', { risk }), t('set_saved'))
   })

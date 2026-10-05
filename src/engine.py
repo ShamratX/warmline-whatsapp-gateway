@@ -21,6 +21,7 @@ import json
 import random
 import sqlite3
 import threading
+import time
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -29,6 +30,7 @@ from zoneinfo import ZoneInfo
 
 import db
 import gateway
+import events
 import health
 import risk
 import zones
@@ -1024,12 +1026,9 @@ def conversations(only_unread: bool = False, search: str = "", leads_only: bool 
         conn.close()
     out = []
     for r in rows:
-        data = json.loads(r["lead_data"] or "{}")
-        lower = {k.lower(): v for k, v in data.items()}
         out.append({
             "phone": r["phone"], "account_id": r["account_id"], "account": r["account_label"],
-            "name": lower.get("name") or lower.get("business_name") or lower.get("first_name")
-            or r["contact_name"] or "",
+            "name": _chat_name(r["lead_data"], r["contact_name"]),
             "lead": r["lead_data"] is not None,
             "campaign": r["campaign"], "last_in_at": r["last_in_at"], "last_text": r["last_text"],
             "unread": r["unread"], "opted_out": bool(r["opted_out"]),
@@ -1052,24 +1051,118 @@ def inbox_version() -> str:
     return "-".join(str(v or 0) for v in row)
 
 
+def _chat_name(lead_data: str | None, contact_name: str | None) -> str:
+    lower = {k.lower(): v for k, v in json.loads(lead_data or "{}").items()}
+    return lower.get("name") or lower.get("business_name") or lower.get("first_name") or contact_name or ""
+
+
 def thread(phone: str) -> dict:
     conn = db.connect()
     try:
         chat = conn.execute(
-            "SELECT c.*, a.label account_label, a.conn_state FROM conversations c "
-            "LEFT JOIN accounts a ON a.id=c.account_id WHERE c.phone=?", (phone,)
+            "SELECT c.*, a.label account_label, a.conn_state, "
+            "(SELECT data FROM leads WHERE phone=c.phone ORDER BY id LIMIT 1) lead_data "
+            "FROM conversations c LEFT JOIN accounts a ON a.id=c.account_id WHERE c.phone=?", (phone,)
         ).fetchone()
         if chat is None:
             raise ValueError(msg("chat_not_found"))
         msgs = [dict(r) for r in conn.execute(
-            "SELECT direction, kind, text, status, at, media, media_type, reaction_them, reaction_me "
-            "FROM messages WHERE phone=? ORDER BY at, id",
+            "SELECT id, wa_id, direction, kind, text, status, at, media, media_type, reaction_them, reaction_me, "
+            "quote_wa_id, quote_text, deleted, edited, starred FROM messages WHERE phone=? ORDER BY at, id",
             (phone,))]
+        unread_ids = [r["wa_id"] for r in conn.execute(
+            "SELECT wa_id FROM messages WHERE phone=? AND direction='in' AND kind='incoming' AND read_sent=0 "
+            "AND wa_id IS NOT NULL ORDER BY id DESC LIMIT 100", (phone,))]
         conn.execute("UPDATE conversations SET unread=0 WHERE phone=?", (phone,))
     finally:
         conn.close()
-    return {"phone": phone, "account": chat["account_label"], "account_id": chat["account_id"],
+    if unread_ids and chat["conn_state"] == "connected" and db.risk().get("send_read_receipts", True):
+        threading.Thread(target=_send_reads, args=(chat["account_id"], phone, unread_ids), daemon=True).start()
+    return {"phone": phone, "name": _chat_name(chat["lead_data"], chat["contact_name"]),
+            "account": chat["account_label"], "account_id": chat["account_id"],
             "conn_state": chat["conn_state"], "opted_out": bool(chat["opted_out"]), "messages": msgs}
+
+
+def _send_reads(account_id: str, phone: str, ids: list[str]) -> None:
+    """Blue ticks for the customer: opening the chat here counts as reading it, like on the phone."""
+    try:
+        gateway.read(account_id, phone, ids)
+    except gateway.GatewayError:
+        return  # tried again the next time the chat is opened
+    conn = db.connect()
+    try:
+        conn.execute(f"UPDATE messages SET read_sent=1 WHERE phone=? AND wa_id IN ({','.join('?' * len(ids))})",
+                     (phone, *ids))
+    finally:
+        conn.close()
+
+
+_presence_asked: dict[str, float] = {}  # phone -> when we last asked WhatsApp to tell us typing / online
+
+
+def presence(phone: str) -> dict:
+    """typing / recording / online / offline / unknown for an open chat (starts watching if needed)."""
+    now = time.time()
+    if now - _presence_asked.get(phone, 0) > 300:
+        _presence_asked[phone] = now
+        conn = db.connect()
+        try:
+            chat = conn.execute("SELECT c.account_id, a.conn_state FROM conversations c "
+                                "LEFT JOIN accounts a ON a.id=c.account_id WHERE c.phone=?", (phone,)).fetchone()
+        finally:
+            conn.close()
+        if chat and chat["conn_state"] == "connected":
+            try:
+                gateway.presence(chat["account_id"], phone)
+            except gateway.GatewayError:
+                pass
+    return events.presence_of(phone)
+
+
+AVATAR_FRESH = timedelta(days=7)   # a picture is fetched again after a week
+AVATAR_RETRY = timedelta(days=1)   # someone without a picture is checked again after a day
+
+
+def avatar(phone: str) -> str | None:
+    """File name (in uploads/media) of this person's profile picture, or None."""
+    conn = db.connect()
+    try:
+        chat = conn.execute("SELECT account_id, avatar, avatar_at, avatar_tried_at FROM conversations WHERE phone=?",
+                            (phone,)).fetchone()
+    finally:
+        conn.close()
+    if chat is None:
+        return None
+    now = datetime.now(timezone.utc)
+    have = chat["avatar"] if chat["avatar"] and _cfg and (_cfg.uploads_dir / "media" / chat["avatar"]).exists() else None
+
+    def recent(stamp, age):
+        return bool(stamp) and db.parse_utc(stamp) > now - age
+
+    if have and recent(chat["avatar_at"], AVATAR_FRESH):
+        return have
+    if recent(chat["avatar_tried_at"], AVATAR_RETRY):
+        return have
+    account = db.get_account(chat["account_id"]) if chat["account_id"] else None
+    if account is None or account["conn_state"] != "connected":
+        return have
+    try:
+        file = gateway.avatar(account["id"], phone)["file"]
+    except gateway.GatewayError as exc:
+        if exc.status == 404:  # no picture (or hidden): do not ask again for a day
+            conn = db.connect()
+            try:
+                conn.execute("UPDATE conversations SET avatar_tried_at=? WHERE phone=?", (_iso(now), phone))
+            finally:
+                conn.close()
+        return have
+    conn = db.connect()
+    try:
+        conn.execute("UPDATE conversations SET avatar=?, avatar_at=?, avatar_tried_at=? WHERE phone=?",
+                     (file, _iso(now), _iso(now), phone))
+    finally:
+        conn.close()
+    return file
 
 
 REPLY_TYPING_MS = 0  # dashboard replies go out at once; automatic campaign sends keep 2-12 s typing

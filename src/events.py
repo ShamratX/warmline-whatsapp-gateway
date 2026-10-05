@@ -11,11 +11,12 @@ Every incoming message can be forwarded to Telegram / push (Settings → Alerts)
 from __future__ import annotations
 
 import json
+import time
 from datetime import datetime, timedelta, timezone
 
 import alerts
 import db
-from texts import msg
+from texts import MESSAGES, msg
 import health
 import risk
 
@@ -66,7 +67,8 @@ def process(events: list[dict]) -> int:
             if handler:
                 handler(conn, account_id, event)
                 applied += 1
-                touched.add(account_id)
+                if event.get("type") != "presence":  # typing / online is far too frequent to re-check health
+                    touched.add(account_id)
         finally:
             conn.close()
     for account_id in touched:
@@ -115,6 +117,39 @@ def _restriction(conn, account_id: str, event: dict) -> None:
                  account_id=account_id, conn=conn)
 
 
+# Typing / online of the people whose chat is open: {phone: {"state", "at", "last_seen"}}. Live only.
+PRESENCE: dict[str, dict] = {}
+PRESENCE_WORDS = {"composing": "typing", "recording": "recording", "available": "online", "unavailable": "offline"}
+
+
+def presence_of(phone: str) -> dict:
+    """typing | recording | online | offline | unknown (typing and recording fade after 12 s)."""
+    row = PRESENCE.get(phone)
+    if not row:
+        return {"state": "unknown", "last_seen": None}
+    state, age = row["state"], time.time() - row["at"]
+    if state in ("typing", "recording") and age > 12:
+        state = "online"
+    if age > 600:
+        state = "unknown" if state != "offline" else state
+    return {"state": state, "last_seen": row["last_seen"]}
+
+
+def _presence(conn, account_id: str, event: dict) -> None:
+    phone = str(event.get("phone") or "")
+    state = PRESENCE_WORDS.get(str(event.get("state") or ""))
+    if phone and state:
+        PRESENCE[phone] = {"state": state, "at": time.time(), "last_seen": event.get("last_seen")}
+
+
+def media_label(media_type: str | None, text: str) -> str:
+    """What the chat list and alerts show for a message: its text, or a name for the file."""
+    if text or not media_type:
+        return text
+    key = f"media_{media_type}"
+    return msg(key) if key in MESSAGES else text
+
+
 def _forward(conn, account_id: str, phone: str, text: str, lead: bool) -> None:
     """Every incoming WhatsApp message also goes to Telegram / push (Settings → Alerts)."""
     acc = conn.execute("SELECT label FROM accounts WHERE id=?", (account_id,)).fetchone()
@@ -134,13 +169,16 @@ def _incoming(conn, account_id: str, event: dict) -> None:
     wa_id = event.get("wa_id")
     if wa_id and conn.execute("SELECT 1 FROM messages WHERE wa_id=? AND direction='in'", (wa_id,)).fetchone():
         return  # the same message delivered twice (live + catch-up after a reconnect)
-    _forward(conn, account_id, phone, text, _is_lead(conn, phone))
+    media, media_type = event.get("media"), event.get("media_type")
+    shown = media_label(media_type if media else None, text)  # chat list / alert line
+    _forward(conn, account_id, phone, shown, _is_lead(conn, phone))
     at = event.get("at") or db.utcnow()
     name = str(event.get("name") or "").strip()[:80] or None
     conn.execute(
-        "INSERT INTO messages (phone, account_id, direction, kind, text, wa_id, at) "
-        "VALUES (?, ?, 'in', 'incoming', ?, ?, ?)",
-        (phone, account_id, text, event.get("wa_id"), at),
+        "INSERT INTO messages (phone, account_id, direction, kind, text, wa_id, at, media, media_type, "
+        "quote_wa_id, quote_text) VALUES (?, ?, 'in', 'incoming', ?, ?, ?, ?, ?, ?, ?)",
+        (phone, account_id, text, event.get("wa_id"), at, media, media_type,
+         event.get("quote_id"), str(event.get("quote_text") or "")[:300] or None),
     )
     opt_out = risk.is_opt_out(text, db.get_json("opt_out_words"), db.get_json("opt_out_phrases"))
     negative = risk.is_negative(text, db.get_json("negative_words"))
@@ -155,7 +193,7 @@ def _incoming(conn, account_id: str, event: dict) -> None:
         "opted_out=MAX(opted_out, excluded.opted_out), "
         "opted_out_at=COALESCE(opted_out_at, excluded.opted_out_at), "
         "negative=negative+excluded.negative",
-        (phone, account_id, at, text[:200], int(opt_out), at if opt_out else None, int(negative), name),
+        (phone, account_id, at, shown[:200], int(opt_out), at if opt_out else None, int(negative), name),
     )
     campaign_id = _campaign_of(conn, phone, account_id)
     if opt_out:
@@ -206,9 +244,11 @@ def _outgoing_manual(conn, account_id: str, event: dict) -> None:
         return  # sent from the dashboard inbox, already stored
     at = event.get("at") or db.utcnow()
     conn.execute(
-        "INSERT INTO messages (phone, account_id, direction, kind, text, wa_id, at) "
-        "VALUES (?, ?, 'out', 'phone', ?, ?, ?)",
-        (phone, account_id, str(event.get("text") or "")[:4000], wa_id, at),
+        "INSERT INTO messages (phone, account_id, direction, kind, text, wa_id, at, media, media_type, "
+        "quote_wa_id, quote_text) VALUES (?, ?, 'out', 'phone', ?, ?, ?, ?, ?, ?, ?)",
+        (phone, account_id, str(event.get("text") or "")[:4000], wa_id, at,
+         event.get("media"), event.get("media_type"),
+         event.get("quote_id"), str(event.get("quote_text") or "")[:300] or None),
     )
     conn.execute(
         "INSERT INTO conversations (phone, account_id, last_out_at, last_manual_at) VALUES (?, ?, ?, ?) "
@@ -217,6 +257,48 @@ def _outgoing_manual(conn, account_id: str, event: dict) -> None:
         "last_manual_at=MAX(COALESCE(last_manual_at, ''), excluded.last_manual_at)",
         (phone, account_id, at, at),
     )
+
+
+def _call(conn, account_id: str, event: dict) -> None:
+    """A call cannot be taken here: the chat gets a line (missed / declined / answered) and an alert."""
+    phone, call_id, status = str(event.get("phone") or ""), event.get("call_id"), str(event.get("status") or "")
+    if not phone or not call_id:
+        return
+    kind = "video" if event.get("video") else "voice"
+    row = conn.execute("SELECT id FROM messages WHERE wa_id=? AND kind='call'", (call_id,)).fetchone()
+    at = event.get("at") or db.utcnow()
+    if row is None and status == "offer":
+        label = msg(f"call_{kind}_incoming")
+        conn.execute("INSERT INTO messages (phone, account_id, direction, kind, text, wa_id, at) "
+                     "VALUES (?, ?, 'in', 'call', ?, ?, ?)", (phone, account_id, label, call_id, at))
+        conn.execute(
+            "INSERT INTO conversations (phone, account_id, last_in_at, last_text, unread) VALUES (?, ?, ?, ?, 1) "
+            "ON CONFLICT(phone) DO UPDATE SET account_id=COALESCE(account_id, excluded.account_id), "
+            "last_in_at=MAX(COALESCE(last_in_at, ''), excluded.last_in_at), last_text=excluded.last_text, unread=unread+1",
+            (phone, account_id, at, label))
+        _forward(conn, account_id, phone, msg("call_alert", label=label), _is_lead(conn, phone))
+    elif row is not None and status in ("timeout", "reject", "accept"):
+        state = {"timeout": "missed", "reject": "declined", "accept": "answered"}[status]
+        label = msg(f"call_{kind}_{state}")
+        conn.execute("UPDATE messages SET text=? WHERE id=?", (label, row["id"]))
+        conn.execute("UPDATE conversations SET last_text=? WHERE phone=?", (label, phone))
+
+
+def _deleted(conn, account_id: str, event: dict) -> None:
+    """Someone deleted a message for everyone (them, or a person on the phone)."""
+    row = conn.execute("SELECT phone, text FROM messages WHERE wa_id=?", (event.get("wa_id"),)).fetchone()
+    if row is None:
+        return
+    conn.execute("UPDATE messages SET deleted=1, text='', media=NULL, media_type=NULL WHERE wa_id=?", (event["wa_id"],))
+    # the chat list must not keep showing the words of a deleted message
+    conn.execute("UPDATE conversations SET last_text=? WHERE phone=? AND last_text=?",
+                 (msg("deleted_label"), row["phone"], (row["text"] or "")[:200]))
+
+
+def _edited(conn, account_id: str, event: dict) -> None:
+    if event.get("wa_id") and event.get("text") is not None:
+        conn.execute("UPDATE messages SET text=?, edited=1 WHERE wa_id=? AND deleted=0",
+                     (str(event["text"])[:4000], event["wa_id"]))
 
 
 def _receipt(conn, account_id: str, event: dict) -> None:
@@ -238,6 +320,10 @@ HANDLERS = {
     "message": _incoming,
     "outgoing_manual": _outgoing_manual,
     "reaction": _reaction,
+    "presence": _presence,
+    "call": _call,
+    "message_deleted": _deleted,
+    "message_edited": _edited,
     "receipt": _receipt,
 }
 

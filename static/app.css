@@ -306,3 +306,23 @@ details.adv[open] > summary { margin-bottom: 10px; }
 .bubble { position: relative; }
 .bubble.has-reaction { margin-bottom: 12px; }
 .reaction-badge { position: absolute; bottom: -12px; right: 12px; background: var(--surface); border: 1px solid var(--border); border-radius: 999px; padding: 0 6px; font-size: 15px; line-height: 22px; box-shadow: 0 1px 2px rgba(0, 0, 0, .15); }
+
+/* Ticks, avatars, call lines, quoted replies */
+.ticks { display: inline-flex; vertical-align: -2px; margin-left: 4px; color: var(--fg-3); }
+.ticks.read { color: #53bdeb; }
+.ticks.error { color: var(--danger); }
+.bubble .meta { display: flex; justify-content: flex-end; align-items: center; }
+.avatar { position: relative; display: inline-grid; place-items: center; border-radius: 50%; overflow: hidden; flex-shrink: 0; background: hsl(var(--h) 45% 45%); color: #fff; font-weight: 600; }
+.avatar img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.conv { display: flex; gap: 12px; align-items: center; }
+.conv-body { flex: 1; min-width: 0; }
+.thread-head { gap: 12px; }
+.thread-head .grow { min-width: 0; }
+.thread-head .back { display: none; }
+#presence-line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#presence-line.live { color: var(--accent); }
+.call-pill { align-self: center; background: var(--surface); border: 1px solid var(--border); border-radius: 999px; padding: 4px 14px; font-size: 12.5px; color: var(--fg-2); }
+.quote { border-left: 3px solid var(--accent); background: rgba(127, 127, 127, .12); border-radius: 6px; padding: 4px 8px; margin-bottom: 4px; font-size: 13px; color: var(--fg-2); max-height: 4.2em; overflow: hidden; }
+.bubble .text.deleted { font-style: italic; color: var(--fg-3); }
+.bubble-media.sticker { max-width: 150px; max-height: 150px; }
+@media (max-width: 860px) { .thread-head .back { display: inline-flex; } }

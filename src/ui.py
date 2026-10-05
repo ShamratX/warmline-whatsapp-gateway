@@ -30,7 +30,8 @@ from texts import msg
 STATIC = ROOT / "static"
 # An agent login (team member) only answers chats: these endpoints and nothing else.
 AGENT_ENDPOINTS = {"index", "static_file", "favicon", "login", "logout", "api_me",
-                   "api_inbox", "api_inbox_version", "api_thread", "api_reply", "api_reply_media", "api_media"}
+                   "api_inbox", "api_inbox_version", "api_thread", "api_reply", "api_reply_media", "api_media",
+                   "api_presence", "api_avatar"}
 USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{2,32}$")
 _DUMMY_HASH = generate_password_hash("not-a-real-password", method="pbkdf2:sha256:600000")
 _login_fails: dict[str, list[float]] = {}
@@ -117,7 +118,9 @@ def create_app(cfg: Config) -> Flask:
             "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; "
             "script-src 'self'; connect-src 'self'; frame-ancestors 'none'"
         )
-        if request.path.startswith("/api/"):
+        if request.endpoint == "api_avatar":
+            resp.headers["Cache-Control"] = "private, max-age=3600"  # profile pictures change rarely
+        elif request.path.startswith("/api/"):
             resp.headers["Cache-Control"] = "no-store"
         if cfg.secure_cookies and request.is_secure:
             resp.headers["Strict-Transport-Security"] = "max-age=31536000"
@@ -494,6 +497,17 @@ def create_app(cfg: Config) -> Flask:
             dest.unlink(missing_ok=True)
             raise
 
+    @app.get("/api/presence/<path:phone>")
+    def api_presence(phone: str):
+        return ok(engine.presence(phone))
+
+    @app.get("/api/avatar/<path:phone>")
+    def api_avatar(phone: str):
+        file = engine.avatar(phone)
+        if not file:
+            abort(404)
+        return send_from_directory(cfg.uploads_dir / "media", file)
+
     @app.get("/api/media/<name>")
     def api_media(name: str):
         safe = secure_filename(name)
@@ -716,6 +730,8 @@ def _clean_risk(raw: dict) -> dict:
         out["rest_day"] = bool(raw["rest_day"])
     if "require_proxy" in raw:
         out["require_proxy"] = bool(raw["require_proxy"])
+    if "send_read_receipts" in raw:
+        out["send_read_receipts"] = bool(raw["send_read_receipts"])
     if "warmup" in raw:
         out["warmup"] = risk.clean_warmup(raw["warmup"])
     for lo_key, hi_key in (("per_window_min", "per_window_max"), ("delay_min", "delay_max"),

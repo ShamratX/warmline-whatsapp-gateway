@@ -11,10 +11,13 @@ import {
   closeAction,
   isIgnoredJid,
   jidToPhone,
+  mediaOf,
   messageText,
   parseProxy,
   phoneToJid,
+  quotedOf,
   reactionOf,
+  safeMediaName,
   statusWord,
   typingMs,
   validAccountId,
@@ -230,4 +233,36 @@ test('reaction: points at the reacted message, never shows as chat text', () => 
   assert.equal(reactionOf({ conversation: 'hi' }), null)
   assert.equal(reactionOf(undefined), null)
   assert.equal(messageText(r), null) // not a text bubble any more
+})
+
+test('incoming content: places, contacts, polls read as text; media is described', () => {
+  assert.equal(messageText({ locationMessage: { degreesLatitude: 23.8, degreesLongitude: 90.4, name: 'Shop' } }),
+    '📍 Shop https://maps.google.com/?q=23.8,90.4')
+  assert.equal(messageText({ contactMessage: { displayName: 'Jane', vcard: 'BEGIN:VCARD\nTEL;type=CELL:+1 202 555 0101\nEND:VCARD' } }), '👤 Jane +1 202 555 0101')
+  assert.equal(messageText({ pollCreationMessage: { name: 'Lunch?', options: [{ optionName: 'Pizza' }, { optionName: 'Rice' }] } }),
+    '📊 Lunch?\n• Pizza\n• Rice')
+  assert.equal(messageText({ viewOnceMessageV2: { message: { imageMessage: { caption: 'once' } } } }), 'once')
+  const photo = { imageMessage: { mimetype: 'image/jpeg', caption: 'look', fileLength: '1234' } }
+  assert.deepEqual(mediaOf(photo), { kind: 'image', mimetype: 'image/jpeg', fileName: '', caption: 'look', size: 1234 })
+  assert.equal(mediaOf({ audioMessage: { ptt: true, mimetype: 'audio/ogg; codecs=opus' } }).kind, 'voice')
+  assert.equal(mediaOf({ audioMessage: { mimetype: 'audio/mpeg' } }).kind, 'audio')
+  assert.equal(mediaOf({ stickerMessage: {} }).kind, 'sticker')
+  assert.equal(mediaOf({ conversation: 'hi' }), null)
+})
+
+test('quoted: the message a reply answers', () => {
+  const q = { extendedTextMessage: { text: 'yes', contextInfo: { stanzaId: 'ABC', quotedMessage: { conversation: 'Is it free?' } } } }
+  assert.deepEqual(quotedOf(q), { id: 'ABC', text: 'Is it free?' })
+  assert.equal(quotedOf({ conversation: 'hi' }), null)
+})
+
+test('safeMediaName: safe on disk and in a URL, keeps the extension', () => {
+  const fixed = new Date('2026-10-06T12:43:09.500Z')
+  const name = (...a) => safeMediaName(a[0], a[1], a[2], fixed, () => 'abcd1234')
+  assert.equal(name('image', '', 'image/jpeg'), '20261006-124309-abcd1234-image.jpg')
+  assert.equal(name('document', 'Price list (final).pdf', 'application/pdf'), '20261006-124309-abcd1234-Price_list_final_.pdf')
+  assert.ok(!name('document', '../../etc/passwd', '').includes('..'))
+  assert.match(name('document', '../../etc/passwd', ''), /^[A-Za-z0-9._-]+$/)
+  assert.equal(name('voice', '', 'audio/ogg; codecs=opus'), '20261006-124309-abcd1234-voice.ogg')
+  assert.match(name('document', 'a b/c.txt', 'text/plain'), /^[A-Za-z0-9._-]+$/)
 })

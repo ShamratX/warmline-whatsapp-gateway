@@ -49,6 +49,17 @@ export class Outbox {
     this.flush()
   }
 
+  // For things that only matter right now (typing, online): sent once, never kept or retried.
+  pushLive(event) {
+    if (!this.url) return
+    this.fetch(this.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${this.token}` },
+      body: JSON.stringify({ events: [{ ...event, at: new Date().toISOString() }] }),
+      signal: AbortSignal.timeout(3000),
+    }).catch(() => {})
+  }
+
   async flush() {
     if (this.flushing || !this.url) return
     this.flushing = true
