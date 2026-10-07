@@ -30,6 +30,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+import countries
 import db
 import gateway
 import events
@@ -45,6 +46,13 @@ COUNTRY_ALIASES = {
     "UK": "UK", "GB": "UK", "GBR": "UK", "UNITED KINGDOM": "UK", "GREAT BRITAIN": "UK",
     "ENGLAND": "UK", "SCOTLAND": "UK", "WALES": "UK", "NORTHERN IRELAND": "UK",
     "AU": "AU", "AUS": "AU", "AUSTRALIA": "AU",
+    "NL": "NL", "NLD": "NL", "NETHERLANDS": "NL", "THE NETHERLANDS": "NL", "HOLLAND": "NL",
+    "IE": "IE", "IRL": "IE", "IRELAND": "IE", "REPUBLIC OF IRELAND": "IE", "EIRE": "IE",
+    "DK": "DK", "DNK": "DK", "DENMARK": "DK",
+    "SE": "SE", "SWE": "SE", "SWEDEN": "SE",
+    "BE": "BE", "BEL": "BE", "BELGIUM": "BE",
+    "FI": "FI", "FIN": "FI", "FINLAND": "FI",
+    "SG": "SG", "SGP": "SG", "SINGAPORE": "SG",
 }
 # +1 is shared by US and Canada; Canadian area codes tell them apart.
 CA_AREA_CODES = {
@@ -55,7 +63,15 @@ CA_AREA_CODES = {
     "753", "778", "780", "782", "807", "819", "825", "867", "873", "879", "902",
     "905", "942",
 }
-DIAL_CODES = {"US": "1", "CA": "1", "UK": "44", "AU": "61"}
+# Country codes for turning a national number (leading 0) into +E.164 from the chat it appeared in.
+COUNTRY_CODES = ("1", "7", "20", "27", "30", "31", "32", "33", "34", "39", "40", "41", "44", "45", "46", "47", "48", "49",
+                 "52", "55", "60", "61", "62", "63", "64", "65", "66", "81", "82", "84", "86", "90", "91", "92", "93",
+                 "94", "95", "98", "212", "234", "254", "880", "971", "972", "977")
+DIAL_CODES = {"US": "1", "CA": "1", "UK": "44", "AU": "61", "NL": "31", "IE": "353", "DK": "45", "SE": "46", "BE": "32",
+              "FI": "358", "SG": "65"}
+# Countries whose national numbers have no leading 0 and a fixed length: 8 digits are the whole local number,
+# even when they happen to start with the calling code (e.g. a Danish 45 12 34 56).
+LOCAL_DIGITS = {"DK": 8, "SG": 8}
 COUNTED = db.COUNTED_STATES + ("dry",)
 COUNTED_SQL = ",".join(f"'{s}'" for s in COUNTED)
 PHONE_CELL = __import__("re").compile(r"^\+[0-9]{8,15}$")
@@ -91,7 +107,10 @@ def country_code(value: str | None, phone: str) -> str:
         return "AU"
     if phone.startswith("+1") and len(phone) == 12:
         return "CA" if phone[2:5] in CA_AREA_CODES else "US"
-    return ""
+    if phone.startswith("+1"):
+        return ""  # +1 with an odd length: never guess US or Canada
+    key = countries.country_of(phone)
+    return key if key in DIAL_CODES else ""
 
 
 def lead_phone(raw: str, country_value: str | None) -> tuple[str | None, str]:
@@ -112,8 +131,10 @@ def lead_phone(raw: str, country_value: str | None) -> tuple[str | None, str]:
         if code == "1":
             phone = "+1" + digits if len(digits) == 10 else (
                 "+" + digits if len(digits) == 11 and digits.startswith("1") else None)
-        elif code:  # UK / AU: national numbers start with 0
-            if digits.startswith(code):
+        elif code:  # national numbers start with 0 (UK, AU, NL, IE, SE, BE, FI); DK and SG have none
+            if len(digits) == LOCAL_DIGITS.get(column):
+                phone = "+" + code + digits
+            elif digits.startswith(code):
                 phone = "+" + digits
             elif digits.startswith("0"):
                 phone = "+" + code + digits[1:]
@@ -270,6 +291,7 @@ def context(now: datetime) -> dict:
         since = _iso(now - timedelta(hours=24))
         acct_24h: Counter = Counter()
         acct_cold_24h: Counter = Counter()
+        acct_followup_24h: Counter = Counter()
         for row in conn.execute(
             f"SELECT s.account_id, c.lead_type, COUNT(*) n FROM sends s "
             f"LEFT JOIN campaigns c ON c.id=s.campaign_id "
@@ -279,6 +301,11 @@ def context(now: datetime) -> dict:
             acct_24h[row["account_id"]] += row["n"]
             if row["lead_type"] == "cold":
                 acct_cold_24h[row["account_id"]] += row["n"]
+        for row in conn.execute(
+            f"SELECT account_id, COUNT(*) n FROM sends WHERE created_at >= ? AND step>0 AND state IN ({COUNTED_SQL}) GROUP BY account_id",
+            (since,),
+        ):
+            acct_followup_24h[row["account_id"]] = row["n"]
         day_values = sorted(set(days.values()))
         marks = ",".join("?" * len(day_values)) or "''"
         acct_window: Counter = Counter()
@@ -312,6 +339,7 @@ def context(now: datetime) -> dict:
         "campaigns": campaigns,
         "acct_24h": acct_24h,
         "acct_cold_24h": acct_cold_24h,
+        "acct_followup_24h": acct_followup_24h,
         "acct_window": acct_window,
         "camp_country": camp_country,
         "messaged_today": messaged_today,
@@ -345,7 +373,7 @@ def account_gate(account: dict, ctx: dict) -> str | None:
         quiet = int(ctx["risk"]["reconnect_quiet_minutes"])
         if account["connected_at"] and db.parse_utc(account["connected_at"]) > now - timedelta(minutes=quiet):
             return msg("gate_just_connected", minutes=quiet)
-    if not risk.account_plan(account):
+    if not risk.has_limit(account):
         return msg("gate_no_plan")
     if ctx["risk"].get("require_proxy") and not account.get("proxy"):
         return msg("gate_no_proxy")
@@ -374,6 +402,15 @@ def _runnable(campaign: dict) -> bool:
     return not risk.check_templates(campaign["templates"])[0]
 
 
+def followup_limit(account: dict, ctx: dict) -> int | None:
+    """Most follow-ups this number may send in 24 h: today's calendar value if the calendar sets one, else the
+    number's own limit, else None (only the daily limit counts)."""
+    day = cap_for(account, ctx) if (account.get("warmup_custom") and not account.get("manual_cap")) else {}
+    if day.get("followup") is not None:
+        return int(day["followup"])
+    return int(account["followup_cap"]) if account.get("followup_cap") is not None else None
+
+
 def _slot_ok(account: dict, campaign: dict, country: str, kind: str, ctx: dict) -> str | None:
     """Per-window cap for the account and the campaign's country limit."""
     aid = account["id"]
@@ -383,6 +420,9 @@ def _slot_ok(account: dict, campaign: dict, country: str, kind: str, ctx: dict) 
     wcap = risk.window_cap(aid, country, day, ctx["risk"])
     if ctx["acct_window"][(aid, country)] >= wcap:
         return msg("slot_share_used", country=country, n=wcap)
+    fu_cap = followup_limit(account, ctx)
+    if kind == "followup" and fu_cap is not None and ctx["acct_followup_24h"][aid] >= fu_cap:
+        return msg("slot_followup_cap", n=fu_cap)
     limit = int((campaign["limits"].get(country) or {}).get(kind) or 0)
     if ctx["camp_country"][(campaign["id"], country, kind)] >= limit:
         return msg("slot_campaign_limit", country=country, n=limit,
@@ -562,7 +602,7 @@ def send_one(cfg: Config, account: dict, item: dict, ctx: dict) -> tuple[str, st
         now = db.utcnow()
         conn.execute("BEGIN")
         conn.execute(
-            "UPDATE sends SET state='sent', sent_at=?, wa_id=?, delivery='pending', detail=NULL WHERE id=?",
+            "UPDATE sends SET state='sent', sent_at=?, wa_id=?, delivery='server_ack', detail=NULL WHERE id=?",
             (now, result.get("wa_id"), send_id),
         )
         conn.execute("UPDATE leads SET account_id=? WHERE id=? AND account_id IS NULL", (aid, lead["id"]))
@@ -574,7 +614,7 @@ def send_one(cfg: Config, account: dict, item: dict, ctx: dict) -> tuple[str, st
         )
         conn.execute(
             "INSERT INTO messages (phone, account_id, direction, kind, text, wa_id, status, at) "
-            "VALUES (?, ?, 'out', 'bot', ?, ?, 'pending', ?)",
+            "VALUES (?, ?, 'out', 'bot', ?, ?, 'server_ack', ?)",
             (lead["phone"], aid, text, result.get("wa_id"), now),
         )
         conn.execute("UPDATE accounts SET consecutive_fails=0, last_sent_at=?, last_error=NULL WHERE id=?",
@@ -837,11 +877,60 @@ def preview(limit_per_account: int = 1) -> list[dict]:
 
 # --- accounts ------------------------------------------------------------------
 
-def create_account(label: str) -> dict:
+# How long a number has been used for business messages: days counted before it joined this system.
+AGE_CHOICES = {"new": 0, "weeks": 21, "established": 60}
+
+
+def plan_preview(age: int, start: int | None = None, maximum: int | None = None) -> dict:
+    """The daily-limit plan for a number `age` days old: what it may start at today and how it grows."""
+    age = max(1, min(400, int(age)))
+    allowed = risk.allowed_today(age)
+    maximum = int(maximum) if maximum not in (None, "") else risk.DEFAULT_GROW_TO
+    start = int(start) if start not in (None, "") else risk.recommended_start(age)
+    steps = risk.build_plan(age, start, maximum)
+    return {"age": age, "allowed_now": allowed, "recommended": risk.recommended_start(age),
+            "start": risk.warmup_cap(age, steps), "maximum": max(r["cap"] for r in steps), "steps": steps}
+
+
+def clean_manual_cap(raw) -> int | None:
+    """The daily cap the owner types in. Empty = back to the warm-up plan."""
+    if raw is None or str(raw).strip() == "":
+        return None
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(msg("acc_manual_limit")) from None
+    if not 1 <= n <= risk.MAX_DAILY_CAP:
+        raise ValueError(msg("acc_manual_limit"))
+    return n
+
+
+def clean_followup_cap(raw) -> int | None:
+    """Follow-ups a number may send per day. Empty = no extra limit (only the daily limit counts)."""
+    if raw is None or str(raw).strip() == "":
+        return None
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(msg("acc_followup_limit")) from None
+    if not 0 <= n <= risk.MAX_DAILY_CAP:
+        raise ValueError(msg("acc_followup_limit"))
+    return n
+
+
+def create_account(label: str, age: str | None = None, start=None, maximum=None, followup_cap=None, manual_cap=None) -> dict:
+    """A new number. With `age` ("new", "weeks", "established") it also gets its daily-limit plan, the
+    one shown and confirmed in the Add dialog; without it the number sends nothing until a limit is set."""
     import re
     label = (label or "").strip()
     if not label:
         raise ValueError(msg("acc_need_name"))
+    if age is not None and age not in AGE_CHOICES:
+        raise ValueError(msg("acc_age_unknown"))
+    offset = AGE_CHOICES[age] if age else 0
+    manual = clean_manual_cap(manual_cap)
+    plan = json.dumps(plan_preview(1 + offset, start, maximum)["steps"]) if age and not manual else None
+    followups = clean_followup_cap(followup_cap)
     conn = db.connect()
     try:
         n = conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] + 1
@@ -852,8 +941,8 @@ def create_account(label: str) -> dict:
             aid = f"{base}-{n}"
         lo, hi = risk.new_delay_range(db.risk())
         conn.execute(
-            "INSERT INTO accounts (id, label, delay_min, delay_max, created_at) VALUES (?, ?, ?, ?, ?)",
-            (aid, label, lo, hi, db.utcnow()),
+            "INSERT INTO accounts (id, label, delay_min, delay_max, warmup_offset, warmup, followup_cap, manual_cap, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (aid, label, lo, hi, offset, plan, followups, manual, db.utcnow()),
         )
     finally:
         conn.close()
@@ -871,8 +960,13 @@ def update_account_settings(account_id: str, values: dict) -> dict:
         if not label:
             raise ValueError(msg("acc_name_required"))
         fields["label"] = label
-    if "warmup" in values:
+    if "schedule" in values:  # the day-by-day calendar page
+        fields["warmup"] = json.dumps(risk.clean_schedule(values["schedule"]))
+        fields["warmup_custom"] = 1
+        fields["manual_cap"] = None
+    elif "warmup" in values:  # the start/grow builder
         fields["warmup"] = json.dumps(risk.clean_warmup(values["warmup"]))
+        fields["warmup_custom"] = 0
     if "warmup_offset" in values:
         fields["warmup_offset"] = max(0, min(365, int(values["warmup_offset"] or 0)))
     if "cap_override" in values:
@@ -880,6 +974,10 @@ def update_account_settings(account_id: str, values: dict) -> dict:
         fields["cap_override"] = int(raw) if raw not in (None, "", 0, "0") else None
         if fields["cap_override"] is not None and fields["cap_override"] < 1:
             raise ValueError(msg("acc_daily_limit"))
+    if "followup_cap" in values:
+        fields["followup_cap"] = clean_followup_cap(values["followup_cap"])
+    if "manual_cap" in values:
+        fields["manual_cap"] = clean_manual_cap(values["manual_cap"])
     if "proxy" in values:
         fields["proxy"] = clean_proxy(values["proxy"], account_id)
     if "delay_min" in values or "delay_max" in values:
@@ -976,16 +1074,23 @@ def set_account_mode(account_id: str, mode: str) -> None:
 def account_view(account: dict, ctx: dict) -> dict:
     cap = cap_for(account, ctx)
     st = status()
+    key = countries.country_of(account["phone"]) if account.get("phone") else ""
     return {
         **public_account(account),
+        "country": key, "country_name": countries.country_name(key) if key else "",  # from the number itself
         "age": cap.get("age"),
         "plan": cap.get("plan"),
+        "manual": bool(cap.get("manual")),
+        "has_limit": risk.has_limit(account),
         "planned_today": cap.get("planned"),
         "warmup_held": cap.get("held", False),
         "next_step": cap.get("next"),
         "cap_today": cap["cap"],
         "cap_why": cap["why"],
         "sent_24h": ctx["acct_24h"][account["id"]],
+        "followup_sent_24h": ctx["acct_followup_24h"][account["id"]],
+        "followup_today": followup_limit(account, ctx),
+        "warm_custom": bool(cap.get("custom")),
         "rest_today": bool(ctx["risk"].get("rest_day")) and risk.is_rest_day(account["id"], ctx["now"].date()),
         "gate": account_gate(account, ctx),
         "note": st["notes"].get(account["id"]),
@@ -1005,9 +1110,9 @@ def accounts_view() -> list[dict]:
 
 # --- inbox ---------------------------------------------------------------------
 
-def conversations(only_unread: bool = False, search: str = "", leads_only: bool = False, view: str = "chats",
+def conversations(only_unread: bool = False, search: str = "", leads_only: bool = False,
                   label_id: int | None = None, favourites: bool = False) -> list[dict]:
-    """The chat list. view: "chats" (main list) or "archived". Pinned chats first, then the latest activity."""
+    """The chat list. Pinned chats first, then the latest activity."""
     conn = db.connect()
     try:
         sql = (
@@ -1019,11 +1124,9 @@ def conversations(only_unread: bool = False, search: str = "", leads_only: bool 
             "(SELECT name FROM campaigns WHERE id=(SELECT campaign_id FROM leads WHERE phone=c.phone "
             " ORDER BY id LIMIT 1)) campaign "
             "FROM conversations c LEFT JOIN accounts a ON a.id=c.account_id "
-            "WHERE c.last_in_at IS NOT NULL AND c.hidden=0"
+            "WHERE (c.last_in_at IS NOT NULL OR c.started_at IS NOT NULL) AND c.hidden=0"
         )
         params: list = []
-        if not search:  # a search also looks inside the archive
-            sql += " AND c.archived=1" if view == "archived" else " AND c.archived=0"
         if only_unread:
             sql += " AND c.unread > 0"
         if favourites:
@@ -1054,17 +1157,9 @@ def conversations(only_unread: bool = False, search: str = "", leads_only: bool 
         "campaign": r["campaign"], "last_in_at": r["last_in_at"], "last_at": r["last_at"], "last_text": r["last_text"],
         "last_dir": r["last_dir"], "last_status": r["last_status"],
         "unread": r["unread"], "opted_out": bool(r["opted_out"]),
-        "pinned": bool(r["pinned"]), "muted": bool(r["muted"]), "archived": bool(r["archived"]),
+        "pinned": bool(r["pinned"]), "muted": bool(r["muted"]),
         "favourite": bool(r["favourite"]), "blocked": bool(r["blocked"]), "labels": labels.get(r["phone"], []),
     } for r in rows]
-
-
-def archived_count() -> int:
-    conn = db.connect()
-    try:
-        return conn.execute("SELECT COUNT(*) FROM conversations WHERE archived=1 AND hidden=0 AND last_in_at IS NOT NULL").fetchone()[0]
-    finally:
-        conn.close()
 
 
 def mark_all_read() -> int:
@@ -1116,11 +1211,10 @@ def starred_list(limit: int = 300) -> list[dict]:
     return _named_rows("WHERE m.starred=1 AND m.deleted=0 ORDER BY m.at DESC, m.id DESC LIMIT ?", (limit,))
 
 
-# --- chat actions: pin, mute, archive, favourite, mark unread, clear, delete, block, lists --------
+# --- chat actions: pin, mute, favourite, mark unread, clear, delete, block, lists --------
 
 CHAT_FLAGS = {
     "pin": ("pinned", 1), "unpin": ("pinned", 0), "mute": ("muted", 1), "unmute": ("muted", 0),
-    "archive": ("archived", 1), "unarchive": ("archived", 0),
     "favourite": ("favourite", 1), "unfavourite": ("favourite", 0),
 }
 
@@ -1178,7 +1272,7 @@ def chat_action(phone: str, action: str) -> dict:
             raise ValueError(msg("chat_action_unknown"))
     finally:
         conn.close()
-    if action in ("clear", "delete", "block", "unblock"):  # pin, mute, archive... are not worth a log line
+    if action in ("clear", "delete", "block", "unblock"):  # pin, mute... are not worth a log line
         db.audit("chat_" + action, "", account_id=chat["account_id"], phone=phone)
     return {"ok": True}
 
@@ -1278,7 +1372,7 @@ def contact_info(phone: str) -> dict:
         "account": account["label"] if account else "", "campaign": lead["campaign"] if lead else None,
         "fields": {k: v for k, v in fields.items() if k.lower() not in ("phone", "name") and v},
         "starred": starred, "media": media, "labels": labels,
-        "pinned": bool(chat["pinned"]), "muted": bool(chat["muted"]), "archived": bool(chat["archived"]),
+        "pinned": bool(chat["pinned"]), "muted": bool(chat["muted"]),
         "favourite": bool(chat["favourite"]), "blocked": bool(chat["blocked"]), "opted_out": bool(chat["opted_out"]),
     }
 
@@ -1293,7 +1387,7 @@ def inbox_version() -> str:
             "(SELECT COALESCE(SUM(unread), 0) FROM conversations), "
             "COALESCE(SUM(COALESCE(unicode(reaction_them), 0) + COALESCE(unicode(reaction_me), 0)), 0), "
             "COALESCE(SUM(edited), 0), COALESCE(SUM(deleted), 0), COALESCE(SUM(starred), 0), "
-            "(SELECT COALESCE(SUM(pinned + muted*2 + archived*4 + hidden*8 + favourite*16 + blocked*32), 0) FROM conversations), "
+            "(SELECT COALESCE(SUM(pinned + muted*2 + hidden*8 + favourite*16 + blocked*32), 0) FROM conversations), "
             "(SELECT COUNT(*) FROM chat_labels), (SELECT COUNT(*) FROM labels) FROM messages"
         ).fetchone()
     finally:
@@ -1306,12 +1400,43 @@ def _chat_name(lead_data: str | None, contact_name: str | None) -> str:
     return lower.get("name") or lower.get("business_name") or lower.get("first_name") or contact_name or ""
 
 
+_older_asked: dict[str, float] = {}  # phone -> when "Load older messages" was last pressed
+
+
+def load_older(phone: str) -> dict:
+    """Ask the phone for the 50 messages before the oldest one saved in this chat. They arrive a few seconds
+    later and are saved quietly (no unread, no alert). Goes through the number that owns the chat."""
+    now = time.time()
+    if now - _older_asked.get(phone, 0) < 10:
+        raise ValueError(msg("older_wait"))
+    conn = db.connect()
+    try:
+        chat = conn.execute("SELECT * FROM conversations WHERE phone=?", (phone,)).fetchone()
+        if chat is None:
+            raise ValueError(msg("chat_not_found"))
+        first = conn.execute(
+            "SELECT wa_id, direction, at FROM messages WHERE phone=? AND wa_id IS NOT NULL AND deleted != 2 "
+            "AND kind IN ('incoming', 'phone', 'dashboard', 'bot') ORDER BY at, id LIMIT 1", (phone,)).fetchone()
+    finally:
+        conn.close()
+    if first is None:
+        raise ValueError(msg("older_none"))
+    account = _chat_account_any(chat)
+    oldest = {"id": first["wa_id"], "from_me": first["direction"] == "out", "ts": int(db.parse_utc(first["at"]).timestamp())}
+    try:
+        gateway.load_older(account["id"], phone, chat["jid"], oldest, 50)
+    except gateway.GatewayError as exc:
+        raise ValueError(msg("older_failed", error=exc)) from None
+    _older_asked[phone] = now
+    return {"ok": True}
+
+
 def thread(phone: str, seen: bool = True) -> dict:
     """The chat. seen=False (the tab is hidden) only reads it: nothing is marked as read."""
     conn = db.connect()
     try:
         chat = conn.execute(
-            "SELECT c.*, a.label account_label, a.phone account_phone, a.conn_state, "
+            "SELECT c.*, a.label account_label, a.conn_state, "
             "(SELECT data FROM leads WHERE phone=c.phone ORDER BY id LIMIT 1) lead_data "
             "FROM conversations c LEFT JOIN accounts a ON a.id=c.account_id WHERE c.phone=?", (phone,)
         ).fetchone()
@@ -1342,11 +1467,30 @@ def thread(phone: str, seen: bool = True) -> dict:
     if seen and (todo or behind) and last and chat["conn_state"] == "connected" and db.risk().get("send_read_receipts", True):
         threading.Thread(target=_send_reads, args=(chat["account_id"], phone, todo, chat["jid"], last, chat["last_in_at"]),
                          daemon=True).start()
+    # Your messages still on one grey tick (their receipts were missed while the app was off): ask the phone.
+    stuck = any(m["direction"] == "out" and m["wa_id"] and m["status"] in ("pending", "server_ack") and m["at"] < _iso(
+        datetime.now(timezone.utc) - TICK_RECHECK_AFTER) for m in msgs)
+    if seen and stuck and last and chat["conn_state"] == "connected" and time.time() - _ticks_asked.get(phone, 0) > TICK_RECHECK_EVERY:
+        _ticks_asked[phone] = time.time()
+        threading.Thread(target=_recheck_ticks, args=(chat["account_id"], phone, chat["jid"], last), daemon=True).start()
     return {"phone": phone, "name": _chat_name(chat["lead_data"], chat["contact_name"]),
-            "account": chat["account_label"], "account_phone": chat["account_phone"], "account_id": chat["account_id"],
+            "account": chat["account_label"], "account_id": chat["account_id"],
             "conn_state": chat["conn_state"], "opted_out": bool(chat["opted_out"]), "messages": msgs,
-            "pinned": bool(chat["pinned"]), "muted": bool(chat["muted"]), "archived": bool(chat["archived"]),
+            "pinned": bool(chat["pinned"]), "muted": bool(chat["muted"]),
             "favourite": bool(chat["favourite"]), "blocked": bool(chat["blocked"]), "labels": labels}
+
+
+TICK_RECHECK_AFTER = timedelta(minutes=2)   # a fresh message may still be on its way
+TICK_RECHECK_EVERY = 600                     # seconds between two asks for the same chat
+_ticks_asked: dict[str, float] = {}
+
+
+def _recheck_ticks(account_id: str, phone: str, jid: str | None, newest: dict) -> None:
+    """The phone sends the 50 messages before the newest one, with its own ticks; events._history applies them."""
+    try:
+        gateway.load_older(account_id, phone, jid, newest, 50)
+    except gateway.GatewayError:
+        pass  # asked again the next time the chat is opened (after the pause)
 
 
 def _send_reads(account_id: str, phone: str, ids: list[str], jid: str | None, last: dict, upto: str | None) -> None:
@@ -1368,13 +1512,66 @@ def _send_reads(account_id: str, phone: str, ids: list[str], jid: str | None, la
         conn.close()
 
 
+def number_check(from_phone: str, raw: str) -> dict:
+    """A number seen in a chat: its +E.164 form, whether it is on WhatsApp, and whether we already have a chat."""
+    import re
+    digits = re.sub(r"\D", "", raw or "")
+    if (raw or "").strip().startswith(("+", "00")):
+        phone = normalize_phone(raw)
+    elif digits.startswith("0") and from_phone:
+        # A national number (01985...): same country code as the chat it was written in.
+        code = next((c for c in sorted(COUNTRY_CODES, key=len, reverse=True) if from_phone.startswith("+" + c)), "")
+        phone = "+" + code + digits[1:] if code else ""
+    else:
+        phone = normalize_phone(raw)
+    if not valid_phone(phone):
+        raise ValueError(msg("number_invalid"))
+    conn = db.connect()
+    try:
+        chat = conn.execute("SELECT c.account_id, a.conn_state FROM conversations c "
+                            "LEFT JOIN accounts a ON a.id=c.account_id WHERE c.phone=?", (phone,)).fetchone()
+        own = conn.execute("SELECT c.account_id, a.conn_state FROM conversations c "
+                           "LEFT JOIN accounts a ON a.id=c.account_id WHERE c.phone=?", (from_phone,)).fetchone()
+    finally:
+        conn.close()
+    if chat:
+        return {"phone": phone, "exists": True, "chat": True}
+    if not own or own["conn_state"] != "connected":
+        raise ValueError(msg("number_no_account"))
+    try:
+        found = gateway.exists(own["account_id"], phone)
+    except gateway.GatewayError as exc:
+        raise ValueError(msg("not_sent", error=exc)) from None
+    return {"phone": phone, "exists": bool(found.get("exists")), "chat": False}
+
+
+def start_chat(from_phone: str, raw: str) -> dict:
+    """Open a chat with a number seen in a chat, only after WhatsApp confirmed it exists.
+
+    It belongs to the same number as the chat it was seen in (one person, one account).
+    """
+    found = number_check(from_phone, raw)
+    if not found["exists"]:
+        raise ValueError(msg("number_not_on_wa"))
+    if not found["chat"]:
+        conn = db.connect()
+        try:
+            own = conn.execute("SELECT account_id FROM conversations WHERE phone=?", (from_phone,)).fetchone()
+            conn.execute("INSERT OR IGNORE INTO conversations (phone, account_id, started_at) VALUES (?, ?, ?)",
+                         (found["phone"], own["account_id"], db.utcnow()))
+        finally:
+            conn.close()
+        db.audit("chat_started", found["phone"], account_id=own["account_id"], phone=found["phone"])
+    return {"phone": found["phone"]}
+
+
 _presence_asked: dict[str, float] = {}  # phone -> when we last asked WhatsApp to tell us typing / online
 
 
 def presence(phone: str) -> dict:
     """typing / recording / online / offline / unknown for an open chat (starts watching if needed)."""
     now = time.time()
-    if now - _presence_asked.get(phone, 0) > 300:
+    if now - _presence_asked.get(phone, 0) > 60:
         _presence_asked[phone] = now
         conn = db.connect()
         try:
@@ -1447,6 +1644,18 @@ def clean_quote(quote) -> dict | None:
             "text": str(quote.get("text") or "")[:300]}
 
 
+def _record_failed(phone: str, account_id: str, text: str, media: str | None = None, media_type: str | None = None) -> None:
+    """A send that did not go out stays in the chat with the red "not sent" mark, like WhatsApp."""
+    conn = db.connect()
+    try:
+        conn.execute(
+            "INSERT INTO messages (phone, account_id, direction, kind, text, status, at, media, media_type) "
+            "VALUES (?, ?, 'out', 'dashboard', ?, 'error', ?, ?, ?)",
+            (phone, account_id, text, db.utcnow(), media, media_type))
+    finally:
+        conn.close()
+
+
 def reply(cfg: Config, phone: str, text: str, quote: dict | None = None) -> dict:
     """A person answers a lead who wrote first, from the same account. Outside the caps.
 
@@ -1465,7 +1674,7 @@ def reply(cfg: Config, phone: str, text: str, quote: dict | None = None) -> dict
         chat = conn.execute("SELECT * FROM conversations WHERE phone=?", (phone,)).fetchone()
     finally:
         conn.close()
-    if chat is None or not chat["last_in_at"]:
+    if chat is None or not (chat["last_in_at"] or chat["started_at"]):
         raise ValueError(msg("reply_wrote_first"))
     if chat["opted_out"]:
         raise ValueError(msg("reply_said_stop"))
@@ -1481,18 +1690,19 @@ def reply(cfg: Config, phone: str, text: str, quote: dict | None = None) -> dict
         quote = clean_quote(quote)
         result = gateway.send(account["id"], phone, text, typing_ms=REPLY_TYPING_MS, priority=True, quote=quote)
     except gateway.GatewayError as exc:
+        _record_failed(phone, account["id"], text)
         raise ValueError(msg("not_sent", error=exc)) from None
     now = db.utcnow()
     conn = db.connect()
     try:
         conn.execute(
             "INSERT INTO messages (phone, account_id, direction, kind, text, wa_id, status, at, quote_wa_id, quote_text) "
-            "VALUES (?, ?, 'out', 'dashboard', ?, ?, 'pending', ?, ?, ?)",
+            "VALUES (?, ?, 'out', 'dashboard', ?, ?, 'server_ack', ?, ?, ?)",
             (phone, account["id"], text, result.get("wa_id"), now,
              quote["wa_id"] if quote else None, quote["text"] if quote else None),
         )
-        conn.execute("UPDATE conversations SET last_out_at=?, last_manual_at=?, unread=0 WHERE phone=?",
-                     (now, now, phone))
+        conn.execute("UPDATE conversations SET last_out_at=?, last_manual_at=?, last_text=?, unread=0 WHERE phone=?",
+                     (now, now, text[:200], phone))
     finally:
         conn.close()
     db.audit("inbox_reply", text[:80], account_id=account["id"], phone=phone)
@@ -1530,7 +1740,7 @@ def reply_media(cfg: Config, phone: str, file_name: str, mimetype: str, original
         chat = conn.execute("SELECT * FROM conversations WHERE phone=?", (phone,)).fetchone()
     finally:
         conn.close()
-    if chat is None or not chat["last_in_at"]:
+    if chat is None or not (chat["last_in_at"] or chat["started_at"]):
         raise ValueError(msg("reply_wrote_first"))
     if chat["opted_out"]:
         raise ValueError(msg("reply_said_stop"))
@@ -1547,18 +1757,19 @@ def reply_media(cfg: Config, phone: str, file_name: str, mimetype: str, original
         result = gateway.send_media(account["id"], phone, file_name, kind, mimetype, original, caption, quote,
                                     view_once=view_once and kind in ("image", "video"))
     except gateway.GatewayError as exc:
+        _record_failed(phone, account["id"], caption, file_name, kind)
         raise ValueError(msg("not_sent", error=exc)) from None
     now = db.utcnow()
     conn = db.connect()
     try:
         conn.execute(
             "INSERT INTO messages (phone, account_id, direction, kind, text, wa_id, status, at, media, media_type, "
-            "quote_wa_id, quote_text) VALUES (?, ?, 'out', 'dashboard', ?, ?, 'pending', ?, ?, ?, ?, ?)",
+            "quote_wa_id, quote_text) VALUES (?, ?, 'out', 'dashboard', ?, ?, 'server_ack', ?, ?, ?, ?, ?)",
             (phone, account["id"], caption, result.get("wa_id"), now, file_name, kind,
              quote["wa_id"] if quote else None, quote["text"] if quote else None),
         )
-        conn.execute("UPDATE conversations SET last_out_at=?, last_manual_at=?, unread=0 WHERE phone=?",
-                     (now, now, phone))
+        conn.execute("UPDATE conversations SET last_out_at=?, last_manual_at=?, last_text=?, unread=0 WHERE phone=?",
+                     (now, now, events.media_label(kind, caption or "")[:200], phone))
     finally:
         conn.close()
     db.audit("inbox_reply", f"[{kind}] {original} {caption[:60]}".strip(), account_id=account["id"], phone=phone)
@@ -1727,10 +1938,10 @@ def _store_out(phone: str, account: dict, text: str, wa_id: str | None, quote: d
     try:
         conn.execute(
             "INSERT INTO messages (phone, account_id, direction, kind, text, wa_id, status, at, quote_wa_id, quote_text) "
-            "VALUES (?, ?, 'out', 'dashboard', ?, ?, 'pending', ?, ?, ?)",
+            "VALUES (?, ?, 'out', 'dashboard', ?, ?, 'server_ack', ?, ?, ?)",
             (phone, account["id"], text, wa_id, now, quote["wa_id"] if quote else None, quote["text"] if quote else None))
-        conn.execute("UPDATE conversations SET last_out_at=?, last_manual_at=?, last_text=COALESCE(last_text, ''), unread=0 "
-                     "WHERE phone=?", (now, now, phone))
+        conn.execute("UPDATE conversations SET last_out_at=?, last_manual_at=?, last_text=?, unread=0 "
+                     "WHERE phone=?", (now, now, (text or "")[:200], phone))
     finally:
         conn.close()
     db.audit("inbox_reply", text[:80], account_id=account["id"], phone=phone)
@@ -1783,18 +1994,6 @@ def send_poll(phone: str, question: str, options: list, multiple: bool = False, 
         raise ValueError(msg("not_sent", error=exc)) from None
     _store_out(phone, account, f"📊 {question}\n" + "\n".join(f"• {a}" for a in answers), result.get("wa_id"), quote)
     return {"ok": True}
-
-
-def send_call_link(cfg: Config, phone: str, kind: str) -> dict:
-    """Make a WhatsApp call link and send it in the chat; the call itself happens in the WhatsApp app."""
-    if kind not in ("voice", "video"):
-        raise ValueError(msg("call_link_kind"))
-    account = _chat_account(phone)
-    try:
-        url = gateway.call_link(account["id"], kind)["url"]
-    except gateway.GatewayError as exc:
-        raise ValueError(msg("not_sent", error=exc)) from None
-    return reply(cfg, phone, msg(f"call_link_{kind}", url=url))
 
 
 def list_quick_replies() -> list[dict]:
@@ -1862,6 +2061,8 @@ def campaign_report(campaign_id: int) -> dict:
         delivery = Counter({(r["delivery"] or "pending"): r["n"] for r in conn.execute(
             "SELECT delivery, COUNT(*) n FROM sends WHERE campaign_id=? AND state='sent' GROUP BY delivery",
             (campaign_id,))})
+        lead_countries = {r["country"]: r["n"] for r in conn.execute(
+            "SELECT country, COUNT(*) n FROM leads WHERE campaign_id=? GROUP BY country", (campaign_id,))}
         by_account = [dict(r) for r in conn.execute(
             "SELECT a.label, s.account_id, COUNT(*) sent, "
             "SUM(CASE WHEN s.delivery IN ('delivered','read') THEN 1 ELSE 0 END) delivered "
@@ -1884,7 +2085,7 @@ def campaign_report(campaign_id: int) -> dict:
     for code in ctx["windows"]:
         lim = campaign["limits"].get(code) or {}
         today.append({
-            "country": code,
+            "country": code, "name": countries.country_name(code), "leads": lead_countries.get(code, 0),
             "new": ctx["camp_country"][(campaign_id, code, "new")], "new_cap": lim.get("new", 0),
             "followup": ctx["camp_country"][(campaign_id, code, "followup")],
             "followup_cap": lim.get("followup", 0),
@@ -1919,10 +2120,6 @@ def overview() -> dict:
         unread = conn.execute("SELECT COUNT(*) FROM conversations WHERE unread > 0 AND muted=0 AND hidden=0").fetchone()[0]
         optouts_24h = conn.execute("SELECT COUNT(*) FROM conversations WHERE opted_out_at >= ?",
                                    (since,)).fetchone()[0]
-        recent = [dict(r) for r in conn.execute(
-            "SELECT a.at, a.level, a.action, a.detail, a.phone, ac.label account FROM audit a "
-            "LEFT JOIN accounts ac ON ac.id=a.account_id "
-            "WHERE a.action NOT IN ('connection','dry_send') ORDER BY a.id DESC LIMIT 12")]
     finally:
         conn.close()
     on, why = db.kill_switch()
@@ -1938,7 +2135,7 @@ def overview() -> dict:
         "connected": sum(1 for a in accounts if a["conn_state"] == "connected"),
         "red": sum(1 for a in accounts if a["health"] == "red"),
         "yellow": sum(1 for a in accounts if a["health"] == "yellow"),
-        "worker": status(), "recent": recent,
+        "worker": status(),
         "last_backup_at": db.get_setting("last_backup_at") or "",
     }
 

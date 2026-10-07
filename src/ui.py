@@ -17,6 +17,7 @@ from werkzeug.utils import secure_filename
 
 import alerts
 import backup
+import contacts
 import db
 import engine
 import events
@@ -24,6 +25,7 @@ import gateway
 import health
 import risk
 import service
+import stats
 from config import ROOT, Config
 from texts import msg
 
@@ -31,11 +33,12 @@ STATIC = ROOT / "static"
 # An agent login (team member) only answers chats: these endpoints and nothing else.
 AGENT_ENDPOINTS = {"index", "static_file", "favicon", "login", "logout", "api_me",
                    "api_inbox", "api_inbox_version", "api_thread", "api_reply", "api_reply_media", "api_media",
-                   "api_presence", "api_avatar", "api_msg_react", "api_msg_edit", "api_msg_delete",
+                   "api_presence", "api_number_check", "api_number_start", "api_avatar", "api_msg_react", "api_msg_edit", "api_msg_delete",
                    "api_msg_star", "api_forward", "api_chat_action", "api_contact", "api_labels", "api_label_create",
                    "api_label_delete", "api_chat_labels", "api_send_place", "api_send_contact", "api_send_poll",
-                   "api_call_link", "api_quick_replies", "api_starred", "api_mark_all_read"}
-USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{2,32}$")
+                   "api_quick_replies", "api_starred", "api_mark_all_read", "api_load_older"}
+USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{2,32}$")  # older logins by name
+EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,120}\.[^@\s]{2,24}$")
 _DUMMY_HASH = generate_password_hash("not-a-real-password", method="pbkdf2:sha256:600000")
 _login_fails: dict[str, list[float]] = {}
 _login_lock = threading.Lock()
@@ -217,6 +220,42 @@ def create_app(cfg: Config) -> Flask:
                    "dry_run": cfg.dry_run, "kill_switch": on,
                    "gateway_ok": service.gateway_status()["gateway_ok"]})
 
+    @app.get("/api/stats")
+    def api_stats():
+        """Dashboard numbers: ?range=7|30|90|all and an optional ?account=<number id>."""
+        rng = request.args.get("range", "all")
+        account = request.args.get("account", "")
+        if rng not in stats.RANGES:
+            return fail(msg("stats_range"), 400)
+        if account and db.get_account(account) is None:
+            return fail(msg("account_not_found"), 404)
+        return ok(stats.dashboard(rng, account))
+
+    def contact_filters():
+        a = request.args
+        country = a.get("country", "")
+        if not re.fullmatch(r"[A-Za-z?]{0,3}", country):
+            abort(400)
+        account = a.get("account", "")
+        if account and db.get_account(account) is None:
+            abort(404)
+        return a.get("q", ""), country.upper(), a.get("status", "all"), account
+
+    @app.get("/api/contacts")
+    def api_contacts():
+        q, country, status, account = contact_filters()
+        paging = {k: int(request.args.get(k) or d) if str(request.args.get(k) or d).isdigit() else d
+                  for k, d in (("limit", 100), ("offset", 0))}
+        return ok(contacts.listing(q, country, status, account, paging["limit"], paging["offset"]))
+
+    @app.get("/api/contacts.csv")
+    def api_contacts_csv():
+        q, country, status, account = contact_filters()
+        text, n = contacts.csv_text(q, country, status, account)
+        db.audit("contacts_export", msg("audit_contacts_export", n=n))
+        return Response(text, mimetype="text/csv", headers={
+            "Content-Disposition": f'attachment; filename="contacts-{datetime.now().strftime("%Y%m%d")}.csv"'})
+
     @app.get("/api/overview")
     def api_overview():
         data = engine.overview()
@@ -280,8 +319,17 @@ def create_app(cfg: Config) -> Flask:
 
     @app.post("/api/accounts")
     def api_account_create():
-        acc = engine.create_account(body().get("label", ""))
+        data = body()
+        acc = engine.create_account(data.get("label", ""), data.get("age") or None, data.get("start"), data.get("maximum"), data.get("followup_cap"), data.get("manual_cap"))
         return ok(engine.public_account(acc))
+
+    @app.post("/api/plan-preview")
+    def api_plan_preview():
+        data = body()
+        try:
+            return ok(engine.plan_preview(int(data.get("age") or 1), data.get("start"), data.get("maximum")))
+        except (TypeError, ValueError):
+            return fail(msg("plan_preview_input"), 400)
 
     @app.get("/api/warmup-template")
     def api_warmup_template():
@@ -464,9 +512,8 @@ def create_app(cfg: Config) -> Flask:
     @app.get("/api/inbox")
     def api_inbox():
         label = request.args.get("label")
-        return ok({"archived": engine.archived_count(), "items": engine.conversations(
+        return ok({"items": engine.conversations(
             request.args.get("unread") == "1", request.args.get("q", ""), request.args.get("leads") == "1",
-            view="archived" if request.args.get("archived") == "1" else "chats",
             label_id=int(label) if label and label.isdigit() else None,
             favourites=request.args.get("favourites") == "1")})
 
@@ -549,10 +596,6 @@ def create_app(cfg: Config) -> Flask:
         return ok(engine.send_poll(phone, str(d.get("question") or ""), d.get("options") if isinstance(d.get("options"), list) else [],
                                    bool(d.get("multiple")), d.get("quote")))
 
-    @app.post("/api/inbox/<path:phone>/call-link")
-    def api_call_link(phone: str):
-        return ok(engine.send_call_link(cfg, phone, str(body().get("kind") or "")))
-
     @app.route("/api/quick-replies", methods=["GET", "POST"])
     def api_quick_replies():
         if request.method == "GET":
@@ -610,6 +653,19 @@ def create_app(cfg: Config) -> Flask:
     @app.post("/api/inbox/read-all")
     def api_mark_all_read():
         return ok({"chats": engine.mark_all_read()})
+
+    @app.post("/api/inbox/<path:phone>/load-older")
+    def api_load_older(phone: str):
+        return ok(engine.load_older(phone))
+
+    @app.get("/api/number-check")
+    def api_number_check():
+        return ok(engine.number_check(request.args.get("from", ""), request.args.get("number", "")))
+
+    @app.post("/api/number-start")
+    def api_number_start():
+        data = body()
+        return ok(engine.start_chat(str(data.get("from") or ""), str(data.get("number") or "")))
 
     @app.get("/api/presence/<path:phone>")
     def api_presence(phone: str):
@@ -705,8 +761,10 @@ def create_app(cfg: Config) -> Flask:
     def api_user_create():
         data = body()
         username = str(data.get("username") or "").strip()
+        if EMAIL_RE.match(username) and len(username) <= 100:
+            username = username.lower()  # emails are not case sensitive
         role = str(data.get("role") or "agent")
-        if not USERNAME_RE.match(username) or username.lower() == "owner":
+        if not (USERNAME_RE.match(username) or (EMAIL_RE.match(username) and len(username) <= 100)) or username.lower() == "owner":
             raise ValueError(msg("user_name_rule"))
         if role not in db.ROLES:
             raise ValueError(msg("user_role_rule"))

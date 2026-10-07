@@ -120,6 +120,58 @@ def limit_plan(plan: list[dict]) -> list[dict]:
     return out
 
 
+# The fastest plan the rules above allow: what a number of a given age may send at most. A plan can
+# stay under it, never above. 20 -> 50 on day 8; from day 15 at most +20 % every 3 days, within the ceilings.
+FASTEST_PLAN = [(1, 20), (8, 50), (15, 60), (18, 72), (21, 86), (24, 100), (31, 120), (34, 144), (37, 150)]
+DEFAULT_GROW_TO = 100   # "grow up to" suggested for every number; 150 is the hard maximum
+
+
+def allowed_today(age: int) -> int:
+    """The most a number of this age (days on WhatsApp for business messages) may send in one day."""
+    cap = FASTEST_PLAN[0][1]
+    for day, limit in FASTEST_PLAN:
+        if age >= day:
+            cap = limit
+    return cap
+
+
+def recommended_start(age: int) -> int:
+    """A safe starting level: about 70 % of what the rules allow at this age (15 for a new number)."""
+    return max(5, 5 * int(0.7 * allowed_today(age) / 5 + 0.5))
+
+
+def build_plan(age: int, start: int, maximum: int) -> list[dict]:
+    """A warm-up plan from "send `start` a day at this age" that grows slowly up to `maximum`.
+
+    Slow means at most +20 % every 3 days (stricter than the rules before day 15), always inside the
+    ceilings. A number that is already `age` days old gets a rule-following history before today.
+    """
+    age = max(1, int(age))
+    maximum = max(1, min(MAX_DAILY_CAP, int(maximum)))
+    start = max(1, min(int(start), maximum, allowed_today(age)))
+    steps: dict[int, int] = {day: min(cap, start) for day, cap in FASTEST_PLAN if day < age}
+    steps[age] = start
+    day, cap = age, start
+    while cap < maximum:
+        day += MIN_RAISE_GAP_DAYS
+        nxt = min(maximum, ceiling(day), max_raise(cap))
+        if nxt <= cap:  # a ceiling holds it back: wait for the day it rises
+            later = [d for d, _ in WARMUP_CEILINGS if d > day]
+            if not later:
+                break
+            day = later[0]
+            nxt = min(maximum, ceiling(day), max_raise(cap))
+            if nxt <= cap:
+                break
+        steps[day] = nxt
+        cap = nxt
+    plan: list[dict] = []
+    for d in sorted(steps):
+        if not plan or steps[d] != plan[-1]["cap"]:
+            plan.append({"from_day": d, "cap": steps[d]})
+    return clean_warmup(plan)
+
+
 def clean_warmup(rows) -> list[dict]:
     """Validate a hand-made warm-up plan: starts at day 1, one row per day, within the rules."""
     try:
@@ -141,12 +193,56 @@ def clean_warmup(rows) -> list[dict]:
     return plan
 
 
+def clean_schedule(rows) -> list[dict]:
+    """A calendar the owner set by hand: from each listed day on, that many messages (and optionally that many
+    follow-ups) until the next listed day. Only the absolute limits are checked; the owner decides the pace."""
+    out = {}
+    try:
+        for r in rows or []:
+            day, cap = int(r["from_day"]), int(r["cap"])
+            fu = r.get("followup")
+            fu = None if fu is None or str(fu).strip() == "" else int(fu)
+            if day < 1 or day > 3650 or not 1 <= cap <= MAX_DAILY_CAP or (fu is not None and not 0 <= fu <= MAX_DAILY_CAP):
+                raise ValueError
+            out[day] = {"from_day": day, "cap": cap, **({"followup": fu} if fu is not None else {})}
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise ValueError(msg("schedule_bad")) from None
+    if not out:
+        raise ValueError(msg("plan_one_step"))
+    plan = [out[d] for d in sorted(out)]
+    if plan[0]["from_day"] != 1:
+        raise ValueError(msg("plan_start_day1"))
+    return plan
+
+
 def account_plan(account: dict) -> list[dict] | None:
     raw = account.get("warmup")
     if not raw:
         return None
     plan = json.loads(raw) if isinstance(raw, str) else raw
     return plan or None
+
+
+def has_limit(account: dict) -> bool:
+    return bool(account.get("manual_cap")) or bool(account_plan(account))
+
+
+def _manual_cap(account: dict, manual: int, today: date, cfg: dict, cold: bool) -> dict:
+    """A daily cap the owner typed in: it stays exactly as set (no warm-up, no automatic growth).
+    Health problems can still only lower it, and each day draws 80-100 % of it."""
+    age = account_age(account.get("linked_at"), account.get("warmup_offset", 0), today)
+    if age is None:
+        return {"cap": 0, "age": None, "plan": None, "next": None, "manual": True, "why": msg("why_not_connected")}
+    cap = math.floor(manual * (0.8 ** max(0, int(account.get("cap_penalty") or 0))))
+    cap = math.floor(cap * float(account.get("cap_factor") or 1.0))
+    spread = seeded(account.get("id", ""), today.isoformat(), "spread").uniform(DAILY_SPREAD, 1.0)
+    cap = max(1, math.floor(cap * spread)) if cap > 0 else 0
+    if account.get("cap_override"):
+        cap = min(cap, int(account["cap_override"]))
+    if cold:
+        cap = math.floor(cap * float(cfg.get("cold_factor", 0.5)))
+    why = msg("why_manual", cap=manual) + (msg("why_today", cap=cap) if cap < manual else "")
+    return {"cap": cap, "age": age, "plan": None, "planned": manual, "held": False, "next": None, "manual": True, "why": why}
 
 
 def daily_cap(account: dict, today: date, cfg: dict, cold: bool = False) -> dict:
@@ -159,11 +255,16 @@ def daily_cap(account: dict, today: date, cfg: dict, cold: bool = False) -> dict
     lower it further: health penalty steps, the stuck-delivery factor, a manual
     override, and cold lists.
     """
+    manual = account.get("manual_cap")
+    if manual:
+        return _manual_cap(account, int(manual), today, cfg, cold)
     plan = account_plan(account)
     if not plan:
         return {"cap": 0, "age": None, "plan": None, "next": None,
                 "why": msg("why_no_plan")}
-    plan = limit_plan(plan)
+    custom = bool(account.get("warmup_custom"))
+    if not custom:
+        plan = limit_plan(plan)
     age = account_age(account.get("linked_at"), account.get("warmup_offset", 0), today)
     if age is None:
         return {"cap": 0, "age": None, "plan": plan, "next": None, "why": msg("why_not_connected")}
@@ -176,7 +277,9 @@ def daily_cap(account: dict, today: date, cfg: dict, cold: bool = False) -> dict
         if held_level < level:
             level, held = held_level, True
     rows = sorted(plan, key=lambda r: r["from_day"])
-    cap = int(rows[max(0, level - max(0, int(account.get("cap_penalty") or 0)))]["cap"])
+    row = rows[max(0, level - max(0, int(account.get("cap_penalty") or 0)))]
+    cap = int(row["cap"])
+    followup = int(row["followup"]) if custom and row.get("followup") is not None else None
     cap = math.floor(cap * float(account.get("cap_factor") or 1.0))
     spread = seeded(account.get("id", ""), today.isoformat(), "spread").uniform(DAILY_SPREAD, 1.0)
     cap = max(1, math.floor(cap * spread)) if cap > 0 else 0
@@ -189,7 +292,7 @@ def daily_cap(account: dict, today: date, cfg: dict, cold: bool = False) -> dict
     if held:
         why += msg("why_kept", cap=rows[level]["cap"])
     why += msg("why_today", cap=cap) if cap < planned else ""
-    return {"cap": cap, "age": age, "plan": plan, "planned": planned, "held": held,
+    return {"cap": cap, "age": age, "plan": plan, "planned": planned, "held": held, "custom": custom, "followup": followup,
             "next": upcoming[0] if upcoming else None, "why": why}
 
 

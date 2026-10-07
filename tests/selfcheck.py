@@ -25,6 +25,7 @@ import risk  # noqa: E402
 import service  # noqa: E402
 import zones  # noqa: E402
 from config import Config  # noqa: E402
+from texts import msg as texts_msg  # noqa: E402
 
 # Wed 2026-10-07 18:00 UTC = 14:00 New York / Toronto (US + CA windows open),
 # 19:00 London (UK closed), 05:00 Thu Sydney (AU closed).
@@ -90,6 +91,20 @@ def check_rules() -> None:
     assert engine.lead_phone("(202) 555-0101", "")[0] is None
     assert engine.lead_phone("+12025550101", "UK")[0] is None
     assert engine.country_code("", "+14165550101") == "CA"
+    # NL, IE, DK, SE, BE, FI, SG: national formats, names and codes, a mismatch, a blank country
+    for raw, country, expected in (
+            ("06 12345678", "Netherlands", "+31612345678"), ("087 123 4567", "Ireland", "+353871234567"),
+            ("12 34 56 78", "Denmark", "+4512345678"), ("45 12 34 56", "DK", "+4545123456"),   # starts with 45, still local
+            ("070-123 45 67", "Sweden", "+46701234567"), ("0470 12 34 56", "BE", "+32470123456"),
+            ("040 1234567", "Finland", "+358401234567"), ("9123 4567", "Singapore", "+6591234567"),
+            ("65 12 34 56", "SG", "+6565123456"), ("+31612345678", "NLD", "+31612345678"),
+            ("+65 9123 4567", "sg", "+6591234567"), ("+358401234567", "FIN", "+358401234567")):
+        got = engine.lead_phone(raw, country)
+        assert got[0] == expected, (raw, country, got)
+    assert engine.lead_phone("+31612345678", "Ireland")[0] is None            # country and number disagree
+    assert engine.lead_phone("+31612345678", "")[1] == "NL" and engine.lead_phone("+6591234567", "")[1] == "SG"
+    assert engine.country_code("", "+353871234567") == "IE" and engine.country_code("", "+187655501") == ""
+    assert all(c in db.DEFAULT_WINDOWS for c in db.COUNTRIES) and set(db.default_limits()) == set(db.COUNTRIES)
 
     text, missing = risk.render("Hi {{name}} in {{city}}", {"business_name": "Bob"})
     assert text == "Hi Bob in" and missing == ["city"]
@@ -831,6 +846,14 @@ def check_team(tmp: Path) -> None:
                      headers=H).status_code == 200
     ann_id = next(u["id"] for u in db.list_users() if u["username"] == "ann")
     boss_id = next(u["id"] for u in db.list_users() if u["username"] == "boss")
+    # a login by email: stored in lower case, any case logs in, a bad address or a taken one is refused, an admin manages everything
+    assert boss.post("/api/users", json={"username": "not an email@x", "password": "x" * 12, "role": "agent"}, headers=H).status_code == 400
+    assert boss.post("/api/users", json={"username": "Sam.Lee@Example.com", "password": "sam-password-1", "role": "admin"}, headers=H).status_code == 200
+    assert any(u["username"] == "sam.lee@example.com" for u in db.list_users())
+    assert boss.post("/api/users", json={"username": "SAM.LEE@example.com", "password": "other-password-1", "role": "agent"}, headers=H).status_code == 400
+    sam = app.test_client()
+    assert sam.post("/login", json={"username": "SAM.lee@example.com", "password": "sam-password-1"}).status_code == 200
+    assert sam.get("/api/me").get_json()["role"] == "admin" and sam.get("/api/settings").status_code == 200
     ann = app.test_client()
     assert ann.post("/login", json={"username": "ann", "password": "ann-password-1"}).status_code == 200
     assert ann.get("/api/me").get_json()["role"] == "agent"
@@ -965,6 +988,37 @@ def check_reply_same_number(tmp: Path) -> None:
     assert used[-1][:2] == (s2["id"], "+12025559901") and len(used) == 2
 
 
+def check_start_chat(tmp: Path) -> None:
+    """A number seen in a chat: checked on WhatsApp, then a chat starts from the same number as the chat it was seen in."""
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    db.utcnow = lambda: ISO
+    used, asked = [], []
+    gateway.send = lambda aid, phone, text, typing_ms=None, priority=False, quote=None: used.append((aid, phone)) or {"wa_id": f"S{len(used)}", "at": ISO}
+    gateway.exists = lambda aid, phone: asked.append((aid, phone)) or {"exists": phone != "+8801700000000"}
+    acc = engine.create_account("SIM 1")
+    events.process([{"type": "connection", "account": acc["id"], "state": "connected", "phone": "+15550000101"}])
+    events.process([{"type": "message", "account": acc["id"], "phone": "+8801985453254", "text": "01711223344", "wa_id": "s1"}])
+    found = engine.number_check("+8801985453254", "01711223344")  # national format: same country code as the chat
+    assert found == {"phone": "+8801711223344", "exists": True, "chat": False}, found
+    assert asked == [(acc["id"], "+8801711223344")]
+    try:
+        engine.start_chat("+8801985453254", "01700000000")
+        raise AssertionError("started a chat with a number that is not on WhatsApp")
+    except ValueError:
+        pass
+    try:
+        engine.reply(cfg, "+8801711223344", "hi")
+        raise AssertionError("replied before a chat was started")
+    except ValueError:
+        pass
+    assert engine.start_chat("+8801985453254", "01711223344") == {"phone": "+8801711223344"}
+    assert engine.number_check("+8801985453254", "+8801711223344")["chat"] is True
+    engine.reply(cfg, "+8801711223344", "hello")
+    assert used == [(acc["id"], "+8801711223344")], used  # from the number that owns the source chat
+    assert "+8801711223344" in [c["phone"] for c in engine.conversations()]
+
+
 def check_media(tmp: Path) -> None:
     """Photos / documents from the Inbox follow the same locked number rule; files are served safely."""
     import io
@@ -1063,7 +1117,6 @@ def check_inbox_basics(tmp: Path) -> None:
     assert msgs[1]["quote_wa_id"] == "OUT1" and msgs[1]["quote_text"] == "Is it still free?"
     assert "\U0001F4F7 Photo" in forwarded[0]
     assert engine.thread(phone)["name"] == "Jane"
-    assert engine.thread(phone)["account_phone"] == "+15550000401"  # shown in the call window
     # Calls: a line in the chat, an alert, then the outcome.
     forwarded.clear()
     events.process([{"type": "call", "account": aid, "phone": phone, "call_id": "C1", "status": "offer", "video": False}])
@@ -1241,7 +1294,7 @@ def check_message_actions(tmp: Path) -> None:
 
 
 def check_chat_list(tmp: Path) -> None:
-    """Pin, mute, archive, favourites, lists, mark unread, clear/delete chat, contact info, block."""
+    """Pin, mute, favourites, lists, mark unread, clear/delete chat, contact info, block."""
     cfg = make_cfg(tmp)
     engine.setup(cfg)
     db.utcnow = lambda: ISO
@@ -1259,12 +1312,13 @@ def check_chat_list(tmp: Path) -> None:
     engine.chat_action(A, "pin")
     assert phones() == [A, C, B]  # pinned chats first
     engine.chat_action(A, "unpin")
-    # Archive: out of the main list, in the archive, and a new message brings it back.
-    engine.chat_action(B, "archive")
-    assert B not in phones() and phones(view="archived") == [B]
-    assert B in phones(search="Name1")  # a search also looks in the archive
-    events.process([{"type": "message", "account": aid, "phone": B, "text": "back again", "wa_id": "L9"}])
-    assert B in phones() and phones(view="archived") == []
+    # There is no archive any more: the action is refused and every chat stays in the list.
+    try:
+        engine.chat_action(B, "archive")
+        raise AssertionError("archive action still exists")
+    except ValueError:
+        pass
+    assert B in phones()
     # Favourites, unread, mark unread.
     engine.chat_action(C, "favourite")
     assert phones(favourites=True) == [C]
@@ -1354,7 +1408,6 @@ def check_extras(tmp: Path) -> None:
     gateway.send_place = lambda aid, ph, lat, lng, name, address, quote=None: log.append(("place", aid, ph, lat, lng, name, address)) or {"wa_id": f"T{len(log)}"}
     gateway.send_contact = lambda aid, ph, name, number, quote=None: log.append(("contact", aid, ph, name, number)) or {"wa_id": f"T{len(log)}"}
     gateway.send_poll = lambda aid, ph, q, opts, multi, quote=None: log.append(("poll", aid, ph, q, opts, multi)) or {"wa_id": f"T{len(log)}"}
-    gateway.call_link = lambda aid, kind: log.append(("link", aid, kind)) or {"url": f"https://call.whatsapp.com/{kind}/tok"}
     gateway.send_media = lambda aid, ph, file, kind, mime, name, caption="", quote=None, view_once=False: log.append(("media", aid, ph, kind, view_once, caption)) or {"wa_id": f"T{len(log)}"}
     s1, s2 = engine.create_account("SIM 1"), engine.create_account("SIM 2")
     for acc, ph in ((s1, "+15550000701"), (s2, "+15550000702")):
@@ -1386,13 +1439,6 @@ def check_extras(tmp: Path) -> None:
     assert texts()[-1] == "\U0001F4CA Lunch?\n\u2022 Pizza\n\u2022 Rice\n\u2022 pizza"
     try:
         engine.send_poll(P, "One?", ["only"]); raise AssertionError("one-answer poll accepted")
-    except ValueError:
-        pass
-    # A call link is sent as a normal reply from the owning number.
-    engine.send_call_link(cfg, P, "video")
-    assert log[-2] == ("link", s2["id"], "video") and log[-1] == ("send", s2["id"], P, "\U0001F3A5 Join me on a WhatsApp video call: https://call.whatsapp.com/video/tok")
-    try:
-        engine.send_call_link(cfg, P, "fax"); raise AssertionError("bad call type accepted")
     except ValueError:
         pass
     # A sticker and a view-once photo, through the API.
@@ -1428,8 +1474,403 @@ def check_extras(tmp: Path) -> None:
     assert client.get("/api/quick-replies").get_json()["items"] == []
 
 
+def check_chat_read_elsewhere(tmp: Path) -> None:
+    """Read on another device (phone/web) clears the dashboard's unread count for that chat only."""
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    db.utcnow = lambda: ISO
+    acc = engine.create_account("SIM 1")
+    events.process([{"type": "connection", "account": acc["id"], "state": "connected", "phone": "+15550000101"}])
+    events.process([
+        {"type": "message", "account": acc["id"], "phone": "+12025559901", "text": "a", "wa_id": "u1"},
+        {"type": "message", "account": acc["id"], "phone": "+12025559902", "text": "b", "wa_id": "u2"},
+    ])
+    events.process([{"type": "chat_read", "account": acc["id"], "phone": "+12025559901"}])
+    unread = {c["phone"]: c["unread"] for c in engine.conversations()}
+    assert unread["+12025559901"] == 0 and unread["+12025559902"] == 1, unread
+    # Read on the phone up to message u3: only u4 (came later) stays unread, and no receipt is sent again.
+    events.process([
+        {"type": "message", "account": acc["id"], "phone": "+12025559902", "text": "c", "wa_id": "u3", "at": (NOW + timedelta(minutes=1)).isoformat(timespec="seconds")},
+        {"type": "message", "account": acc["id"], "phone": "+12025559902", "text": "d", "wa_id": "u4", "at": (NOW + timedelta(minutes=5)).isoformat(timespec="seconds")},
+    ])
+    events.process([{"type": "read_self", "account": acc["id"], "wa_id": "u3"}])
+    unread = {c["phone"]: c["unread"] for c in engine.conversations()}
+    assert unread["+12025559902"] == 1, unread
+    conn = db.connect()
+    try:
+        ok_ids = {r[0] for r in conn.execute("SELECT wa_id FROM messages WHERE receipt_ok=1")}
+    finally:
+        conn.close()
+    assert "u3" in ok_ids and "u4" not in ok_ids, ok_ids
+    # Not readable yet: a "waiting" line, counted unread once; the real message replaces it.
+    events.process([{"type": "message_waiting", "account": acc["id"], "phone": "+12025559903", "wa_id": "w1", "at": ISO}])
+    events.process([{"type": "message_waiting", "account": acc["id"], "phone": "+12025559903", "wa_id": "w1", "at": ISO}])
+    assert {c["phone"]: c["unread"] for c in engine.conversations()}["+12025559903"] == 1
+    events.process([{"type": "message", "account": acc["id"], "phone": "+12025559903", "text": "real one", "wa_id": "w1", "at": ISO}])
+    conn = db.connect()
+    try:
+        rows = [tuple(r) for r in conn.execute("SELECT kind, text FROM messages WHERE wa_id='w1'")]
+    finally:
+        conn.close()
+    assert rows == [("incoming", "real one")], rows
+    assert {c["phone"]: c["unread"] for c in engine.conversations()}["+12025559903"] == 1
+    # Ticks: when a later message is read, the earlier ones in that chat show read too (not the failed one).
+    t = lambda m: (NOW + timedelta(minutes=m)).isoformat(timespec="seconds")
+    for i, m in enumerate((1, 2, 3)):
+        events.process([{"type": "outgoing_manual", "account": acc["id"], "phone": "+12025559904", "text": f"o{i}", "wa_id": f"o{i}", "at": t(m)}])
+    conn = db.connect()
+    try:
+        conn.execute("UPDATE messages SET status='error' WHERE wa_id='o0'")
+    finally:
+        conn.close()
+    events.process([{"type": "receipt", "account": acc["id"], "wa_id": "o2", "status": "read"}])
+    conn = db.connect()
+    try:
+        ticks = dict(conn.execute("SELECT wa_id, status FROM messages WHERE wa_id IN ('o0','o1','o2')").fetchall())
+    finally:
+        conn.close()
+    assert ticks == {"o0": "error", "o1": "read", "o2": "read"}, ticks
+    # Preview line: a photo you sent from the phone after their text shows as the photo, not their old text.
+    events.process([{"type": "message", "account": acc["id"], "phone": "+12025559905", "text": "Eta nao", "wa_id": "pv1", "at": t(10)}])
+    events.process([{"type": "outgoing_manual", "account": acc["id"], "phone": "+12025559905", "text": "", "wa_id": "pv2",
+                     "at": t(11), "media": "x.jpg", "media_type": "image"}])
+    chat = next(c for c in engine.conversations() if c["phone"] == "+12025559905")
+    assert chat["last_text"] == texts_msg("media_image") and chat["last_dir"] == "out", chat
+
+
+def check_load_older(tmp: Path) -> None:
+    """Load older messages: asked through the owner number; the answer is saved quietly."""
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    db.utcnow = lambda: ISO
+    asked = []
+    gateway.load_older = lambda aid, phone, jid, oldest, count=50: asked.append((aid, phone, oldest, count)) or {"ok": True}
+    acc = engine.create_account("SIM 1")
+    other = engine.create_account("SIM 2")
+    for a, ph in ((acc, "+15550000101"), (other, "+15550000102")):
+        events.process([{"type": "connection", "account": a["id"], "state": "connected", "phone": ph}])
+    P = "+12025559911"
+    t = lambda m: (NOW + timedelta(minutes=m)).isoformat(timespec="seconds")
+    events.process([{"type": "message", "account": acc["id"], "phone": P, "text": "first we have", "wa_id": "lo1", "at": t(10)},
+                    {"type": "message", "account": other["id"], "phone": P, "text": "later", "wa_id": "lo2", "at": t(20)}])
+    engine.load_older(P)
+    assert asked == [(acc["id"], P, {"id": "lo1", "from_me": False, "ts": int((NOW + timedelta(minutes=10)).timestamp())}, 50)], asked
+    try:
+        engine.load_older(P)
+        raise AssertionError("asked twice in a row")
+    except ValueError as exc:
+        assert "wait" in str(exc)
+    # the answer: quiet import into the existing chat only
+    unread_before = {c["phone"]: c["unread"] for c in engine.conversations()}[P]
+    old = {"type": "history_message", "account": acc["id"], "phone": P, "from_me": False}
+    events.process([{**old, "wa_id": "h1", "text": "older in", "at": t(1)},
+                    {**old, "wa_id": "h2", "text": "older out", "at": t(2), "from_me": True},
+                    {**old, "wa_id": "h3", "text": "", "at": t(3), "media_type": "image"},
+                    {**old, "wa_id": "h1", "text": "same again", "at": t(1)},                       # duplicate
+                    {**old, "wa_id": "h9", "text": "stranger", "at": t(1), "phone": "+12025559999"}])  # no chat: ignored
+    conn = db.connect()
+    try:
+        rows = [tuple(r) for r in conn.execute("SELECT wa_id, direction, text, receipt_ok FROM messages WHERE wa_id LIKE 'h%' ORDER BY at")]
+        stranger = conn.execute("SELECT 1 FROM conversations WHERE phone='+12025559999'").fetchone()
+        owner = conn.execute("SELECT account_id FROM conversations WHERE phone=?", (P,)).fetchone()[0]
+    finally:
+        conn.close()
+    assert rows == [("h1", "in", "older in", 1), ("h2", "out", "older out", 1), ("h3", "in", texts_msg("media_image"), 1)], rows
+    assert stranger is None and owner == acc["id"]
+    assert {c["phone"]: c["unread"] for c in engine.conversations()}[P] == unread_before  # nothing became unread
+
+
+def check_dashboard(tmp: Path) -> None:
+    """Dashboard numbers: countries from the number, reply rate, funnel, previous period, number filter, API."""
+    import countries
+    import stats
+    from ui import create_app
+    assert [countries.country_of(p) for p in ("+8801792911253", "+14165550101", "+12125550101", "+447700900123", "+18765550101", "+77011234567", "+999")] \
+        == ["BD", "CA", "US", "UK", "JM", "KZ", "??"]
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    db.utcnow = lambda: ISO
+    a1, a2 = engine.create_account("SIM 1"), engine.create_account("SIM 2")
+    for a, ph in ((a1, "+15550000101"), (a2, "+15550000102")):
+        events.process([{"type": "connection", "account": a["id"], "state": "connected", "phone": ph}])
+    cid = db.create_campaign("Dash test")
+    ago = lambda **kw: NOW - timedelta(**kw)
+    iso = lambda d: d.isoformat(timespec="seconds")
+    conn = db.connect()
+    try:
+        for phone, ctry, sent, delivery in (("+12025550101", "US", ago(days=10), "read"), ("+12025550102", "US", ago(days=9), "delivered"),
+                                            ("+447700900101", "UK", ago(days=8), "read"), ("+14165550101", "CA", ago(days=3), "server_ack")):
+            conn.execute("INSERT INTO leads (campaign_id, phone, country, warm, data) VALUES (?, ?, ?, 0, '{}')", (cid, phone, ctry))
+            lead_id = conn.execute("SELECT id FROM leads WHERE phone=?", (phone,)).fetchone()[0]
+            conn.execute("INSERT INTO sends (campaign_id, lead_id, phone, account_id, step, variant, country, day, state, wa_id, delivery, created_at, sent_at) "
+                         "VALUES (?, ?, ?, ?, 0, 0, ?, ?, 'sent', ?, ?, ?, ?)",
+                         (cid, lead_id, phone, a1["id"], ctry, sent.date().isoformat(), "S" + phone[-4:], delivery, iso(sent), iso(sent)))
+    finally:
+        conn.close()
+    msg_in = lambda a, phone, text, wa, when: events.process([{"type": "message", "account": a["id"], "phone": phone, "text": text,
+                                                                 "wa_id": wa, "at": iso(when)}])
+    msg_in(a1, "+12025550101", "yes", "d1", ago(days=10) + timedelta(hours=1))
+    msg_in(a1, "+447700900101", "how much", "d2", ago(days=8) + timedelta(hours=2))
+    msg_in(a1, "+14165550101", "STOP", "d3", ago(days=2))
+    msg_in(a1, "+8801711000001", "hello", "d4", ago(days=1))
+    events.process([{"type": "outgoing_manual", "account": a1["id"], "phone": "+8801711000001", "text": "hi", "wa_id": "o1",
+                     "at": iso(ago(days=1) + timedelta(minutes=10))}])
+    msg_in(a1, "+8801711000001", "again", "d5", ago(days=1) + timedelta(minutes=20))
+    msg_in(a2, "+919876500001", "namaste", "d6", ago(days=1))
+
+    everyone = stats.dashboard("all", now=NOW)
+    k = everyone["kpi"]
+    assert (k["people"], k["inbound"], k["sent"], k["contacted"], k["replied_of_contacted"], k["reply_rate"], k["optouts"]) == (5, 6, 4, 4, 3, 75.0, 1), k
+    assert k["our_reply_minutes"] == 10.0 and k["waiting"] == 4, k          # BD answered after 10 min but wrote again; US, UK, IN wait; CA said stop
+    assert [(c["country"], c["people"], c["contacted"]) for c in everyone["countries"]] == \
+        [("BD", 1, 0), ("CA", 1, 1), ("IN", 1, 0), ("UK", 1, 1), ("US", 1, 2)] or \
+        {c["country"] for c in everyone["countries"]} == {"US", "UK", "CA", "BD", "IN"}
+    us = next(c for c in everyone["countries"] if c["country"] == "US")
+    assert (us["contacted"], us["replied_of_contacted"], us["reply_rate"]) == (2, 1, 50.0), us
+    assert everyone["funnel"] == {"contacted": 4, "delivered": 3, "read": 2, "replied": 3}, everyone["funnel"]
+    assert sum(p["people"] for p in everyone["series"]) == 5 and sum(p["inbound"] for p in everyone["series"]) == 6
+    assert sum(p["sent"] for p in everyone["series"]) == 4 and sum(map(sum, everyone["heat"])) == 6
+    assert everyone["bucket"] == "day" and everyone["prev"] is None
+    # previous period: last 7 days vs the 7 days before
+    week = stats.dashboard("7", now=NOW)
+    assert (week["kpi"]["people"], week["kpi"]["sent"]) == (3, 1) and (week["prev"]["people"], week["prev"]["sent"]) == (2, 3), (week["kpi"], week["prev"])
+    # one number only
+    mine = stats.dashboard("all", a1["id"], now=NOW)
+    assert mine["kpi"]["people"] == 4 and "IN" not in {c["country"] for c in mine["countries"]}
+    assert {a["id"] for a in everyone["accounts"]} == {a1["id"], a2["id"]}
+    # a long history is drawn by week
+    msg_in(a1, "+33612000001", "bonjour", "d7", ago(days=200))
+    long = stats.dashboard("all", now=NOW)
+    assert long["bucket"] == "week" and all(datetime.fromisoformat(p["day"]).weekday() == 0 for p in long["series"]), long["series"][:2]
+    assert sum(p["people"] for p in long["series"]) == 6
+    # nothing at all
+    assert stats.dashboard("30", now=NOW - timedelta(days=500))["kpi"]["people"] == 0
+    # API
+    client = create_app(cfg).test_client()
+    ok_res = client.get("/api/stats?range=30")
+    assert ok_res.status_code == 200 and "kpi" in ok_res.get_json()
+    assert client.get("/api/stats?range=5").status_code == 400
+    assert client.get("/api/stats?account=nope").status_code == 404
+
+
+def check_contacts(tmp: Path) -> None:
+    """Contacts: country and status of everyone you talked to, filters, CSV (spreadsheet-safe, logged)."""
+    import contacts
+    from ui import create_app
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    db.utcnow = lambda: ISO
+    a = engine.create_account("SIM 1")
+    events.process([{"type": "connection", "account": a["id"], "state": "connected", "phone": "+15550000101"}])
+    t = lambda m: (NOW + timedelta(minutes=m)).isoformat(timespec="seconds")
+    cid = db.create_campaign("Contacts test")
+    conn = db.connect()
+    try:
+        conn.execute("INSERT INTO leads (campaign_id, phone, country, warm, data) VALUES (?, '+12025550101', 'US', 0, ?)", (cid, '{"name": "=Evil Plumbing"}'))
+    finally:
+        conn.close()
+    events.process([
+        {"type": "message", "account": a["id"], "phone": "+12025550101", "text": "price?", "wa_id": "c1", "at": t(1)},                     # lead, waiting for you
+        {"type": "message", "account": a["id"], "phone": "+8801711000001", "text": "hello", "wa_id": "c2", "at": t(2), "name": "Rahim"},  # BD, we answer below
+        {"type": "message", "account": a["id"], "phone": "+447700900101", "text": "STOP", "wa_id": "c3", "at": t(3)},                      # UK, opted out
+        {"type": "outgoing_manual", "account": a["id"], "phone": "+8801711000001", "text": "hi", "wa_id": "c4", "at": t(5)},
+        {"type": "outgoing_manual", "account": a["id"], "phone": "+14165550101", "text": "hello", "wa_id": "c5", "at": t(6)},              # CA, no reply yet
+    ])
+    all_ = contacts.listing()
+    by = {c["phone"]: c for c in all_["items"]}
+    assert {p: c["status"] for p, c in by.items()} == {"+12025550101": "waiting", "+8801711000001": "replied", "+447700900101": "optout",
+                                                        "+14165550101": "quiet"}, by
+    assert (by["+12025550101"]["country"], by["+12025550101"]["campaign"], by["+8801711000001"]["country"], by["+14165550101"]["country"]) \
+        == ("US", "Contacts test", "BD", "CA")
+    assert all_["total"] == 4 and all_["statuses"] == {"all": 4, "waiting": 1, "replied": 1, "quiet": 1, "optout": 1}
+    assert [c["items"][0]["phone"] for c in (contacts.listing(country="BD"),)] == ["+8801711000001"]
+    assert contacts.listing(status="waiting")["total"] == 1 and contacts.listing(q="rahim")["total"] == 1
+    assert contacts.listing(country="BD")["countries"][0]["country"] == "BD" and {c["country"] for c in contacts.listing(status="all")["countries"]} == {"US", "BD", "UK", "CA"}
+    assert len(contacts.listing(limit=2)["items"]) == 2 and contacts.listing(limit=2, offset=3)["items"][0]["phone"]
+    # a stale "their last message" time (a re-timed message) must not make an answered chat look waiting
+    import stats
+    conn = db.connect()
+    try:
+        conn.execute("UPDATE conversations SET last_in_at=? WHERE phone='+8801711000001'", (t(30),))
+    finally:
+        conn.close()
+    assert {c["phone"]: c["status"] for c in contacts.listing()["items"]}["+8801711000001"] == "replied"
+    assert "+8801711000001" not in [w["phone"] for w in stats.dashboard("all")["waiting"]]
+    assert "+12025550101" in [w["phone"] for w in stats.dashboard("all")["waiting"]]
+    text, n = contacts.csv_text(status="waiting")
+    assert n == 1 and text.splitlines()[0].startswith("phone,name,country,status") and "'=Evil Plumbing" in text  # formula-safe cell
+    client = create_app(cfg).test_client()
+    assert client.get("/api/contacts?country=BD").get_json()["total"] == 1
+    res = client.get("/api/contacts.csv?status=replied")
+    assert res.status_code == 200 and res.mimetype == "text/csv" and "attachment" in res.headers["Content-Disposition"]
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM audit WHERE action='contacts_export'").fetchone()[0] == 1  # the download is logged
+    finally:
+        conn.close()
+    assert client.get("/api/contacts?country=<script>").status_code == 400
+    assert client.get("/api/contacts?account=nope").status_code == 404
+
+
+def check_ticks_catch_up(tmp: Path) -> None:
+    """One grey tick that should not be: a reply means delivered, your own chat is read, the phone's ticks win."""
+    import time as _time
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    db.utcnow = lambda: "2026-01-01T00:00:00+00:00"
+    acc = engine.create_account("SIM 1")
+    events.process([{"type": "connection", "account": acc["id"], "state": "connected", "phone": "+15550000101"}])
+    old = lambda m: f"2026-01-01T00:{m:02d}:00+00:00"
+    P = "+12025559920"
+    out = lambda wa, m, phone=P: {"type": "outgoing_manual", "account": acc["id"], "phone": phone, "text": wa, "wa_id": wa, "at": old(m)}
+    events.process([out("t1", 1), out("t2", 2), {"type": "message", "account": acc["id"], "phone": P, "text": "hi", "wa_id": "t3", "at": old(3)},
+                    out("t4", 4), out("self1", 5, "+15550000101")])
+    ticks = lambda: dict(db.connect().execute("SELECT wa_id, status FROM messages WHERE direction='out'").fetchall())
+    assert ticks() == {"t1": "delivered", "t2": "delivered", "t4": "server_ack", "self1": "read"}, ticks()
+    # the phone's own tick from a history answer: existing message upgraded, a new one saved with it
+    events.process([{"type": "history_message", "account": acc["id"], "phone": P, "wa_id": "t4", "from_me": True, "text": "t4",
+                     "at": old(4), "status": "read"},
+                    {"type": "history_message", "account": acc["id"], "phone": P, "wa_id": "t0", "from_me": True, "text": "older",
+                     "at": old(0), "status": "delivered"}])
+    assert ticks()["t4"] == "read" and ticks()["t0"] == "read" and ticks()["t1"] == "read", ticks()  # earlier than a read one = read
+    # opening a chat with a stuck tick asks the phone once (then waits)
+    asked = []
+    gateway.load_older = lambda aid, phone, jid, oldest, count=50: asked.append((aid, phone, oldest["id"])) or {"ok": True}
+    gateway.read = lambda *a, **k: {"ok": True, "synced": True}
+    events.process([out("t5", 6)])
+    engine.thread(P, seen=True)
+    engine.thread(P, seen=True)
+    _time.sleep(0.3)
+    assert asked == [(acc["id"], P, "t5")], asked
+
+
+def check_new_countries(tmp: Path) -> None:
+    """Leads from the new countries import and get a send window; older databases gain the windows, keep their own."""
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    # an older database: windows saved for the first four countries only, one of them changed by hand
+    conn = db.connect()
+    try:
+        old = {c: w for c, w in db.DEFAULT_WINDOWS.items() if c in ("US", "CA", "UK", "AU")}
+        old["UK"] = {"start": "09:00", "end": "10:00", "tz": "Europe/London"}
+        conn.execute("UPDATE settings SET value=? WHERE key='country_windows'", (json.dumps(old),))
+    finally:
+        conn.close()
+    db.init(cfg.db_file)
+    win = db.get_json("country_windows")
+    assert set(win) == set(db.COUNTRIES) and win["UK"]["start"] == "09:00" and win["SG"]["tz"] == "Asia/Singapore", win
+    cid = db.create_campaign("Nordics")
+    path = tmp / "n.csv"
+    path.write_text("phone,country,name\n06 12345678,Netherlands,Jan\n087 123 4567,IE,Aoife\n12 34 56 78,Denmark,Mads\n"
+                    "070 123 45 67,SE,Sven\n0470 12 34 56,Belgium,Luc\n040 1234567,Finland,Aino\n9123 4567,SG,Wei\n"
+                    "+31612345679,,Piet\n123,Germany,X\n", encoding="utf-8")
+    result = engine.import_csv(cid, path)
+    assert result["added"] == 8 and result["invalid_phone"] == 1, result
+    assert result["by_country"] == {"NL": 2, "IE": 1, "DK": 1, "SE": 1, "BE": 1, "FI": 1, "SG": 1}, result["by_country"]
+    assert {c: v["new"] for c, v in db.get_campaign(cid)["limits"].items()}.keys() >= {"NL", "SG"}
+
+
+def check_readd_number(tmp: Path) -> None:
+    """A removed number added again takes its chats and plan back; another removed number is left alone."""
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    db.utcnow = lambda: ISO
+    P, OTHER = "+8801792911253", "+8801792911999"
+    first, other = engine.create_account("Old"), engine.create_account("Other")
+    for acc, ph in ((first, P), (other, OTHER)):
+        events.process([{"type": "connection", "account": acc["id"], "state": "connected", "phone": ph}])
+    engine.update_account_settings(first["id"], {"warmup": PLAN})
+    events.process([{"type": "message", "account": first["id"], "phone": "+12025559931", "text": "hi", "wa_id": "ra1", "at": ISO}])
+    for acc in (first, other):
+        engine.set_account_mode(acc["id"], "retired")
+    view = {a["id"]: a for a in engine.accounts_view()}
+    assert view[first["id"]]["country"] == "BD" and view[first["id"]]["country_name"] == "Bangladesh"
+    plan_before = db.get_account(first["id"])["warmup"]
+    assert plan_before
+    again = engine.create_account("Again")
+    events.process([{"type": "connection", "account": again["id"], "state": "connected", "phone": P}])
+    ids = {a["id"] for a in db.list_accounts(include_retired=True)}
+    assert first["id"] not in ids and other["id"] in ids and again["id"] in ids, ids          # only the same number returns
+    chat = db.connect().execute("SELECT account_id FROM conversations WHERE phone='+12025559931'").fetchone()[0]
+    assert chat == again["id"], chat                                                          # the chat is still answered from that number
+    assert db.get_account(again["id"])["warmup"] == plan_before                               # its warm-up plan comes back too
+    assert [a["id"] for a in engine.accounts_view() if a["mode"] != "retired"] == [again["id"]]
+    assert db.connect().execute("SELECT COUNT(*) FROM audit WHERE action='account_returned'").fetchone()[0] == 1
+
+
+def check_daily_limit(tmp: Path) -> None:
+    """The daily limit of a number: a plan built from "start at X a day, grow up to Y" always follows the rules."""
+    from ui import create_app
+    assert [risk.allowed_today(a) for a in (1, 7, 8, 14, 15, 17, 24, 30, 31, 40)] == [20, 20, 50, 50, 60, 60, 100, 100, 120, 150]
+    assert [risk.recommended_start(a) for a in (1, 22, 61)] == [15, 60, 105]
+    for age in (1, 3, 7, 8, 14, 15, 20, 22, 31, 40, 61, 120):
+        for start in (1, 5, 15, 20, 50, 100, 150):
+            for maximum in (1, 20, 50, 100, 150):
+                plan = risk.build_plan(age, start, maximum)
+                assert risk.warmup_problems(plan) == [] and plan[0]["from_day"] == 1, (age, start, maximum, plan)
+                clamped = max(1, min(start, maximum, risk.allowed_today(age)))
+                assert risk.warmup_cap(age, plan) == clamped, (age, start, maximum, plan)          # today = what was asked, within the rules
+                assert [r["cap"] for r in plan] == sorted(r["cap"] for r in plan)                    # it only grows
+                assert plan[-1]["cap"] == max(clamped, min(maximum, 150)), (age, start, maximum, plan)  # and reaches the top
+    # a brand-new number starting at 15 grows slowly: never more than +20 % in 3 days, never above the ceilings
+    slow = risk.build_plan(1, 15, 100)
+    assert slow[0] == {"from_day": 1, "cap": 15} and all(r["cap"] <= risk.ceiling(r["from_day"]) for r in slow)
+    assert all(b["cap"] <= risk.max_raise(a["cap"]) and b["from_day"] - a["from_day"] >= 3 for a, b in zip(slow, slow[1:])), slow
+    # the preview and the Add dialog
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    db.utcnow = lambda: ISO
+    client = create_app(cfg).test_client()
+    H = {"X-Requested-With": "wa"}
+    res = client.post("/api/plan-preview", json={"age": 1, "start": 50, "maximum": 100}, headers=H).get_json()
+    assert res["start"] == 20 and res["allowed_now"] == 20 and res["recommended"] == 15 and res["maximum"] == 100, res  # 50 is clamped to today's 20
+    assert client.post("/api/plan-preview", json={"age": "x"}, headers=H).status_code == 400
+    bare = engine.create_account("Bare")
+    assert not bare["warmup"] and bare["warmup_offset"] == 0                                   # no age given: sends nothing until set
+    weeks = client.post("/api/accounts", json={"label": "Weeks", "age": "weeks", "start": 40, "maximum": 100}, headers=H).get_json()
+    assert weeks["warmup_offset"] == 21 and risk.warmup_cap(22, json.loads(weeks["warmup"])) == 40
+    fresh = client.post("/api/accounts", json={"label": "Fresh", "age": "new"}, headers=H).get_json()
+    assert risk.warmup_cap(1, json.loads(fresh["warmup"])) == 15
+    assert client.post("/api/accounts", json={"label": "Bad", "age": "ancient"}, headers=H).status_code == 400
+    # a daily cap typed by the owner is saved exactly (even above today's safe level), never grows, and the warm-up is optional
+    fixed = client.post("/api/accounts", json={"label": "Fixed", "age": "new", "manual_cap": 60}, headers=H).get_json()
+    assert fixed["manual_cap"] == 60 and not fixed["warmup"]
+    assert client.post("/api/accounts", json={"label": "Bad", "manual_cap": 500}, headers=H).status_code == 400
+    acc = dict(db.get_account(fixed["id"]), linked_at="2026-01-01T00:00:00Z")
+    assert risk.has_limit(acc) and engine.cap_for(acc, engine.context(datetime.now(timezone.utc)))["cap"] in range(48, 61)
+    assert risk.daily_cap(dict(acc, linked_at="2025-01-01T00:00:00Z"), date(2026, 6, 1), {})["planned"] == 60
+    back = client.post(f"/api/accounts/{fixed['id']}", json={"manual_cap": "", "warmup": risk.build_plan(1, 15, 50)}, headers=H).get_json()
+    assert back["manual_cap"] is None and risk.has_limit(db.get_account(fixed["id"]))
+    assert not risk.has_limit(db.get_account(engine.create_account("None")["id"]))
+    # the warm-up calendar: set by hand day by day, no pace rules, per-day follow-ups, only absolute limits checked
+    cal = client.post(f"/api/accounts/{fresh['id']}", json={"schedule": [{"from_day": 1, "cap": 40, "followup": 5}, {"from_day": 3, "cap": 120}]}, headers=H).get_json()
+    assert cal["warmup_custom"] == 1 and cal["manual_cap"] is None and json.loads(cal["warmup"])[0] == {"from_day": 1, "cap": 40, "followup": 5}
+    row = dict(db.get_account(fresh["id"]), linked_at="2026-01-01T00:00:00Z")
+    one = risk.daily_cap(dict(row, linked_at=ISO), date.fromisoformat(ISO[:10]), {})
+    assert one["planned"] == 40 and one["followup"] == 5 and one["custom"]                      # day 1 of the calendar, even though a new number is "safe" at 20
+    three = risk.daily_cap(dict(row, linked_at=ISO), date.fromisoformat(ISO[:10]) + timedelta(days=2), {})
+    assert three["planned"] == 120 and three["followup"] is None                                 # a big jump is the owner's choice
+    for bad in ([], [{"from_day": 2, "cap": 10}], [{"from_day": 1, "cap": 0}], [{"from_day": 1, "cap": 10, "followup": 999}], "x"):
+        assert client.post(f"/api/accounts/{fresh['id']}", json={"schedule": bad}, headers=H).status_code == 400, bad
+    assert client.post(f"/api/accounts/{fresh['id']}", json={"warmup": risk.build_plan(1, 15, 50)}, headers=H).get_json()["warmup_custom"] == 0
+    # follow-up limit per number: saved, can be cleared, checked, and stops follow-ups (not first messages) when reached
+    capped = client.post("/api/accounts", json={"label": "Capped", "age": "new", "followup_cap": 7}, headers=H).get_json()
+    assert capped["followup_cap"] == 7 and fresh["followup_cap"] is None
+    assert client.post(f"/api/accounts/{capped['id']}", json={"followup_cap": ""}, headers=H).get_json()["followup_cap"] is None
+    assert client.post(f"/api/accounts/{capped['id']}", json={"followup_cap": 0}, headers=H).get_json()["followup_cap"] == 0
+    assert client.post(f"/api/accounts/{capped['id']}", json={"followup_cap": 200}, headers=H).status_code == 400
+    assert client.post(f"/api/accounts/{capped['id']}", json={"followup_cap": "x"}, headers=H).status_code == 400
+    ctx = engine.context(datetime.now(timezone.utc))
+    code = next(iter(ctx["days"]))
+    camp = {"id": 1, "limits": {code: {"new": 99, "followup": 99}}, "lead_type": "warm"}
+    ctx["acct_followup_24h"]["x"] = 2
+    assert "follow-up limit" in engine._slot_ok({"id": "x", "followup_cap": 2}, camp, code, "followup", ctx)
+    assert engine._slot_ok({"id": "x", "followup_cap": 2}, camp, code, "new", ctx) is None
+    assert engine._slot_ok({"id": "x", "followup_cap": None}, camp, code, "followup", ctx) is None
+
+
 def check_pages_data(tmp: Path) -> None:
-    """Calls, Media and Starred lists; archived count; read all; the chat list preview."""
+    """Calls, Media and Starred lists; read all; the chat list preview."""
     cfg = make_cfg(tmp)
     engine.setup(cfg)
     db.utcnow = lambda: ISO
@@ -1464,16 +1905,13 @@ def check_pages_data(tmp: Path) -> None:
     assert engine.starred_list() == []
     engine.star_message(mid, True)
     assert [(m["name"], m["text"]) for m in engine.starred_list()] == [("Jane", "price?")]
-    # Archived count and "mark all as read".
-    assert engine.archived_count() == 0
-    engine.chat_action(K, "archive")
-    assert engine.archived_count() == 1
+    # "Mark all as read".
     assert engine.mark_all_read() >= 1 and engine.conversations(only_unread=True) == []
     # The chat list preview: who wrote last, its ticks, and reactions as a line.
     gateway.send = lambda aid_, ph, text, typing_ms=None, priority=False, quote=None: {"wa_id": "OUT1"}
     engine.reply(cfg, J, "It is 20")
     jane = [c for c in engine.conversations() if c["phone"] == J][0]
-    assert jane["last_dir"] == "out" and jane["last_status"] == "pending"
+    assert jane["last_dir"] == "out" and jane["last_status"] == "server_ack"
     events.process([{"type": "receipt", "account": aid, "wa_id": "OUT1", "status": "read"}])
     assert [c for c in engine.conversations() if c["phone"] == J][0]["last_status"] == "read"
     events.process([{"type": "reaction", "account": aid, "phone": J, "wa_id": "J1", "emoji": "\U0001F44D", "from_me": True, "at": ISO}])
@@ -1486,7 +1924,7 @@ def main() -> None:
     check_rules()
     for fn in (check_engine, check_dry_run, check_worker, check_api, check_zones, check_hold,
                check_proxy, check_team, check_migration, check_message_alerts,
-               check_reply_same_number, check_media, check_reactions, check_inbox_basics, check_message_actions, check_chat_list, check_extras, check_pages_data):
+               check_reply_same_number, check_start_chat, check_media, check_reactions, check_inbox_basics, check_message_actions, check_chat_list, check_extras, check_pages_data, check_chat_read_elsewhere, check_load_older, check_dashboard, check_contacts, check_ticks_catch_up, check_new_countries, check_readd_number, check_daily_limit):
         with tempfile.TemporaryDirectory() as tmp:
             fn(Path(tmp))
         print(f"  ok  {fn.__name__}")

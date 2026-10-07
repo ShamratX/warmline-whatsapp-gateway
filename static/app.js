@@ -4,7 +4,7 @@
 const $ = (sel, root = document) => root.querySelector(sel)
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)]
 const view = $('#view')
-const COUNTRIES = ['AU', 'UK', 'CA', 'US']
+const COUNTRIES = ['AU', 'UK', 'CA', 'US', 'NL', 'IE', 'DK', 'SE', 'BE', 'FI', 'SG']
 const DAYS = t('day_names').split(',')
 
 function esc(v) {
@@ -98,7 +98,12 @@ function waFormat(text) {
     const re = new RegExp(`${WA_EDGE_BEFORE}${mark}(?!\\s)([^\\n]*?[^\\s])${mark}${WA_EDGE_AFTER}`, 'g')
     html = html.replace(re, `$1<${tag}>$2</${tag}>`)
   }
-  return html.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code class="wa-mono">${blocks[Number(i)]}</code>`)
+  html = html.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code class="wa-mono">${blocks[Number(i)]}</code>`)
+  // Phone numbers become links: click checks whether the number is on WhatsApp.
+  return html.replace(/(^|[^\w/.#&;+])(\+?\d[\d ()-]{6,18}\d)(?![\w])/g, (all, pre, num) => {
+    const n = num.replace(/\D/g, '').length
+    return n >= 8 && n <= 15 ? `${pre}<a href="#" class="wa-num" data-num="${num.trim()}">${num}</a>` : all
+  })
 }
 // Same text without the markers (chat list preview).
 function waPlain(text) {
@@ -138,6 +143,26 @@ function when(iso) {
   const d = new Date(iso)
   return d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 }
+// Chat bubbles show the time only; the day sits in a separator like WhatsApp (Today, Yesterday, weekday, date).
+const clock = (iso) => (iso ? new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—')
+function dayLabel(iso) {
+  const d = new Date(iso), now = new Date()
+  const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime()
+  const diff = Math.round((day(now) - day(d)) / 86400000)
+  if (diff <= 0) return t('day_today')
+  if (diff === 1) return t('time_yesterday')
+  if (diff < 7) return d.toLocaleDateString([], { weekday: 'long' })
+  return d.toLocaleDateString([], { day: 'numeric', month: 'long', year: 'numeric' })
+}
+function bubblesHtml(messages) {
+  let last = ''
+  return messages.map((m) => {
+    const day = m.at ? new Date(m.at).toDateString() : ''
+    const sep = day && day !== last ? `<div class="day-sep"><span>${esc(dayLabel(m.at))}</span></div>` : ''
+    last = day || last
+    return sep + bubbleHtml(m)
+  }).join('')
+}
 const pct = (a, b) => (b ? Math.min(100, Math.round((100 * a) / b)) : 0)
 
 const CONN = {
@@ -146,25 +171,18 @@ const CONN = {
   reconnecting: ['warn', t('conn_reconnecting')], stopped: ['plain', t('conn_stopped')], logged_out: ['bad', t('conn_logged_out')],
   banned: ['bad', t('conn_banned')], replaced: ['bad', t('conn_replaced')], bad_session: ['bad', t('conn_bad_session')],
 }
-const connPill = (s) => { const [c, t] = CONN[s] || ['plain', s]; return `<span class="pill ${c}">${esc(t)}</span>` }
-function healthPill(a) {
-  if (a.mode === 'retired') return `<span class="pill plain">${th('health_removed')}</span>`
-  if (a.health === 'red') return `<span class="pill bad">${th('health_stopped')}</span>`
-  if (a.mode === 'paused') return `<span class="pill plain">${th('health_paused')}</span>`
-  if (a.health === 'yellow') return `<span class="pill warn">${th('health_slowed')}</span>`
-  return `<span class="pill ok">${th('health_ok')}</span>`
-}
 
 // ---------- router ----------
 let timer = null
 let current = ''
 const routes = {
   overview: renderOverview, accounts: renderAccounts, campaigns: renderCampaigns,
-  inbox: renderInbox, activity: renderActivity, settings: renderSettings,
+  inbox: renderInbox, contacts: renderContacts, settings: renderSettings,
   calls: renderCalls, media: renderMedia, tools: renderTools,
 }
 
 let me = { role: 'admin', auth: false }
+const CHAT_PAGES = ['inbox', 'calls', 'media', 'tools']
 async function route() {
   clearInterval(timer)
   timer = null
@@ -174,7 +192,12 @@ async function route() {
   let name = routes[parts[0]] ? parts[0] : home
   if (me.role !== 'admin' && name !== 'inbox') name = 'inbox' // team logins answer chats only
   current = location.hash
+  // The main menu is always there. Inbox pages add the WhatsApp-style icon rail next to it.
+  const chatMode = CHAT_PAGES.includes(name)
+  document.body.classList.toggle('chat-mode', chatMode)
+  if (!chatMode) $('#rail-home').setAttribute('href', location.hash || `#/${name}`)
   $$('[data-nav]').forEach((a) => a.classList.toggle('on', a.dataset.nav === name))
+  if (chatMode) $('.side [data-nav="inbox"]').classList.add('on') // Calls, Media, Business tools belong to the Inbox
   try {
     await routes[name](...(name === parts[0] ? parts.slice(1) : []).map(decodeURIComponent))
   } catch (err) {
@@ -188,7 +211,7 @@ function every(ms, fn) {
   const hash = location.hash
   clearInterval(timer)
   timer = setInterval(() => {
-    if (location.hash !== hash || document.querySelector('.modal-bg')) return
+    if (location.hash !== hash || document.querySelector('.modal-bg') || document.querySelector('.dd-list')) return
     const focus = document.activeElement
     if (focus && ['INPUT', 'TEXTAREA', 'SELECT'].includes(focus.tagName) && view.contains(focus)) return
     fn().catch(() => {})
@@ -200,10 +223,21 @@ async function refreshFoot() {
     const o = await api('GET', '/api/me')
     me = o
     $$('[data-nav]').forEach((a) => { a.hidden = o.role !== 'admin' && a.dataset.nav !== 'inbox' })
-    $$('.rail-sep').forEach((x) => { x.hidden = o.role !== 'admin' })
-    const badge = $('#unread-count')
-    badge.hidden = !o.unread
-    badge.textContent = o.unread
+    $$('.rail-sep, #rail-home').forEach((x) => { x.hidden = o.role !== 'admin' })
+    $$('.unread-count').forEach((badge) => {
+      badge.hidden = !o.unread
+      badge.textContent = o.unread
+    })
+    $('#side-foot').innerHTML = `
+      <div>${o.dry_run ? `<span class="pill warn" title="${th('foot_test_mode_tip')}">${th('foot_test_mode')}</span>` : `<span class="pill ok">${th('foot_live')}</span>`}
+        ${o.kill_switch ? `<span class="pill bad">${th('foot_kill_on')}</span>` : ''}</div>
+      <div>${th('foot_link')} ${o.gateway_ok ? th('foot_link_running') : `<span style="color:var(--danger)">${th('foot_link_down')}</span>`}</div>
+      ${o.auth ? `<div>${esc(o.user || '')}${o.role !== 'admin' ? ` ${th('foot_inbox_role')}` : ''} · <a href="#" id="side-logout">${th('foot_logout')}</a></div>` : ''}`
+    $('#side-logout')?.addEventListener('click', async (e) => {
+      e.preventDefault()
+      await api('POST', '/api/logout', {})
+      location.href = '/login'
+    })
     // the round picture at the bottom: a dot shows if everything is fine (green), test mode (amber) or the link is down (red)
     $('#status-dot').className = `status-dot ${!o.gateway_ok || o.kill_switch ? 'bad' : o.dry_run ? 'warn' : ''}`
     return o
@@ -235,160 +269,190 @@ $('#profile-btn').addEventListener('click', (e) => {
     location.href = '/login'
   })
 })
-$$('[data-nav]').forEach((a) => { a.title = a.querySelector('.nav-label')?.textContent || '' }) // the name when you point at an icon
+$$('.rail a').forEach((a) => { a.title = a.querySelector('.nav-label')?.textContent || '' }) // the name when you point at an icon
 
 // ---------- overview ----------
-async function renderOverview() {
-  const o = await api('GET', '/api/overview')
-  refreshFoot()
-  const linked = o.accounts.filter((a) => a.linked_at).length
-  const hasCampaign = o.campaigns.length > 0
-  const running = o.campaigns.filter((c) => c.active)
-  // [done, title, explanation, button label, link]
-  const steps = [
-    [o.gateway.gateway_ok, t('step1_title'), t('step1_text'), '', ''],
-    [o.accounts.length > 0, t('step2_title'), t('step2_text'), t('step2_button'), '#/accounts'],
-    [linked > 0, t('step3_title'), t('step3_text'), t('step3_button'), '#/accounts'],
-    [o.accounts.some((a) => a.plan), t('step4_title'), t('step4_text'), t('step4_button'), '#/accounts'],
-    [hasCampaign, t('step5_title'), t('step5_text'), t('step5_button'), '#/campaigns'],
-    [running.length > 0, t('step6_title'), t('step6_text'), t('step6_button'), '#/campaigns'],
-    [!o.dry_run, t('step7_title'), t('step7_text'), '', ''],
-  ]
-  const nextIdx = steps.findIndex(([d]) => !d)
-  const setupDone = nextIdx === -1
-  view.innerHTML = `
-    <div class="page-head"><h1 class="grow">${th('ov_title')}</h1>
-      <button class="btn toggle-big ${o.kill_switch ? 'primary' : 'danger solid'}" id="kill">
-        ${o.kill_switch ? th('ov_resume') : th('ov_kill')}</button></div>
-    ${banners(o)}
-    <div class="stats">
-      <div class="stat"><b>${o.connected}/${o.accounts.length}</b><span>${th('ov_stat_connected')}</span></div>
-      <div class="stat"><b>${o.sent_24h}</b><span>${th('ov_stat_sent')}</span></div>
-      <div class="stat"><b>${o.replies_24h}</b><span>${th('ov_stat_replies')}</span></div>
-      <div class="stat"><b>${o.unread}</b><span>${th('ov_stat_unread')}</span></div>
-      <div class="stat"><b>${o.optouts_24h}</b><span>${th('ov_stat_optouts')}</span></div>
-      <div class="stat"><b style="color:${o.red ? 'var(--danger)' : o.yellow ? 'var(--warn)' : 'inherit'}">${o.red ? th('ov_stat_n_stopped', { n: o.red }) : o.yellow ? th('ov_stat_n_slowed', { n: o.yellow }) : th('ov_stat_all_fine')}</b><span>${th('ov_stat_health')}</span></div>
-    </div>
-    ${setupDone ? '' : `<div class="card next"><span class="num">${nextIdx + 1}</span>
-      <div class="grow"><div class="small muted">${th('ov_next_step', { n: nextIdx + 1, total: steps.length })}</div>
-        <b style="font-size:16px">${esc(steps[nextIdx][1])}</b><div class="small muted">${esc(steps[nextIdx][2])}</div></div>
-      ${steps[nextIdx][4] ? `<a class="btn primary" href="${steps[nextIdx][4]}">${esc(steps[nextIdx][3])}</a>` : ''}</div>`}
-    <div class="grid g2">
-      <div class="card"><div class="row" style="margin-bottom:10px"><h2 class="grow" style="margin:0">${th('ov_accounts')}</h2><a class="btn small" href="#/accounts">${th('btn_manage')}</a></div>
-        ${o.accounts.length ? `<div class="tw"><table><thead><tr><th>${th('ov_col_number')}</th><th>${th('ov_col_status')}</th><th class="num">${th('ov_col_sent')}</th><th class="hide-sm">${th('ov_col_now')}</th></tr></thead><tbody>
-        ${o.accounts.map((a) => `<tr><td><b>${esc(a.label)}</b><div class="small muted">${esc(a.phone || t('ov_not_connected'))}</div></td>
-          <td>${connPill(a.conn_state)}<div style="margin-top:4px">${healthPill(a)}</div></td>
-          <td class="num">${a.sent_24h}/${a.cap_today}</td>
-          <td class="small muted hide-sm">${esc(a.linked_at ? (a.gate || a.note || t('ov_ready')) : t('ov_not_connected_yet'))}${a.next_at ? ` · ${th('next_in', { time: until(a.next_at) })}` : ''}</td></tr>`).join('')}
-        </tbody></table></div>` : `<p class="muted">${th('ov_no_accounts')}</p>`}
-      </div>
-      <div class="card"><div class="row" style="margin-bottom:10px"><h2 class="grow" style="margin:0">${th('ov_campaigns')}</h2><a class="btn small" href="#/campaigns">${th('btn_manage')}</a></div>
-        ${o.campaigns.length ? o.campaigns.map((c) => `<div class="row" style="padding:6px 0;border-bottom:1px solid var(--border)">
-          <a class="grow" href="#/campaigns/${c.id}"><b>${esc(c.name)}</b></a>
-          ${c.lead_type === 'cold' ? `<span class="pill plain">${th('ov_cold_list')}</span>` : ''}
-          ${c.active ? `<span class="pill ok">${th('ov_running')}</span>` : `<span class="pill plain">${th('ov_stopped')}</span>`}</div>`).join('')
-          : `<p class="muted">${th('ov_no_campaigns')}</p>`}
-        <h3>${th('ov_recent')}</h3>
-        ${activityList(o.recent)}
-        <a class="small" href="#/activity">${th('ov_all_activity')}</a>
-      </div>
-    </div>`
-  $('#kill').addEventListener('click', async (e) => {
-    const on = !o.kill_switch
-    if (on && !(await confirmBox(t('kill_confirm_title'), th('kill_confirm_text'), t('kill_confirm_button'), true))) return
-    await act(e.target, () => api('POST', '/api/kill', { on }), on ? t('kill_done') : t('kill_resumed'))
-    renderOverview()
-  })
-  every(10000, renderOverview)
-}
-
 function banners(o) {
   const out = []
   if (o.kill_switch) out.push(`<div class="banner danger"><b>${th('banner_kill_title')}</b><span class="grow">${th('banner_kill_text', { reason: esc(o.kill_reason) })}</span></div>`)
-  if (!o.gateway.gateway_ok) out.push(`<div class="banner danger"><b>${th('banner_link_title')}</b><span class="grow">${th('banner_link_text', { error: esc(o.gateway.gateway_error || '') })}</span></div>`)
-  if (o.dry_run) out.push(`<div class="banner warn"><b>${th('banner_test_title')}</b><span class="grow">${th('banner_test_text')}</span></div>`)
+  if (!o.gateway.gateway_ok) out.push(`<div class="banner danger"><b>${th('banner_link_title')}</b><span class="grow">${th('banner_link_text')}</span></div>`)
   if (!o.enabled) out.push(`<div class="banner danger"><b>${th('banner_disabled_title')}</b><span class="grow">${th('banner_disabled_text')}</span></div>`)
   if (o.worker?.last_error) out.push(`<div class="banner danger"><span class="grow">${esc(o.worker.last_error)}</span></div>`)
   return out.join('')
 }
 
-function activityList(rows) {
-  if (!rows.length) return `<p class="muted small">${th('activity_nothing')}</p>`
-  return `<div class="stack" style="gap:6px;margin-bottom:8px">${rows.map((r) => `
-    <div class="small"><span class="muted">${when(r.at)}</span> · <b style="color:${r.level === 'error' ? 'var(--danger)' : r.level === 'warn' ? 'var(--warn)' : 'inherit'}">${esc(label(r.action))}</b>
-    ${r.account ? `· ${esc(r.account)}` : ''} ${r.phone ? `· <span class="mono">${esc(r.phone)}</span>` : ''}
-    <div class="muted">${esc(r.detail)}</div></div>`).join('')}</div>`
-}
-// Activity names live in texts.js as action_<name>.
-const ACTION_LABELS = Object.fromEntries(Object.entries(TEXTS).filter(([k]) => k.startsWith('action_')).map(([k, v]) => [k.slice(7), v]))
-const label = (a) => ACTION_LABELS[a] || a.replace(/_/g, ' ')
 
 // ---------- accounts ----------
-async function renderAccounts() {
+async function renderAccounts(id, sub) {
+  if (id && sub === 'warmup') return renderWarmup(id)
   const data = await api('GET', '/api/accounts')
-  const list = data.accounts.filter((a) => a.mode !== 'retired')
-  const retired = data.accounts.filter((a) => a.mode === 'retired')
+  const list = data.accounts.filter((a) => a.mode !== 'retired') // a removed number is gone from this page
   view.innerHTML = `
     <div class="page-head"><h1 class="grow">${th('acc_title')}</h1>
       <button class="btn primary" id="add">${th('acc_add')}</button></div>
     ${data.gateway.gateway_ok ? '' : `<div class="banner danger"><b>${th('acc_link_down_title')}</b><span class="grow">${th('acc_link_down_text')}</span></div>`}
-    <p class="muted">${th('acc_intro')}</p>
-    ${list.length ? `<div class="grid g3">${list.map(accountCard).join('')}</div>` : `<div class="card empty">
-      <h2>${th('acc_none_title')}</h2><p>${th('acc_none_text')}</p>
-      <button class="btn primary" id="add2">${th('acc_add_alt')}</button></div>`}
-    ${retired.length ? `<details class="card"><summary><b>${th('acc_removed_list', { n: retired.length })}</b></summary>
-      ${retired.map((a) => `<div class="row" style="padding:6px 0"><span class="grow">${esc(a.label)} <span class="muted">${esc(a.phone || '')}</span></span></div>`).join('')}</details>` : ''}`
+    ${list.length ? `<div class="acc-grid">${list.map(accountCard).join('')}</div>` : `<div class="card empty">
+      <h2>${th('acc_none_title')}</h2>
+      <button class="btn primary" id="add2">${th('acc_add_alt')}</button></div>`}`
   $('#add')?.addEventListener('click', addAccount)
   $('#add2')?.addEventListener('click', addAccount)
   $$('[data-acc]').forEach((b) => b.addEventListener('click', () => accountAction(b, b.dataset.acc, b.dataset.do)))
   every(8000, renderAccounts)
 }
 
+// One honest status: "Healthy" only when the number is connected, active, has a plan and nothing slows it.
+function accountPill(a) {
+  const pill = (cls, text, why = '') => `<span class="pill ${cls}"${why ? ` title="${esc(why)}"` : ''}>${esc(text)}</span>`
+  if (a.mode === 'paused') return pill('plain', t('acc_st_paused'))
+  if (a.health === 'red' || a.mode === 'stopped') return pill('bad', t('acc_st_stopped'), a.health_reason || '')
+  if (a.conn_state !== 'connected') { const [cls, text] = CONN[a.conn_state] || ['plain', a.conn_state]; return pill(cls, text, a.last_error || '') }
+  if (!a.has_limit) return pill('warn', t('acc_st_plan'), t('acc_st_plan_why'))
+  if (a.health === 'yellow') return pill('warn', t('acc_st_slowed'), a.health_reason || '')
+  return pill('ok', t('acc_st_healthy'))
+}
+
 function accountCard(a) {
-  const cap = a.cap_today || 0
-  const usage = pct(a.sent_24h, cap)
-  const red = a.health === 'red'
   const linked = Boolean(a.linked_at)
-  const noteClass = red ? 'bad' : a.health === 'yellow' ? 'warn' : ''
-  const status = red ? a.health_reason : !linked ? t('acc_status_not_connected') : a.gate || a.note || t('acc_ready')
-  const showStatus = red || !linked || a.plan
+  const red = a.health === 'red' || a.mode === 'stopped'
   const needsLink = linked
     ? ['logged_out', 'bad_session', 'qr_expired', 'replaced', 'banned'].includes(a.conn_state)
     : !['qr', 'linking', 'connected'].includes(a.conn_state)
+  const showCode = ['qr', 'linking'].includes(a.conn_state)
+  const settingsIcon = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 3v2.5M12 18.5V21M3 12h2.5M18.5 12H21M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M5.6 18.4l1.8-1.8M16.6 7.4l1.8-1.8"/></svg>'
+  const id = esc(a.id)
   return `<div class="card acc">
-    <div class="acc-head"><div class="grow"><div class="acc-name">${esc(a.label)}</div>
-      <div class="small muted">${esc(a.phone || t('acc_phone_none'))}</div></div>
-      <div style="text-align:right">${connPill(a.conn_state)}<div style="margin-top:4px">${healthPill(a)}</div></div></div>
-    ${!a.plan ? `<div class="note warn">${th('acc_no_plan')}
-        <button class="btn small primary" data-acc="${esc(a.id)}" data-do="settings" style="margin-left:6px">${th('acc_no_plan_button')}</button></div>` : ''}
-    ${linked && a.plan ? `<div><div class="row small"><span class="grow">${th('acc_sent_today', { sent: a.sent_24h, cap })}</span>
-        <span class="muted">${th('acc_day', { day: a.age ?? '—' })}${a.next_step ? ` · ${th('acc_next_step', { day: a.next_step.from_day, cap: a.next_step.cap })}` : ''}</span></div>
-      <div class="bar ${usage > 85 ? 'warn' : ''}" title="${esc(a.cap_why)}"><i style="width:${usage}%"></i></div></div>
-      ${a.rest_today || a.cap_penalty || a.cap_factor < 1 || a.warmup_held ? `<div class="chips">
-        ${a.rest_today ? `<span class="chip">${th('acc_chip_rest')}</span>` : ''}
-        ${a.cap_penalty || a.cap_factor < 1 ? `<span class="chip" title="${th('acc_chip_slowed_tip')}">${th('acc_chip_slowed')}</span>` : ''}
-        ${a.warmup_held ? `<span class="chip" title="${th('acc_chip_held_tip')}">${th('acc_chip_held')}</span>` : ''}</div>` : ''}` : ''}
-    ${showStatus ? `<div class="note ${noteClass}">${esc(status)}${a.next_at && !red && linked ? ` · ${th('next_in', { time: until(a.next_at) })}` : ''}</div>` : ''}
-    ${a.last_error && !red ? `<div class="small muted">${th('acc_last_error', { error: esc(a.last_error) })}</div>` : ''}
-    <div class="row">
-      ${needsLink ? `<button class="btn primary small" data-acc="${esc(a.id)}" data-do="link">${linked ? th('acc_connect_again') : th('acc_connect')}</button>` : ''}
-      ${['qr', 'linking'].includes(a.conn_state) ? `<button class="btn small" data-acc="${esc(a.id)}" data-do="qr">${th('acc_show_code')}</button>` : ''}
-      ${red ? `<button class="btn primary small" data-acc="${esc(a.id)}" data-do="resume">${th('acc_checked_resume')}</button>` : ''}
-      ${!red && a.mode === 'active' && linked ? `<button class="btn small" data-acc="${esc(a.id)}" data-do="pause">${th('acc_pause')}</button>` : ''}
-      ${!red && a.mode === 'paused' ? `<button class="btn primary small" data-acc="${esc(a.id)}" data-do="unpause">${th('btn_resume')}</button>` : ''}
+    <div class="acc-top"><span class="acc-flag" title="${esc(a.country_name || '')}">${esc(a.country || '··')}</span>
+      <div class="acc-id"><b class="acc-num">${esc(a.phone || a.label)}</b><span class="small muted">${esc(a.country_name || (a.phone ? '' : t('acc_country_unknown')))}</span></div>
+      ${accountPill(a)}</div>
+    ${a.has_limit ? `<div class="acc-limits small"><span>${th('acc_lim_daily', { used: a.sent_24h, cap: a.cap_today })}</span>
+      <span>${a.followup_today != null ? th('acc_lim_fu', { used: a.followup_sent_24h, cap: a.followup_today }) : th('acc_lim_fu_free', { used: a.followup_sent_24h })}</span></div>` : ''}
+    <div class="acc-actions">
+      ${needsLink ? `<button class="btn primary small" data-acc="${id}" data-do="link">${linked ? th('acc_connect_again') : th('acc_connect')}</button>` : ''}
+      ${showCode ? `<button class="btn primary small" data-acc="${id}" data-do="qr">${th('acc_show_code')}</button>` : ''}
+      ${red ? `<button class="btn primary small" data-acc="${id}" data-do="resume">${th('acc_checked_resume')}</button>` : ''}
+      ${!a.has_limit && !red && !needsLink && !showCode ? `<button class="btn primary small" data-acc="${id}" data-do="settings">${th('acc_set_limit')}</button>` : ''}
+      ${!red && a.mode === 'active' && linked && !needsLink ? `<button class="btn small" data-acc="${id}" data-do="pause">${th('acc_pause')}</button>` : ''}
+      ${!red && a.mode === 'paused' ? `<button class="btn small" data-acc="${id}" data-do="unpause">${th('btn_resume')}</button>` : ''}
+      ${a.plan && !a.manual ? `<a class="btn small" href="#/accounts/${encodeURIComponent(a.id)}/warmup">${th('wu_btn')}</a>` : ''}
       <span class="grow"></span>
-      <button class="btn ghost small" data-acc="${esc(a.id)}" data-do="settings">${th('btn_settings')}</button>
+      <button class="btn ghost small icon-only" data-acc="${id}" data-do="settings" aria-label="${esc(t('btn_settings'))}" title="${esc(t('btn_settings'))}">${settingsIcon}</button>
     </div></div>`
+}
+
+// ---------- daily limit: age of the number, messages per day now, how far it may grow ----------
+const AGE_CHOICES = [['new', 'lim_age_new'], ['weeks', 'lim_age_weeks'], ['established', 'lim_age_est']]
+const AGE_OFFSET = { new: 0, weeks: 21, established: 60 } // days counted before the number joined (same as the server)
+const capAt = (steps, age) => steps.reduce((cap, r) => (r.from_day <= age ? r.cap : cap), steps[0]?.cap || 0)
+
+// A small growth picture: today's level, then each step up until the top.
+function limitChart(steps, age) {
+  const now = capAt(steps, age)
+  const future = steps.filter((r) => r.from_day > age)
+  const top = Math.max(now, ...steps.map((r) => r.cap))
+  const days = future.length ? future[future.length - 1].from_day - age : 0
+  const span = Math.max(6, days + Math.ceil(days * 0.12))
+  const W = 320, H = 70, pad = 6
+  const x = (d) => pad + (d / span) * (W - 2 * pad)
+  const y = (c) => H - pad - (c / top) * (H - 2 * pad - 6)
+  let line = `M${x(0)},${y(now)}`
+  let prev = now
+  for (const r of future) { line += ` L${x(r.from_day - age)},${y(prev)} L${x(r.from_day - age)},${y(r.cap)}`; prev = r.cap }
+  line += ` L${x(span)},${y(prev)}`
+  const area = `${line} L${x(span)},${H - pad} L${x(0)},${H - pad} Z`
+  return `<svg class="limit-chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="${esc(t('lim_chart_label', { now, top, days }))}">
+    <path d="${area}" fill="var(--dash-s1, #2a78d6)" opacity=".12"/><path d="${line}" fill="none" stroke="var(--dash-s1, #2a78d6)" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></svg>
+    <div class="limit-chart-foot small"><span>${th('lim_today', { n: now })}</span><span class="muted">${days ? th('lim_reach', { n: prev, d: days }) : th('lim_top_now')}</span></div>`
+}
+
+// Fields + live preview. getAge() gives the number's age in days today; the server checks every step against the rules.
+function limitHtml({ pickAge, ageNote, calendarId }) {
+  return `<div class="limit">
+    ${pickAge ? `<div class="f"><span class="f-label">${th('lim_age_q')}</span><div class="seg" role="group" id="lim-age">${AGE_CHOICES.map(([k, key], i) => `<button type="button" class="seg-btn${i === 0 ? ' on' : ''}" data-age="${k}" aria-pressed="${i === 0}">${th(key)}</button>`).join('')}</div></div>` : (ageNote ? `<p class="small muted" style="margin:0">${ageNote}</p>` : '')}
+    <label class="f" id="lim-manual">${th('lim_daily')}<input type="number" id="lim-daily" min="1" max="150" inputmode="numeric"><span class="hint" id="lim-daily-hint">&nbsp;</span></label>
+    <label class="check"><input type="checkbox" id="lim-warm"> ${th('lim_use_warmup')}</label>
+    <div id="lim-warmbox" hidden>
+      <p class="small muted" style="margin:0 0 8px">${th('lim_warmup_hint')}</p>
+      ${calendarId ? `<a class="btn small" id="lim-cal" href="#/accounts/${encodeURIComponent(calendarId)}/warmup">${th('wu_open')}</a>` : `<p class="small muted" style="margin:0">${th('wu_after_add')}</p>`}
+      <div class="form-grid">
+        <label class="f">${th('lim_start')}<input type="number" id="lim-start" min="1" max="150" inputmode="numeric"><span class="hint" id="lim-start-hint">&nbsp;</span></label>
+        <label class="f">${th('lim_max')}<input type="number" id="lim-max" min="1" max="150" inputmode="numeric"><span class="hint" id="lim-max-hint">&nbsp;</span></label></div>
+      <div id="lim-chart" class="limit-chartbox"></div></div>
+    <label class="f">${th('lim_followups')}<input type="number" id="lim-fu" min="0" max="150" inputmode="numeric" placeholder="${esc(t('lim_followups_none'))}"><span class="hint">${th('lim_followups_hint')}</span></label></div>`
+}
+
+function bindLimit(el, { getAge, start, maximum, daily, warm }) {
+  const state = { steps: null, dirty: false, ok: true, warm: Boolean(warm) }
+  const sEl = $('#lim-start', el), mEl = $('#lim-max', el), dEl = $('#lim-daily', el), wEl = $('#lim-warm', el)
+  if (daily) dEl.value = daily
+  wEl.checked = state.warm
+  const dailyHint = () => {
+    const allowed = state.last?.allowed_now
+    const n = Number(dEl.value)
+    $('#lim-daily-hint', el).innerHTML = !allowed ? '&nbsp;' : n > allowed ? th('lim_daily_warn', { n: allowed }) : th('lim_daily_hint', { n: allowed })
+    $('#lim-daily-hint', el).classList.toggle('warn-text', Boolean(allowed && n > allowed))
+  }
+  const showMode = () => {
+    state.warm = wEl.checked
+    $('#lim-warmbox', el).hidden = !state.warm
+    $('#lim-manual', el).hidden = state.warm
+  }
+  wEl.addEventListener('change', () => { showMode(); state.dirty = true })
+  dEl.addEventListener('input', dailyHint)
+  showMode()
+  if (start) sEl.value = start
+  if (maximum) mEl.value = maximum
+  let timer = null, seq = 0
+  const refresh = async (useDefaults = false) => {
+    const mine = ++seq
+    const age = getAge()
+    const body = { age, start: useDefaults ? null : sEl.value, maximum: useDefaults ? null : mEl.value }
+    try {
+      const r = await api('POST', '/api/plan-preview', body)
+      if (mine !== seq) return
+      state.steps = r.steps
+      state.last = r
+      state.ok = true
+      if (useDefaults || !sEl.value) sEl.value = r.start
+      if (useDefaults || !mEl.value) mEl.value = r.maximum
+      sEl.max = r.allowed_now
+      $('#lim-start-hint', el).innerHTML = Number(sEl.value) > r.allowed_now ? th('lim_start_clamped', { n: r.allowed_now }) : th('lim_start_hint', { n: r.allowed_now })
+      $('#lim-max-hint', el).innerHTML = th('lim_max_hint')
+      $('#lim-chart', el).innerHTML = limitChart(r.steps, age)
+      dailyHint()
+    } catch (err) {
+      if (mine !== seq) return
+      state.ok = false
+      $('#lim-start-hint', el).textContent = err.message
+    }
+  }
+  const later = () => { state.dirty = true; clearTimeout(timer); timer = setTimeout(refresh, 250) }
+  sEl.addEventListener('input', later)
+  sEl.addEventListener('change', () => { if (state.last && Number(sEl.value) !== state.last.start) { sEl.value = state.last.start; refresh() } })
+  mEl.addEventListener('input', later)
+  $$('#lim-age .seg-btn', el).forEach((b) => b.addEventListener('click', () => {
+    $$('#lim-age .seg-btn', el).forEach((x) => { x.classList.toggle('on', x === b); x.setAttribute('aria-pressed', String(x === b)) })
+    state.dirty = true
+    refresh(true) // a different age starts from that age's recommended level
+  }))
+  refresh(!start)
+  return { state, refresh }
 }
 
 function addAccount() {
   modal(`<h2>${th('add_title')}</h2>
-    <p class="muted">${th('add_tip')}</p>
-    <label class="f">${th('add_name')}<span class="hint">${th('add_name_hint')}</span><input type="text" id="label" maxlength="60"></label>
+    <div class="stack">
+      <label class="f">${th('add_name')}<input type="text" id="label" maxlength="60" placeholder="${esc(t('add_name_example'))}"><span class="hint">${th('add_name_hint')}</span></label>
+      ${limitHtml({ pickAge: true })}
+    </div>
     <div class="actions"><button class="btn" data-close>${th('btn_cancel')}</button><button class="btn primary" id="go">${th('add_go')}</button></div>`,
   (el, close) => {
+    const age = () => $('#lim-age .seg-btn.on', el).dataset.age
+    const lim = bindLimit(el, { getAge: () => 1 + AGE_OFFSET[age()] })
     const go = async () => {
-      const acc = await act($('#go', el), () => api('POST', '/api/accounts', { label: $('#label', el).value }))
+      const warm = lim.state.warm
+      if (!warm && !$('#lim-daily', el).value) { toast(t('lim_daily_need'), true); $('#lim-daily', el).focus(); return }
+      const acc = await act($('#go', el), () => api('POST', '/api/accounts', { label: $('#label', el).value, age: age(), followup_cap: $('#lim-fu', el).value,
+        ...(warm ? { start: $('#lim-start', el).value, maximum: $('#lim-max', el).value } : { manual_cap: $('#lim-daily', el).value }) }))
       if (!acc) return
       close()
       await linkFlow(acc.id, false)
@@ -533,50 +597,55 @@ async function accountAction(btn, id, what) {
 
 async function accountSettings(id) {
   const a = (await api('GET', '/api/accounts')).accounts.find((x) => x.id === id)
-  modal(`<h2>${esc(a.label)}</h2>
+  const linked = Boolean(a.linked_at)
+  const offsetNow = Number(a.warmup_offset || 0)
+  const ageNow = a.age || 1 + offsetNow
+  const have = Array.isArray(a.plan) && a.plan.length
+  const startNow = have ? a.planned_today || capAt(a.plan, ageNow) : null
+  const maxNow = have ? Math.max(...a.plan.map((r) => r.cap)) : null
+  const title = a.phone || a.label
+  modal(`<h2>${esc(title)}</h2>
+    <div class="small muted" style="margin:-8px 0 12px">${esc(a.country_name || '')}${a.country_name ? ' · ' : ''}${accountPill(a)}</div>
     <div class="stack">
       <label class="f">${th('as_name')}<input type="text" id="s-label" value="${esc(a.label)}"></label>
-      <div><b>${th('as_speed_title')}</b>
-        <p class="small muted" style="margin:2px 0 8px">${th('as_speed_text')} ${a.age ? th('as_today', { day: a.age }) : th('as_day1')}</p>
-        <button class="btn primary small" id="plan-tpl">${th('as_use_plan')}</button>
-        <details class="adv"><summary>${th('as_see_plan')}</summary>
-          <p class="small muted">${th('as_limits')}</p>
-          <div class="tw"><table><thead><tr><th>${th('as_col_from_day')}</th><th>${th('as_col_per_day')}</th><th></th></tr></thead><tbody id="plan">
-            ${(a.plan || []).map(warmRow).join('')}</tbody></table></div>
-          <button class="btn small" id="plan-add" style="margin-top:6px">${th('btn_add_step')}</button></details></div>
+      <div><b>${th('lim_title')}</b>
+        ${limitHtml({ pickAge: !linked, ageNote: linked ? th('lim_day_of', { n: ageNow }) : '', calendarId: a.id })}</div>
       <details class="adv"><summary>${th('as_advanced')}</summary><div class="stack">
-      <label class="f">${th('as_warmed')}<span class="hint">${th('as_warmed_hint')}</span>
-        <input type="number" id="s-off" min="0" max="365" value="${a.warmup_offset}"></label>
-      <label class="f">${th('as_proxy')}<span class="hint">${a.proxy ? th('as_proxy_saved', { proxy: esc(a.proxy) }) : th('as_proxy_hint')}</span>
-        <input type="text" id="s-proxy" autocomplete="off" placeholder="${a.proxy ? th('as_proxy_keep') : th('as_proxy_none')}"></label>
-      ${a.proxy ? `<label class="check small"><input type="checkbox" id="s-noproxy"> ${th('as_proxy_remove')}</label>` : ''}
-      <div class="form-grid"><label class="f">${th('as_wait_from')}<input type="number" id="s-lo" min="30" value="${a.delay_min}"></label>
-        <label class="f">${th('as_wait_to')}<input type="number" id="s-hi" min="30" value="${a.delay_max}"></label></div>
-      <p class="small muted">${th('as_health', { why: esc(a.cap_why), health: esc(a.health_reason || t('as_healthy')) })}</p></div></details>
+        ${linked ? `<label class="f">${th('as_warmed')}<span class="hint">${th('as_warmed_hint')}</span>
+          <input type="number" id="s-off" min="0" max="365" value="${offsetNow}"></label>` : ''}
+        <label class="f">${th('as_proxy')}<span class="hint">${a.proxy ? th('as_proxy_saved', { proxy: esc(a.proxy) }) : th('as_proxy_hint')}</span>
+          <input type="text" id="s-proxy" autocomplete="off" placeholder="${a.proxy ? th('as_proxy_keep') : th('as_proxy_none')}"></label>
+        ${a.proxy ? `<label class="check small"><input type="checkbox" id="s-noproxy"> ${th('as_proxy_remove')}</label>` : ''}
+        <div class="form-grid"><label class="f">${th('as_wait_from')}<input type="number" id="s-lo" min="30" value="${a.delay_min}"></label>
+          <label class="f">${th('as_wait_to')}<input type="number" id="s-hi" min="30" value="${a.delay_max}"></label></div>
+        ${a.health_reason ? `<p class="small muted">${esc(a.health_reason)}</p>` : ''}</div></details>
     </div>
     <hr><div class="row"><button class="btn danger small" id="retire">${th('as_remove')}</button></div>
     <div class="actions"><button class="btn" data-close>${th('btn_cancel')}</button><button class="btn primary" id="save">${th('btn_save')}</button></div>`,
   (el, close) => {
+    const choice = () => $('#lim-age .seg-btn.on', el)?.dataset.age || 'new'
+    const age = () => (linked ? Math.max(1, ageNow - offsetNow + Number($('#s-off', el)?.value || 0)) : 1 + AGE_OFFSET[choice()])
+    if (!linked && offsetNow) { // an unlinked number keeps the age it was added with
+      const near = Object.entries(AGE_OFFSET).sort((x, y) => Math.abs(x[1] - offsetNow) - Math.abs(y[1] - offsetNow))[0][0]
+      $$('#lim-age .seg-btn', el).forEach((x) => { x.classList.toggle('on', x.dataset.age === near); x.setAttribute('aria-pressed', String(x.dataset.age === near)) })
+    }
+    const lim = bindLimit(el, { getAge: age, start: startNow, maximum: maxNow, daily: a.manual ? a.manual_cap : a.planned_today || a.cap_today || '', warm: have && !a.manual })
+    if (a.followup_cap != null) $('#lim-fu', el).value = a.followup_cap
+    $('#s-off', el)?.addEventListener('input', () => lim.refresh())
+    $('#lim-cal', el)?.addEventListener('click', close)
     $('#save', el).addEventListener('click', async (e) => {
-      const body = {
-        label: $('#s-label', el).value, warmup_offset: $('#s-off', el).value,
-        warmup: $$('#plan tr', el).map((tr) => ({ from_day: $('[data-f]', tr).value, cap: $('[data-c]', tr).value }))
-          .filter((r) => r.from_day !== '' || r.cap !== ''),
-        delay_min: $('#s-lo', el).value, delay_max: $('#s-hi', el).value,
-      }
+      const body = { label: $('#s-label', el).value, delay_min: $('#s-lo', el).value, delay_max: $('#s-hi', el).value, followup_cap: $('#lim-fu', el).value }
+      if (linked) body.warmup_offset = $('#s-off', el).value
+      else body.warmup_offset = AGE_OFFSET[choice()]
+      if (lim.state.warm) {
+        body.manual_cap = ''
+        if (lim.state.steps && (lim.state.dirty || !have || a.manual)) body.warmup = lim.state.steps // a plan you did not touch stays as it is
+      } else body.manual_cap = $('#lim-daily', el).value
       const proxy = $('#s-proxy', el).value.trim()
       if (proxy) body.proxy = proxy
       else if ($('#s-noproxy', el)?.checked) body.proxy = ''
       const ok = await act(e.target, () => api('POST', `/api/accounts/${encodeURIComponent(id)}`, body), t('as_saved'))
       if (ok) { close(); renderAccounts() }
-    })
-    const plan = $('#plan', el)
-    if (!plan.children.length) plan.insertAdjacentHTML('beforeend', warmRow({ from_day: 1, cap: '' }))
-    $('#plan-add', el).addEventListener('click', () => plan.insertAdjacentHTML('beforeend', warmRow({ from_day: '', cap: '' })))
-    plan.addEventListener('click', (e) => e.target.matches('[data-rmw]') && e.target.closest('tr').remove())
-    $('#plan-tpl', el).addEventListener('click', async () => {
-      const tpl = await act(null, () => api('GET', '/api/warmup-template'))
-      if (tpl) { plan.innerHTML = tpl.warmup.map(warmRow).join(''); toast(t('as_plan_filled')) }
     })
     $('#retire', el).addEventListener('click', async () => {
       close()
@@ -587,21 +656,124 @@ async function accountSettings(id) {
   })
 }
 
+// ---------- warm-up calendar: day-by-day limits set by hand ----------
+const safeLevel = (day) => (day <= 7 ? 20 : day <= 14 ? 50 : day <= 30 ? 100 : 150) // same ceilings as the server
+
+async function renderWarmup(id) {
+  const a = (await api('GET', '/api/accounts')).accounts.find((x) => x.id === id)
+  if (!a) { location.hash = '#/accounts'; return }
+  const today = a.age || 0 // 0 = not connected yet, day 1 starts when it connects
+  const cells = {} // day -> { cap, fu }: only what is typed; an empty day keeps the day before
+  for (const r of a.plan || []) cells[r.from_day] = { cap: r.cap, fu: r.followup ?? null }
+  let weeks = Math.max(8, Math.ceil((Math.max(0, ...Object.keys(cells).map(Number)) + 1) / 7) + 1)
+  const dateOf = (day) => {
+    if (!today) return ''
+    const d = new Date(); d.setDate(d.getDate() + day - today)
+    return d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })
+  }
+  const effective = (upTo) => { // what each day really gets, carrying values forward
+    const out = []; let cap = null, fu = null
+    for (let d = 1; d <= upTo; d++) {
+      if (cells[d]?.cap != null) cap = cells[d].cap
+      if (cells[d]?.fu != null) fu = cells[d].fu
+      out[d] = { cap, fu }
+    }
+    return out
+  }
+  const draw = () => {
+    const eff = effective(weeks * 7)
+    view.innerHTML = `
+      <a class="back" href="#/accounts">${th('wu_back')}</a>
+      <div class="page-head"><div class="grow"><h1>${th('wu_title')}</h1>
+        <div class="small muted">${esc(a.phone || a.label)}${a.country_name ? ' · ' + esc(a.country_name) : ''} · ${today ? th('wu_day_of', { n: today }) : th('wu_not_linked')}</div></div>
+        <button class="btn primary" id="wu-save">${th('wu_save')}</button></div>
+      <div class="card"><div class="row" style="align-items:flex-end;gap:12px;flex-wrap:wrap">
+        <label class="f" style="margin:0">${th('lim_start')}<input type="number" id="wu-start" min="1" max="150" style="width:130px"></label>
+        <label class="f" style="margin:0">${th('lim_max')}<input type="number" id="wu-max" min="1" max="150" style="width:130px"></label>
+        <button class="btn" id="wu-fill">${th('wu_fill')}</button><span class="grow"></span>
+        <span class="small muted wu-legend"><i class="wu-dot"></i>${th('wu_legend')}</span></div>
+        <div class="row" style="align-items:flex-end;gap:12px;flex-wrap:wrap;margin-top:12px">
+        <label class="f" style="margin:0">${th('wu_w1')}<input type="number" id="wk-1" min="1" max="150" value="5" style="width:90px"></label>
+        <label class="f" style="margin:0">${th('wu_w2')}<input type="number" id="wk-2" min="1" max="150" value="7" style="width:90px"></label>
+        <label class="f" style="margin:0">${th('wu_add_a')}<input type="number" id="wk-a" min="0" max="50" value="2" style="width:90px"></label>
+        <label class="f" style="margin:0">${th('wu_add_b')}<input type="number" id="wk-b" min="0" max="50" value="3" style="width:90px"></label>
+        <button class="btn" id="wk-fill">${th('wu_fill_weeks')}</button></div>
+        <p class="small muted" style="margin:10px 0 0">${th('wu_help')}</p></div>
+      <div class="wu-grid">${Array.from({ length: weeks * 7 }, (_, i) => {
+        const day = i + 1, past = today && day < today, e = eff[day], mine = cells[day] || {}
+        const high = e.cap != null && e.cap > safeLevel(day)
+        return `<div class="wu-cell${day === today ? ' now' : ''}${past ? ' past' : ''}${high ? ' high' : ''}">
+          <div class="wu-head"><b>${th('wu_day', { n: day })}</b><span class="small muted">${day === today ? th('wu_today') : esc(dateOf(day))}</span></div>
+          <label><span class="small muted">${th('wu_msgs')}</span><input type="number" min="1" max="150" data-day="${day}" data-k="cap" value="${mine.cap ?? ''}" placeholder="${e.cap ?? ''}" ${past ? 'disabled' : ''} aria-label="${esc(t('wu_msgs'))} ${day}"></label>
+          <label><span class="small muted">${th('wu_fu')}</span><input type="number" min="0" max="150" data-day="${day}" data-k="fu" value="${mine.fu ?? ''}" placeholder="${e.fu ?? '–'}" ${past ? 'disabled' : ''} aria-label="${esc(t('wu_fu'))} ${day}"></label></div>`
+      }).join('')}</div>
+      <div style="text-align:center;margin-top:12px"><button class="btn" id="wu-more">${th('wu_more')}</button></div>`
+    const sEl = $('#wu-start'), mEl = $('#wu-max')
+    sEl.value = (a.plan && capAt(a.plan, Math.max(1, today))) || ''
+    mEl.value = (a.plan && Math.max(...a.plan.map((r) => r.cap))) || ''
+    $$('.wu-grid input').forEach((i) => i.addEventListener('change', () => {
+      const day = Number(i.dataset.day), k = i.dataset.k
+      const v = i.value === '' ? null : Number(i.value)
+      cells[day] = { ...(cells[day] || {}), [k]: v }
+      if (cells[day].cap == null && cells[day].fu == null) delete cells[day]
+      const scroll = window.scrollY
+      draw(); window.scrollTo(0, scroll)
+    }))
+    $('#wu-more').addEventListener('click', () => { weeks += 4; draw() })
+    $('#wu-fill').addEventListener('click', async (e) => {
+      const r = await act(e.target, () => api('POST', '/api/plan-preview', { age: Math.max(1, today), start: sEl.value, maximum: mEl.value }))
+      if (!r) return
+      const from = Math.max(1, today)
+      for (const d of Object.keys(cells).map(Number)) if (d >= from) delete cells[d]
+      cells[from] = { cap: capAt(r.steps, from), fu: effective(from)[from]?.fu ?? null }
+      for (const st of r.steps) if (st.from_day > from) cells[st.from_day] = { cap: st.cap, fu: null }
+      weeks = Math.max(weeks, Math.ceil((Math.max(...Object.keys(cells).map(Number)) + 1) / 7) + 1)
+      draw()
+    })
+    $('#wk-fill').addEventListener('click', () => {
+      const [w1, w2, a1, b1] = ['#wk-1', '#wk-2', '#wk-a', '#wk-b'].map((q) => Number($(q).value))
+      if (!(w1 >= 1 && w2 >= 1)) { toast(t('wu_week_need'), true); return }
+      const from = Math.max(1, today)
+      for (const d of Object.keys(cells).map(Number)) if (d >= from) delete cells[d]
+      let cap = w1
+      for (let wk = 0; wk < weeks; wk++) { // week 1 = days 1-7; from week 3 each week adds a few, alternating the two amounts
+        cap = wk === 0 ? w1 : wk === 1 ? w2 : Math.min(150, cap + (wk % 2 === 0 ? a1 : b1))
+        const first = wk * 7 + 1
+        if (first + 6 < from) continue
+        const day = Math.max(first, from)
+        cells[day] = { cap, fu: cells[day]?.fu ?? null }
+      }
+      draw()
+    })
+    $('#wu-save').addEventListener('click', async (e) => {
+      if (cells[1]?.cap == null) { toast(t('wu_need_day1'), true); return }
+      const steps = []; let cap = null, fu = null
+      for (let d = 1; d <= weeks * 7; d++) {
+        const nc = cells[d]?.cap ?? cap, nf = cells[d]?.fu ?? fu
+        if (d === 1 || nc !== cap || nf !== fu) steps.push({ from_day: d, cap: nc, followup: nf })
+        cap = nc; fu = nf
+      }
+      await act(e.target, () => api('POST', `/api/accounts/${encodeURIComponent(id)}`, { schedule: steps }), t('wu_saved'))
+    })
+  }
+  draw()
+  $('.wu-cell.now')?.scrollIntoView({ block: 'center' })
+}
+
 // ---------- campaigns ----------
 async function renderCampaigns(id, tab) {
   if (id) return renderCampaign(Number(id), tab || 'overview')
   const { campaigns } = await api('GET', '/api/campaigns')
   view.innerHTML = `
     <div class="page-head"><h1 class="grow">${th('camp_title')}</h1><button class="btn primary" id="new">${th('camp_new')}</button></div>
-    ${campaigns.length ? `<div class="card tw"><table><thead><tr><th>${th('camp_col_name')}</th><th>${th('camp_col_status')}</th><th class="num">${th('camp_col_leads')}</th>
-      <th class="num hide-sm">${th('camp_col_sent')}</th><th class="num hide-sm">${th('camp_col_waiting')}</th><th class="num hide-sm">${th('camp_col_replied')}</th><th class="num hide-sm">${th('camp_col_rate')}</th><th class="num hide-sm">${th('camp_col_stop')}</th><th></th></tr></thead><tbody>
-      ${campaigns.map((c) => `<tr><td><a href="#/campaigns/${c.id}"><b>${esc(c.name)}</b></a>
+    ${campaigns.length ? `<div class="card tw"><table class="rows"><thead><tr><th>${th('camp_col_name')}</th><th>${th('camp_col_status')}</th><th class="num">${th('camp_col_leads')}</th>
+      <th class="num hide-sm">${th('camp_col_sent')}</th><th class="num hide-sm">${th('camp_col_waiting')}</th><th class="num hide-sm">${th('camp_col_replied')}</th><th class="num hide-sm">${th('camp_col_rate')}</th><th class="num hide-sm">${th('camp_col_stop')}</th></tr></thead><tbody>
+      ${campaigns.map((c) => `<tr class="click" data-go="#/campaigns/${c.id}"><td><a href="#/campaigns/${c.id}"><b>${esc(c.name)}</b></a>
         ${c.lead_type === 'cold' ? ` <span class="pill plain">${th('camp_cold')}</span>` : ''}
         ${c.template_errors.length ? `<div class="small" style="color:var(--danger)">${th('camp_needs_fixing')}</div>` : ''}</td>
         <td>${c.active ? `<span class="pill ok">${th('camp_running')}</span>` : `<span class="pill plain">${th('camp_stopped')}</span>`}</td>
         <td class="num">${c.total}</td><td class="num hide-sm">${c.sent}</td><td class="num hide-sm">${c.pending}</td>
-        <td class="num hide-sm">${c.replied}</td><td class="num hide-sm">${c.reply_rate ?? '—'}${c.reply_rate != null ? '%' : ''}</td><td class="num hide-sm">${c.opted_out}</td>
-        <td><button class="btn small danger" data-del-camp="${c.id}" data-name="${esc(c.name)}">${th('btn_delete')}</button></td></tr>`).join('')}
+        <td class="num hide-sm">${c.replied}</td><td class="num hide-sm">${c.reply_rate ?? '—'}${c.reply_rate != null ? '%' : ''}</td><td class="num hide-sm">${c.opted_out}</td></tr>`).join('')}
       </tbody></table></div>` : `<div class="card empty"><h2>${th('camp_none_title')}</h2>
       <p>${th('camp_none_text')}</p>
       <button class="btn primary" id="new2">${th('camp_new')}</button></div>`}`
@@ -618,9 +790,7 @@ async function renderCampaigns(id, tab) {
   }))
   $('#new')?.addEventListener('click', create)
   $('#new2')?.addEventListener('click', create)
-  $$('[data-del-camp]').forEach((b) => b.addEventListener('click', async () => {
-    if (await deleteCampaign(b.dataset.delCamp, b.dataset.name)) renderCampaigns()
-  }))
+  $$('tr[data-go]').forEach((row) => row.addEventListener('click', (e) => { if (!e.target.closest('a')) location.hash = row.dataset.go }))
 }
 
 async function deleteCampaign(id, name) {
@@ -640,12 +810,12 @@ async function renderCampaign(id, tab) {
       ${c.active ? `<span class="pill ok">${th('camp_running')}</span>` : `<span class="pill plain">${th('camp_stopped')}</span>`}
       ${c.active ? `<button class="btn toggle-big" id="stop">${th('cp_stop')}</button>`
         : `<button class="btn primary toggle-big" id="run" ${blocked || !r.total ? 'disabled' : ''}>${th('cp_run')}</button>`}
-      <button class="btn danger" id="del-camp">${th('btn_delete')}</button></div>
-    <div class="stepbar">
+    </div>
+    ${c.active ? '' : `<div class="stepbar">
       <a href="#/campaigns/${id}/messages" class="${blocked ? 'todo' : 'done'}"><span class="tick ${blocked ? '' : 'done'}">${blocked ? '1' : '✓'}</span><span><b>${th('cp_step1')}</b><br><span class="small muted">${blocked ? th('cp_step1_todo') : th('cp_step1_done', { n: c.templates.first.length })}</span></span></a>
       <a href="#/campaigns/${id}/leads" class="${r.total ? 'done' : 'todo'}"><span class="tick ${r.total ? 'done' : ''}">${r.total ? '✓' : '2'}</span><span><b>${th('cp_step2')}</b><br><span class="small muted">${r.total ? th('cp_step2_done', { n: r.total }) : th('cp_step2_todo')}</span></span></a>
       <a href="#/campaigns/${id}/overview" class="${c.active ? 'done' : ''}"><span class="tick ${c.active ? 'done' : ''}">${c.active ? '✓' : '3'}</span><span><b>${th('cp_step3')}</b><br><span class="small muted">${c.active ? th('cp_step3_running') : blocked || !r.total ? th('cp_step3_wait') : th('cp_step3_ready')}</span></span></a>
-    </div>
+    </div>`}
     ${r.blocks.length ? `<div class="banner danger"><span class="grow">${th('cp_blocked', { n: r.blocks.length, names: r.blocks.map((b) => esc(b.label || b.account_id)).join(', ') })}</span></div>` : ''}
     <nav class="tabs">${tabs.map(([k, name]) => `<a href="#/campaigns/${id}/${k}" class="${k === tab ? 'on' : ''}">${esc(name)}</a>`).join('')}</nav>
     <div id="tab"></div>`
@@ -654,9 +824,6 @@ async function renderCampaign(id, tab) {
   })
   $('#stop')?.addEventListener('click', async (e) => {
     if (await act(e.target, () => api('POST', `/api/campaigns/${id}/stop`, {}), t('cp_stopped_toast'))) renderCampaign(id, tab)
-  })
-  $('#del-camp').addEventListener('click', async () => {
-    if (await deleteCampaign(id, c.name)) location.hash = '#/campaigns'
   })
   const box = $('#tab')
   if (tab === 'messages') return campaignMessages(box, r)
@@ -668,35 +835,42 @@ async function renderCampaign(id, tab) {
 
 function campaignOverview(box, r) {
   const c = r.campaign
+  const today = r.today.filter((x) => x.leads || x.new || x.followup) // only countries this campaign uses
+  const meta = [
+    r.followups_sent ? th('res_followups', { n: r.followups_sent }) : '',
+    r.delivered ? th('res_delivered', { n: r.delivered }) : '',
+    r.read ? th('res_read', { n: r.read }) : '',
+    r.one_tick ? `<span style="color:${r.one_tick > 5 ? 'var(--warn)' : 'inherit'}">${th('res_not_delivered', { n: r.one_tick })}</span>` : '',
+    r.dry ? th('res_test', { n: r.dry }) : '',
+  ].filter(Boolean)
   box.innerHTML = `
-    <div class="stats">
-      <div class="stat"><b>${r.sent}</b><span>${th('res_people')}</span></div>
-      <div class="stat"><b>${r.pending}</b><span>${th('res_pending')}</span></div>
-      <div class="stat"><b>${r.followups_sent}</b><span>${th('res_followups')}</span></div>
-      <div class="stat"><b>${r.replied}</b><span>${th('res_replied')}${r.reply_rate != null ? ` (${r.reply_rate}%)` : ''}</span></div>
-      <div class="stat"><b>${r.opted_out}</b><span>${th('res_said_stop')}</span></div>
-      <div class="stat"><b>${r.delivered}</b><span>${th('res_delivered', { read: r.read })} <span style="color:${r.one_tick > 5 ? 'var(--warn)' : 'inherit'}">${th('res_not_delivered', { n: r.one_tick })}</span></span></div>
-      ${r.dry ? `<div class="stat"><b>${r.dry}</b><span>${th('res_test')}</span></div>` : ''}
+    <div class="kpis">
+      ${tile('people', t('res_people'), fmtN(r.sent), '')}
+      ${tile('sent', t('res_pending'), fmtN(r.pending), '')}
+      ${tile('rate', t('res_replied'), fmtN(r.replied), r.reply_rate != null ? `<span class="small muted">${th('res_rate', { n: r.reply_rate })}</span>` : '')}
+      ${tile('optout', t('res_said_stop'), fmtN(r.opted_out), '')}
     </div>
+    ${meta.length ? `<p class="small muted res-meta">${meta.join(' · ')}</p>` : ''}
     <div class="grid g2">
-      <div class="card"><h2>${th('res_today')}</h2><div class="tw"><table><thead><tr><th>${th('res_col_country')}</th><th class="num">${th('res_col_new')}</th><th class="num">${th('res_col_followups')}</th></tr></thead><tbody>
-        ${r.today.map((t) => `<tr><td>${t.country}</td><td class="num">${t.new}/${t.new_cap}</td><td class="num">${t.followup}/${t.followup_cap}</td></tr>`).join('')}
-      </tbody></table></div>
-      ${c.send_followups && c.followup_mode === 'manual' ? `<hr><div class="row"><span class="grow small muted">${th('res_manual')}</span>
-        <button class="btn small" id="release">${th('res_release')}</button></div>` : ''}</div>
-      <div class="card"><h2>${th('res_by_account')}</h2>${r.by_account.length ? `<div class="tw"><table><thead><tr><th>${th('res_col_account')}</th><th class="num">${th('res_col_sent')}</th><th class="num">${th('res_col_delivered')}</th></tr></thead><tbody>
+      <div class="card dcard"><div class="dcard-head"><h2>${th('res_today')}</h2></div>
+        ${today.length ? `<div class="trows">${today.map((x) => `<div class="trow"><span class="ctry-code">${esc(x.country)}</span><span class="trow-name">${esc(x.name)}</span>
+          <span class="small">${th('res_today_new', { used: x.new, cap: x.new_cap })}</span><span class="small muted">${th('res_today_fu', { used: x.followup, cap: x.followup_cap })}</span></div>`).join('')}</div>`
+          : `<p class="muted">${th('res_today_none')}</p>`}
+        ${c.send_followups && c.followup_mode === 'manual' ? `<hr><div class="row"><span class="grow small muted">${th('res_manual')}</span>
+          <button class="btn small" id="release">${th('res_release')}</button></div>` : ''}</div>
+      <div class="card dcard"><div class="dcard-head"><h2>${th('res_by_account')}</h2></div>${r.by_account.length ? `<div class="tw"><table><thead><tr><th>${th('res_col_account')}</th><th class="num">${th('res_col_sent')}</th><th class="num">${th('res_col_delivered')}</th></tr></thead><tbody>
         ${r.by_account.map((a) => `<tr><td>${esc(a.label || a.account_id)}</td><td class="num">${a.sent}</td><td class="num">${a.delivered}</td></tr>`).join('')}</tbody></table></div>` : `<p class="muted">${th('res_nothing_sent')}</p>`}
         ${r.blocks.map((b) => `<div class="row" style="margin-top:8px"><span class="grow small" style="color:var(--danger)">${th('res_stopped_on', { name: esc(b.label || b.account_id), reason: esc(b.reason) })}</span>
           <button class="btn small" data-unblock="${esc(b.account_id)}">${th('btn_clear')}</button></div>`).join('')}</div>
     </div>
-    <div class="card"><div class="row"><h2 class="grow" style="margin:0">${th('res_preview_title')}</h2><button class="btn small" id="preview">${th('res_preview_button')}</button></div>
-      <div id="preview-box" class="small muted" style="margin-top:8px">${th('res_preview_text')}</div></div>
-    <div class="card"><h2>${th('res_last30')}</h2>${r.by_day.length ? `<div class="tw"><table><thead><tr><th>${th('res_col_day')}</th><th class="num">${th('res_col_new')}</th><th class="num">${th('res_col_followups')}</th><th class="num">${th('res_col_problems')}</th><th class="num">${th('res_col_test')}</th></tr></thead><tbody>
-      ${r.by_day.map((d) => `<tr><td>${esc(d.day)}</td><td class="num">${d.new}</td><td class="num">${d.followup}</td><td class="num">${d.problems}</td><td class="num">${d.dry}</td></tr>`).join('')}</tbody></table></div>` : `<p class="muted">${th('res_no_sends')}</p>`}</div>`
+    <div class="card dcard"><div class="dcard-head"><h2>${th('res_preview_title')}</h2><button class="btn small" id="preview">${th('res_preview_button')}</button></div>
+      <div id="preview-box" class="small muted"></div></div>
+    <div class="card dcard"><div class="dcard-head"><h2>${th('res_last30')}</h2></div>${r.by_day.length ? `<div class="tw scroll-box"><table><thead><tr><th>${th('res_col_day')}</th><th class="num">${th('res_col_new')}</th><th class="num">${th('res_col_followups')}</th><th class="num">${th('res_col_problems')}</th>${r.dry ? `<th class="num">${th('res_col_test')}</th>` : ''}</tr></thead><tbody>
+      ${r.by_day.map((d) => `<tr><td>${esc(d.day)}</td><td class="num">${d.new}</td><td class="num">${d.followup}</td><td class="num">${d.problems}</td>${r.dry ? `<td class="num">${d.dry}</td>` : ''}</tr>`).join('')}</tbody></table></div>` : `<p class="muted">${th('res_no_sends')}</p>`}</div>`
   $('#release')?.addEventListener('click', (e) => act(e.target, () => api('POST', `/api/campaigns/${c.id}/release`, {}), t('res_released')))
   $$('[data-unblock]').forEach((b) => b.addEventListener('click', async () => {
-    if (!(await confirmBox(t('unblock_title'), th('unblock_text'), t('btn_clear')))) return
-    await act(b, () => api('DELETE', `/api/campaigns/${c.id}/blocks/${encodeURIComponent(b.dataset.unblock)}`), t('unblock_done'))
+    if (!(await confirmBox(t('campblock_title'), th('campblock_text'), t('btn_clear')))) return
+    await act(b, () => api('DELETE', `/api/campaigns/${c.id}/blocks/${encodeURIComponent(b.dataset.unblock)}`), t('campblock_done'))
     renderCampaign(c.id, 'overview')
   }))
   $('#preview').addEventListener('click', async (e) => {
@@ -724,11 +898,11 @@ function campaignMessages(box, r) {
   const steps = [...tpl.followups]
   const draw = () => {
     box.innerHTML = `
-      <div class="card"><h2>${th('msg_tips_title')}</h2><ul class="small muted" style="margin:0;padding-left:18px">
+      <details class="adv"><summary>${th('msg_tips_title')}</summary><ul class="small muted" style="margin:6px 0 0;padding-left:18px">
         <li>${th('msg_tip1')}</li>
         <li>${th('msg_tip2')}</li>
         <li>${th('msg_tip3')}</li>
-        <li>${th('msg_tip4')}</li></ul></div>
+        <li>${th('msg_tip4')}</li></ul></details>
       ${variantEditor('first', tpl.first, 3, 5, { title: th('msg_first'), text: th('msg_first_text') })}
       ${steps.map((v, i) => variantEditor(`f${i}`, v, 1, 5, { title: th('msg_followup', { n: i + 1 }), text: `${th('msg_followup_text', { days: r.campaign.gap_days })} ${i === steps.length - 1 ? `<a href="#" data-rmstep>${th('msg_remove_followup')}</a>` : ''}` })).join('')}
       <div class="row" style="margin-bottom:16px">${steps.length < 3 ? `<button class="btn" id="add-step">${th('msg_add_followup')}</button>` : ''}</div>
@@ -792,7 +966,8 @@ function campaignLeads(box, r) {
     <div class="grid g2">
       <div class="card"><h2>${th('leads_upload_title')}</h2>
         <p class="small muted">${th('leads_upload_text')}</p>
-        <input type="file" id="file" accept=".csv,text/csv">
+        <label class="drop" for="file"><span class="drop-title">${th('leads_pick')}</span><span class="drop-name small muted" id="file-name">${th('leads_no_file')}</span></label>
+        <input type="file" id="file" class="sr-only" accept=".csv,text/csv">
         <div class="row" style="margin-top:10px"><button class="btn primary" id="upload">${th('leads_upload')}</button></div>
         <div id="result" style="margin-top:10px"></div></div>
       <div class="card"><h2>${th('leads_format')}</h2>
@@ -808,6 +983,7 @@ Bob Plumbing,07700 900123,UK,,Leeds</pre>
     </div>
     <div class="card row"><span class="grow">${th('leads_summary', { total: r.total, warm: r.warm, pending: r.pending, sent: r.sent })}</span>
       <a class="btn" href="/api/campaigns/${c.id}/export">${th('leads_download')}</a></div>`
+  $('#file').addEventListener('change', () => { $('#file-name').textContent = $('#file').files[0]?.name || t('leads_no_file') })
   $('#upload').addEventListener('click', async (e) => {
     const file = $('#file').files[0]
     if (!file) return toast(t('leads_choose'), true)
@@ -869,30 +1045,27 @@ async function renderInbox(phone) {
   const prevTop = $('#msgs')?.scrollTop ?? 0
   const scrolled = $('#msgs') ? $('#msgs').scrollHeight - $('#msgs').scrollTop - $('#msgs').clientHeight > 40 : false // reading older messages
   const q = sessionStorage.getItem('inbox-q') || ''
-  const filter = sessionStorage.getItem('inbox-filter') || 'all'
+  const filter = sessionStorage.getItem('inbox-filter') === 'archived' ? 'all' : sessionStorage.getItem('inbox-filter') || 'all' // 'archived' no longer exists
   const params = new URLSearchParams()
   if (q) params.set('q', q)
   if (filter === 'unread') params.set('unread', '1')
   if (filter === 'fav') params.set('favourites', '1')
   if (filter === 'leads') params.set('leads', '1')
-  if (filter === 'archived') params.set('archived', '1')
   if (filter.startsWith('label:')) params.set('label', filter.slice(6))
-  const [{ items, archived }, { labels }] = await Promise.all([api('GET', `/api/inbox?${params}`), api('GET', '/api/labels')])
+  const [{ items }, { labels }] = await Promise.all([api('GET', `/api/inbox?${params}`), api('GET', '/api/labels')])
   inboxPhone = phone || ''
   const chips = [['all', t('flt_all')], ['unread', t('flt_unread')], ['fav', t('flt_fav')], ['leads', t('flt_leads')],
     ...labels.map((l) => [`label:${l.id}`, l.name, l.color])]
   view.innerHTML = `
     <div class="card inbox ${phone ? 'has-thread' : ''}">
       <div class="inbox-list"><div class="list-head">
-          ${filter === 'archived' ? `<button type="button" class="icon-btn" data-filter="all" aria-label="${th('list_back')}">←</button><h2 class="grow">${th('list_archived')}</h2>`
-            : `<h2 class="grow">${th('list_title')}</h2>
+          <h2 class="grow">${th('list_title')}</h2>
               <button type="button" class="icon-btn" id="list-menu-btn" aria-label="${th('list_menu')}" title="${th('list_menu')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="12" cy="5" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="19" r="1.8" fill="currentColor"/></svg></button>
-              <button type="button" class="round-btn" id="new-chat-btn" aria-label="${th('list_new_chat')}" title="${th('list_new_chat')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button>`}
+              <button type="button" class="round-btn" id="new-chat-btn" aria-label="${th('list_new_chat')}" title="${th('list_new_chat')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button>
         </div><div class="inbox-tools">
         <input type="text" id="q" placeholder="${th('inbox_search')}" value="${esc(q)}">
-        ${filter === 'archived' ? '' : `<div class="filter-chips">${chips.map(([k, name, color]) => `<button type="button" class="filter-chip${filter === k ? ' on' : ''}" data-filter="${esc(k)}">${color ? `<span class="dot-color" style="background:${esc(color)}"></span>` : ''}${esc(name)}</button>`).join('')}
-          <button type="button" class="filter-chip add" id="new-list" title="${th('flt_new_list')}" aria-label="${th('flt_new_list')}">＋</button></div>`}</div>
-        ${filter === 'archived' || q ? '' : `<button type="button" class="archived-row" data-filter="archived"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4" width="17" height="4.5" rx="1"/><path d="M5 8.5V19h14V8.5M10 12.5h4"/></svg><span class="grow">${th('list_archived')}</span>${archived ? `<span class="small muted">${archived}</span>` : ''}</button>`}
+        <div class="filter-chips">${chips.map(([k, name, color]) => `<button type="button" class="filter-chip${filter === k ? ' on' : ''}" data-filter="${esc(k)}">${color ? `<span class="dot-color" style="background:${esc(color)}"></span>` : ''}${esc(name)}</button>`).join('')}
+          <button type="button" class="filter-chip add" id="new-list" title="${th('flt_new_list')}" aria-label="${th('flt_new_list')}">＋</button></div></div>
         ${items.length ? items.map((i) => `<a class="conv ${i.phone === phone ? 'on' : ''}" href="#/inbox/${encodeURIComponent(i.phone)}">
           ${avatarHtml(i.phone, i.name || i.phone, 46)}<div class="conv-body">
           <div class="conv-top"><b>${esc(i.name || i.phone)}</b><span class="small ${i.unread && !i.muted ? 'new' : 'muted'}">${esc(chatTime(i.last_at || i.last_in_at))}</span></div>
@@ -911,9 +1084,8 @@ async function renderInbox(phone) {
   $('#new-chat-btn')?.addEventListener('click', () => newChatModal(items))
   $('#list-menu-btn')?.addEventListener('click', (e) => {
     e.stopPropagation()
-    popMenu(e.currentTarget, [['starred', 'list_starred'], ['readall', 'list_mark_all'], ['archived', 'list_archived']], async (what) => {
+    popMenu(e.currentTarget, [['starred', 'list_starred'], ['readall', 'list_mark_all']], async (what) => {
       if (what === 'starred') starredAllModal()
-      else if (what === 'archived') { sessionStorage.setItem('inbox-filter', 'archived'); renderInbox(phone) }
       else if (await act(null, () => api('POST', '/api/inbox/read-all', {}))) renderInbox(phone)
     })
   })
@@ -994,16 +1166,18 @@ document.addEventListener('click', (e) => {
   $$('.msg-menu').forEach((m) => { m.hidden = true })
   $$('.pop-menu').forEach((m) => m.remove())
 })
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && location.hash.startsWith('#/inbox/')) renderInbox(inboxPhone || undefined)
-})
+// Coming back to the dashboard reads the open chat (it was not read while you were elsewhere).
+const readOpenChat = () => {
+  if (document.visibilityState === 'visible' && document.hasFocus() && location.hash.startsWith('#/inbox/')) renderInbox(inboxPhone || undefined)
+}
+document.addEventListener('visibilitychange', readOpenChat)
+window.addEventListener('focus', readOpenChat)
 document.addEventListener('error', (e) => { if (e.target.matches?.('.avatar img')) e.target.remove() }, true) // no picture: keep the initials
 
-const KIND = { bot: t('kind_bot'), phone: t('kind_phone') }
 
 // One chat bubble: text, file, the message it answers, ticks, reaction badge. A call is a centered line.
 function bubbleHtml(m) {
-  if (m.kind === 'call') return `<div class="call-pill">${esc(m.text)} · ${esc(when(m.at))}</div>`
+  if (m.kind === 'call') return `<div class="call-pill">${esc(m.text)} · ${esc(clock(m.at))}</div>`
   const out = m.direction === 'out'
   const reaction = m.reaction_them || m.reaction_me
   const body = m.deleted
@@ -1011,11 +1185,11 @@ function bubbleHtml(m) {
     : `${m.quote_text ? `<div class="quote">${esc(m.quote_text)}</div>` : ''}${mediaHtml(m.media, m.media_type)}${m.text ? `<div class="text">${waFormat(m.text)}</div>` : ''}`
   return `<div class="bubble ${out ? 'out' : ''}${reaction ? ' has-reaction' : ''}" data-id="${m.id ?? ''}">
     ${m.id ? `<button type="button" class="bubble-menu-btn" data-menu="${m.id}" aria-label="${esc(t('menu_open'))}"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="m7 10 5 5 5-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>` : ''}${body}
-    <div class="meta">${m.starred ? '<span class="star" aria-hidden="true">★</span> ' : ''}${m.edited && !m.deleted ? `${esc(t('th_edited'))} · ` : ''}${KIND[m.kind] ? `${esc(KIND[m.kind])} · ` : ''}${esc(when(m.at))}${out && !m.deleted ? ticksHtml(m.status) : ''}</div>
+    <div class="meta">${m.starred ? '<span class="star" aria-hidden="true">★</span> ' : ''}${m.edited && !m.deleted ? `${esc(t('th_edited'))} · ` : ''}${esc(clock(m.at))}${out && !m.deleted ? ticksHtml(m.status) : ''}</div>
     ${reaction ? `<span class="reaction-badge">${esc(m.reaction_them || '')}${esc(m.reaction_me || '')}</span>` : ''}</div>`
 }
 
-// ---------- chat actions: pin, mute, archive, lists, clear, delete, block, contact info ----------
+// ---------- chat actions: pin, mute, lists, clear, delete, block, contact info ----------
 let inboxPhone = '' // the chat that is open in the Inbox ('' = none)
 
 // A small menu next to a button. entries: [key, textKey, danger?].
@@ -1038,7 +1212,6 @@ function chatEntries(c, inThread) {
     ...(inThread ? [['info', 'chat_info'], ['search', 'search_chat'], ['starred', 'chat_starred']] : []),
     [c.pinned ? 'unpin' : 'pin', c.pinned ? 'chat_unpin' : 'chat_pin'],
     [c.muted ? 'unmute' : 'mute', c.muted ? 'chat_unmute' : 'chat_mute'],
-    [c.archived ? 'unarchive' : 'archive', c.archived ? 'chat_unarchive' : 'chat_archive'],
     [c.favourite ? 'unfavourite' : 'favourite', c.favourite ? 'chat_unfavourite' : 'chat_favourite'],
     ['unread', 'chat_unread'],
     ['lists', 'chat_lists'],
@@ -1075,13 +1248,40 @@ function newChatModal(items) {
   modal(`<h2>${th('newchat_title')}</h2><p class="muted">${th('newchat_text')}</p>
     <input type="text" id="nc-q" placeholder="${th('newchat_search')}" autocomplete="off">
     <div class="fw-list">${items.map((i) => `<a class="fw-row" href="#/inbox/${encodeURIComponent(i.phone)}" data-key="${esc(`${i.name || ''} ${i.phone}`.toLowerCase())}">${avatarHtml(i.phone, i.name || i.phone, 34)}<span class="grow">${esc(i.name || i.phone)}<span class="small muted"> ${esc(i.phone)}</span></span></a>`).join('')}</div>
+    <p class="muted" id="nc-none" hidden>${th('newchat_none')}</p>
     <div class="actions"><button class="btn" data-close>${th('btn_close')}</button></div>`,
   (el, close) => {
     $('#nc-q', el).addEventListener('input', (e) => {
       const q = e.target.value.trim().toLowerCase()
       $$('.fw-row', el).forEach((row) => { row.hidden = Boolean(q) && !row.dataset.key.includes(q) })
+      $('#nc-none', el).hidden = !q || $$('.fw-row', el).some((row) => !row.hidden)
     })
     $$('.fw-row', el).forEach((row) => row.addEventListener('click', close))
+  })
+}
+
+// A phone number clicked inside a chat: is it on WhatsApp, and is there a chat with it?
+async function numberModal(raw, fromPhone) {
+  modal(`<h2>${esc(raw)}</h2><p class="muted">${th('num_checking')}</p><div class="actions"><button class="btn" data-close>${th('btn_close')}</button></div>`, async (el, close) => {
+    try {
+      const r = await api('GET', `/api/number-check?number=${encodeURIComponent(raw)}&from=${encodeURIComponent(fromPhone)}`)
+      $('p', el).innerHTML = `<b>${esc(r.phone)}</b> ${th(r.exists ? 'num_on_wa' : 'num_not_on_wa')}${r.exists && !r.chat ? `<br>${th('num_no_chat')}` : ''}`
+      if (r.exists) {
+        const go = document.createElement('a')
+        go.className = 'btn primary'
+        go.href = `#/inbox/${encodeURIComponent(r.phone)}`
+        go.textContent = t(r.chat ? 'num_open' : 'num_start')
+        go.addEventListener('click', async (e) => {
+          if (!r.chat) {
+            e.preventDefault()
+            if (!(await act(go, () => api('POST', '/api/number-start', { number: raw, from: fromPhone })))) return
+            location.hash = `#/inbox/${encodeURIComponent(r.phone)}`
+          }
+          close()
+        })
+        $('.actions', el).prepend(go)
+      }
+    } catch (err) { $('p', el).textContent = err.message }
   })
 }
 
@@ -1097,9 +1297,11 @@ async function starredAllModal() {
 async function labelsModal(phone, current) {
   const { labels } = await api('GET', '/api/labels')
   const reopen = (ids) => labelsModal(phone, ids)
+  const chats = phone ? [] : (await api('GET', '/api/inbox')).items
   modal(`<h2>${th(phone ? 'lists_title' : 'flt_new_list')}</h2>
     ${phone ? `<div class="lists">${labels.length ? labels.map((l) => `<label class="list-row"><input type="checkbox" value="${l.id}" ${current.includes(l.id) ? 'checked' : ''}><span class="dot-color" style="background:${esc(l.color)}"></span><span class="grow">${esc(l.name)}</span>
       <button type="button" class="btn ghost small" data-del-list="${l.id}" data-name="${esc(l.name)}" title="${th('lists_delete')}" aria-label="${th('lists_delete')}">✕</button></label>`).join('') : `<p class="muted">${th('lists_none')}</p>`}</div>` : ''}
+    ${phone ? '' : `<div class="small muted" style="margin-top:10px">${th('lists_add_chats')}</div><div class="fw-list" id="list-chats">${chats.map((i) => `<label class="fw-row"><input type="checkbox" value="${esc(i.phone)}">${avatarHtml(i.phone, i.name || i.phone, 34)}<span class="grow">${esc(i.name || i.phone)}<span class="small muted"> ${esc(i.phone)}</span></span></label>`).join('')}</div>`}
     <div class="row" style="gap:8px;margin-top:10px"><input type="text" id="new-list-name" placeholder="${th('lists_new')}" maxlength="30"><input type="color" id="new-list-color" value="#25d366"><button type="button" class="btn small" id="add-list">${th('lists_add')}</button></div>
     <div class="actions"><button class="btn" data-close>${th('btn_cancel')}</button>${phone ? `<button class="btn primary" id="lists-save">${th('btn_save')}</button>` : ''}</div>`,
   (el, close) => {
@@ -1108,6 +1310,14 @@ async function labelsModal(phone, current) {
       const made = await act(e.target, () => api('POST', '/api/labels', { name: $('#new-list-name', el).value, color: $('#new-list-color', el).value }))
       if (!made) return
       const ids = phone ? [...checked(), made.id] : current
+      if (!phone) {
+        // Chats picked for the new list join it (they keep the lists they already had).
+        const byPhone = new Map(chats.map((i) => [i.phone, i]))
+        for (const c of $$('#list-chats input:checked', el)) {
+          const have = (byPhone.get(c.value)?.labels || []).map((l) => l.id)
+          await api('POST', `/api/inbox/${encodeURIComponent(c.value)}/labels`, { label_ids: [...have, made.id] }).catch(() => {})
+        }
+      }
       close()
       if (phone) reopen(ids)
       else renderInbox(inboxPhone || undefined)
@@ -1158,7 +1368,7 @@ function starredModal(thread) {
 
 let presenceTimer = null
 async function renderThread(phone) {
-  const seen = document.visibilityState === 'visible' ? 1 : 0 // a hidden tab does not read the chat
+  const seen = document.visibilityState === 'visible' && document.hasFocus() ? 1 : 0 // like WhatsApp Web: read only while you look at it
   const th = await api('GET', `/api/inbox/${encodeURIComponent(phone)}?seen=${seen}`)
   const box = $('#thread')
   const defaultLine = tx('pres_default', { phone: esc(th.phone), account: esc(th.account || '—') })
@@ -1168,14 +1378,12 @@ async function renderThread(phone) {
       <div class="grow"><b>${esc(th.name || th.phone)}</b><div class="small muted" id="presence-line">${defaultLine}</div></div>
       ${th.opted_out ? `<span class="pill bad">${tx('th_said_stop')}</span>` : ''}
       <button type="button" class="list-btn" id="add-list-btn" aria-haspopup="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h14v17l-7-4-7 4z"/></svg><span>${tx('add_to_list')}</span><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="m7 10 5 5 5-5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
-      <button type="button" class="icon-btn" id="call-video-btn" aria-label="${tx('call_video')}" title="${tx('call_video')}"><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><rect x="3" y="6" width="12" height="12" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="m15 10.5 6-3.5v10l-6-3.5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg></button>
-      <button type="button" class="icon-btn" id="call-voice-btn" aria-label="${tx('call_voice')}" title="${tx('call_voice')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M6.6 3.5 9 3l1.6 4-1.7 1.4a11 11 0 0 0 5.7 5.7l1.4-1.7 4 1.6-.5 2.4a2.5 2.5 0 0 1-2.5 2A15.5 15.5 0 0 1 4.6 6 2.5 2.5 0 0 1 6.6 3.5z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></svg></button>
       <button type="button" class="icon-btn" id="chat-search-btn" aria-label="${tx('search_chat')}" title="${tx('search_chat')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6" fill="none" stroke="currentColor" stroke-width="2"/><path d="m15 15 5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
       <button type="button" class="icon-btn" id="chat-menu-btn" aria-label="${tx('chat_menu')}" title="${tx('chat_menu')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="12" cy="5" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="19" r="1.8" fill="currentColor"/></svg></button></div>
     <div class="chat-search" id="chat-search" hidden><input type="text" id="cs-input" placeholder="${tx('search_placeholder')}" autocomplete="off"><span class="small muted" id="cs-count"></span>
       <button type="button" class="icon-btn" id="cs-prev" aria-label="${tx('search_prev')}">↑</button><button type="button" class="icon-btn" id="cs-next" aria-label="${tx('search_next')}">↓</button>
       <button type="button" class="icon-btn" id="cs-close" aria-label="${tx('search_close')}">✕</button></div>
-    <div class="msgs" id="msgs">${th.messages.map(bubbleHtml).join('')}</div>
+    <div class="msgs" id="msgs"><div class="older-row"><button type="button" class="btn small" id="older-btn">${tx('older_button')}</button></div>${bubblesHtml(th.messages)}</div>
     <div class="compose">${th.opted_out ? `<p class="small" style="color:var(--danger);margin:0">${tx('th_opted_out')}</p>`
       : th.blocked ? `<p class="small row" style="color:var(--warn);margin:0">${tx('th_blocked')} <button type="button" class="btn small" id="unblock-btn">${tx('th_unblock')}</button></p>`
       : th.conn_state !== 'connected' ? `<p class="small" style="color:var(--warn);margin:0">${tx('th_not_connected', { account: esc(th.account || t('th_the_account')) })}</p>` : ''}
@@ -1189,9 +1397,7 @@ async function renderThread(phone) {
         <button type="button" data-pick="image/webp" data-sticker="1">${tx('att_sticker')}</button>
         <button type="button" data-extra="place">${tx('att_location')}</button>
         <button type="button" data-extra="contact">${tx('att_contact')}</button>
-        <button type="button" data-extra="poll">${tx('att_poll')}</button>
-        <button type="button" data-extra="voice">${tx('att_voice_link')}</button>
-        <button type="button" data-extra="video">${tx('att_video_link')}</button></div>
+        <button type="button" data-extra="poll">${tx('att_poll')}</button></div>
       <input type="file" id="attach-file" hidden>
       <div class="composer">
         <button type="button" class="icon-btn" id="attach-btn" aria-label="${tx('th_attach')}" title="${tx('th_attach')}" ${canReply ? '' : 'disabled'}>
@@ -1352,7 +1558,7 @@ async function renderThread(phone) {
     const answering = replyTo
     replyTo = null
     showReplyBar()
-    bubble.innerHTML = `${answering ? `<div class="quote">${esc(answering.text)}</div>` : ''}${localMedia}${text.trim() ? `<div class="text">${waFormat(text)}</div>` : ''}<div class="meta">${esc(when(new Date().toISOString()))}${ticksHtml('pending')}</div>`
+    bubble.innerHTML = `${answering ? `<div class="quote">${esc(answering.text)}</div>` : ''}${localMedia}${text.trim() ? `<div class="text">${waFormat(text)}</div>` : ''}<div class="meta">${esc(clock(new Date().toISOString()))}${ticksHtml('pending')}</div>`
     msgs.append(bubble)
     msgs.scrollTop = msgs.scrollHeight
     input.focus()
@@ -1374,7 +1580,7 @@ async function renderThread(phone) {
       .finally(() => { inflight -= 1 })
       .then(() => { $('.ticks', bubble).outerHTML = ticksHtml('server_ack') })
       .catch((err) => {
-        $('.meta', bubble).innerHTML = `<span style="color:var(--danger)">${tx('th_not_sent')}</span>`
+        $('.meta', bubble).innerHTML = `<span style="color:var(--danger)">${tx('th_not_sent')}</span>${ticksHtml('error')}`
         toast(err.message, true)
         if (!input.value) { input.value = text; grow() } // give the text back to retry
       })
@@ -1396,9 +1602,7 @@ async function renderThread(phone) {
   $$('#attach-menu [data-extra]').forEach((b) => b.addEventListener('click', async () => {
     togglePanel(null)
     const kind = b.dataset.extra
-    if (kind === 'voice' || kind === 'video') {
-      if (await sendExtra(b, 'call-link', { kind })) toast(t('call_link_sent'))
-    } else if (kind === 'place') {
+    if (kind === 'place') {
       modal(`<h2>${tx('loc_title')}</h2><div class="stack">
         <button type="button" class="btn small" id="loc-mine">${tx('loc_mine')}</button>
         <div class="form-grid"><label class="f">${tx('loc_lat')}<input type="text" id="loc-lat" inputmode="decimal" placeholder="23.8103"></label>
@@ -1483,6 +1687,7 @@ async function renderThread(phone) {
   function openMenu(m, button) {
     const own = m.direction === 'out'
     const live = Boolean(m.wa_id) && canReply && !m.deleted
+    const failed = own && m.status === 'error' && !m.wa_id && m.text && !m.media && canReply
     const young = Date.now() - new Date(m.at).getTime() <= 15 * 60 * 1000
     const items = [
       live && ['reply', 'menu_reply'],
@@ -1490,6 +1695,7 @@ async function renderThread(phone) {
       !m.deleted && (m.text || m.media) && ['forward', 'menu_forward'],
       !m.deleted && ['star', m.starred ? 'menu_unstar' : 'menu_star'],
       live && own && !m.media && young && ['edit', 'menu_edit'],
+      failed && ['resend', 'menu_resend'],
       ['delete', 'menu_delete'],
     ].filter(Boolean)
     menu.innerHTML = `${live ? `<div class="msg-react">${['👍', '❤️', '😂', '😮', '😢', '🙏'].map((e) => `<button type="button" data-react="${e}" class="${m.reaction_me === e ? 'on' : ''}">${e}</button>`).join('')}</div>` : ''}
@@ -1511,6 +1717,12 @@ async function renderThread(phone) {
     if (what === 'reply') {
       replyTo = { wa_id: m.wa_id, from_me: m.direction === 'out', text: shownText(m).slice(0, 300) }
       showReplyBar()
+    } else if (what === 'resend') {
+      // A failed text: send it again, and drop the failed copy when it goes out.
+      if (await act(null, () => api('POST', `/api/inbox/${encodeURIComponent(phone)}/reply`, { text: m.text }))) {
+        await api('POST', `/api/messages/${m.id}/delete`, { everyone: false }).catch(() => {})
+        refreshChat()
+      }
     } else if (what === 'copy') {
       await navigator.clipboard?.writeText(m.text).then(() => toast(t('copied')), () => {})
     } else if (what === 'star') {
@@ -1554,6 +1766,8 @@ async function renderThread(phone) {
     }
   }
   msgs.addEventListener('click', (e) => {
+    const num = e.target.closest('.wa-num')
+    if (num) { e.preventDefault(); numberModal(num.dataset.num, phone); return }
     const button = e.target.closest('[data-menu]')
     if (button) { e.stopPropagation(); const m = byId.get(button.dataset.menu); if (m) openMenu(m, button) }
   })
@@ -1591,20 +1805,15 @@ async function renderThread(phone) {
       openSearch: () => { search.hidden = false; $('#cs-input').focus() },
     }))
   })
-  // Calls cannot be placed from here: offer a call link, or open the chat in the WhatsApp app
-  const callWindow = (kind) => modal(`<h2>${tx(kind === 'voice' ? 'call_voice' : 'call_video')}</h2><p class="muted">${tx('call_modal_text')}</p>
-    <div class="stack">
-      <button type="button" class="btn primary" id="call-link-go" ${canReply ? '' : 'disabled'}>${tx(kind === 'voice' ? 'call_send_voice' : 'call_send_video')}</button>
-      <p class="small muted" style="margin:0">${tx('call_send_hint')}</p>
-      <a class="btn" id="call-open-wa" href="https://wa.me/${esc(String(th.phone).replace(/\D/g, ''))}" target="_blank" rel="noopener">${tx('call_open_wa')}</a>
-      <p class="small muted" style="margin:0">${tx('call_open_wa_hint', { account: esc(th.account_phone || th.account || '') })}</p></div>
-    <div class="actions"><button class="btn" data-close>${tx('btn_close')}</button></div>`,
-  (el, close) => $('#call-link-go', el).addEventListener('click', async (e) => {
-    if (await sendExtra(e.target, 'call-link', { kind }, close)) toast(t('call_link_sent'))
-  }))
-  $('#call-voice-btn').addEventListener('click', () => callWindow('voice'))
-  $('#call-video-btn').addEventListener('click', () => callWindow('video'))
   // "Add to list": tick or untick the lists of this chat right here
+  // Older messages: the phone sends them a few seconds later; the live refresh then shows them.
+  $('#older-btn').addEventListener('click', async (e) => {
+    const btn = e.currentTarget
+    btn.textContent = t('older_asking')
+    const done = await act(btn, () => api('POST', `/api/inbox/${encodeURIComponent(phone)}/load-older`, {}), t('older_sent'))
+    setTimeout(() => { btn.textContent = t('older_button'); btn.disabled = false }, done ? 15000 : 0)
+    if (done) btn.disabled = true
+  })
   $('#add-list-btn').addEventListener('click', async (e) => {
     e.stopPropagation()
     $$('.pop-menu').forEach((m) => m.remove())
@@ -1639,38 +1848,6 @@ async function renderThread(phone) {
   refreshFoot()
 }
 
-// ---------- activity ----------
-async function renderActivity() {
-  const f = JSON.parse(sessionStorage.getItem('act-f') || '{}')
-  const accounts = (await api('GET', '/api/accounts')).accounts
-  const qs = new URLSearchParams({ limit: 300, ...Object.fromEntries(Object.entries(f).filter(([, v]) => v)) })
-  const { rows } = await api('GET', `/api/audit?${qs}`)
-  view.innerHTML = `
-    <div class="page-head"><h1 class="grow">${th('act_title')}</h1></div>
-    <p class="muted">${th('act_intro')}</p>
-    <div class="card row">
-      <select id="f-level" style="width:auto"><option value="">${th('act_all_levels')}</option>
-        ${['info', 'warn', 'error'].map((l) => `<option ${f.level === l ? 'selected' : ''}>${l}</option>`).join('')}</select>
-      <select id="f-account" style="width:auto"><option value="">${th('act_all_accounts')}</option>
-        ${accounts.map((a) => `<option value="${esc(a.id)}" ${f.account === a.id ? 'selected' : ''}>${esc(a.label)}</option>`).join('')}</select>
-      <input type="text" id="f-q" placeholder="${th('act_search')}" value="${esc(f.q || '')}" style="max-width:260px"></div>
-    <div class="card tw"><table class="stack-sm"><thead><tr><th>${th('act_col_when')}</th><th>${th('act_col_what')}</th><th>${th('act_col_by')}</th><th>${th('act_col_account')}</th><th>${th('act_col_campaign')}</th><th>${th('act_col_phone')}</th><th>${th('act_col_detail')}</th></tr></thead><tbody>
-      ${rows.map((r) => `<tr><td class="nowrap small">${when(r.at)}</td>
-        <td class="nowrap"><span class="pill ${r.level === 'error' ? 'bad' : r.level === 'warn' ? 'warn' : 'plain'}">${esc(label(r.action))}</span></td>
-        <td class="small">${esc(r.actor || '')}</td><td class="small">${esc(r.account || '')}</td><td class="small">${esc(r.campaign || '')}</td>
-        <td class="mono nowrap">${esc(r.phone || '')}</td><td class="small muted">${esc(r.detail)}</td></tr>`).join('') || `<tr><td colspan="7" class="muted">${th('act_nothing')}</td></tr>`}
-    </tbody></table></div>`
-  const apply = () => {
-    sessionStorage.setItem('act-f', JSON.stringify({ level: $('#f-level').value, account: $('#f-account').value, q: $('#f-q').value }))
-    renderActivity()
-  }
-  $('#f-level').addEventListener('change', apply)
-  $('#f-account').addEventListener('change', apply)
-  let searchTimer = null
-  $('#f-q').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(apply, 400) })
-  every(15000, renderActivity)
-}
-
 // ---------- calls ----------
 const CALL_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.6 3.5 9 3l1.6 4-1.7 1.4a11 11 0 0 0 5.7 5.7l1.4-1.7 4 1.6-.5 2.4a2.5 2.5 0 0 1-2.5 2A15.5 15.5 0 0 1 4.6 6 2.5 2.5 0 0 1 6.6 3.5z"/></svg>'
 const VIDEO_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="6" width="12" height="12" rx="2.5"/><path d="m15 10.5 6-3.5v10l-6-3.5z"/></svg>'
@@ -1678,7 +1855,6 @@ async function renderCalls() {
   const { items } = await api('GET', '/api/calls')
   view.innerHTML = `
     <div class="page-head"><h1 class="grow">${th('calls_title')}</h1></div>
-    <p class="muted">${th('calls_intro')}</p>
     <div class="card list-card">${items.length ? items.map((c) => `<div class="call-row">${avatarHtml(c.phone, c.name || c.phone, 44)}
       <div class="grow"><b>${esc(c.name || c.phone)}</b>
         <div class="small ${c.status === 'missed' ? 'bad-text' : 'muted'}">${c.video ? VIDEO_ICON : CALL_ICON} ${esc(t(c.video ? 'calls_video' : 'calls_voice'))} · ${esc(t(`call_status_${c.status || 'incoming'}`))} · ${esc(c.account || '')}</div></div>
@@ -1695,7 +1871,6 @@ async function renderMedia() {
   const tabs = ['all', 'photos', 'videos', 'audio', 'documents']
   view.innerHTML = `
     <div class="page-head"><h1 class="grow">${th('media_title')}</h1></div>
-    <p class="muted">${th('media_intro')}</p>
     <div class="filter-chips" style="margin-bottom:12px">${tabs.map((k) => `<button type="button" class="filter-chip${kind === k ? ' on' : ''}" data-kind="${k}">${esc(t(`mtab_${k}`))}</button>`).join('')}</div>
     ${items.length ? `<div class="media-grid">${items.map((m) => {
     const src = `/api/media/${encodeURIComponent(m.media)}`
@@ -1716,7 +1891,6 @@ async function renderTools() {
   const { labels } = await api('GET', '/api/labels')
   view.innerHTML = `
     <div class="page-head"><h1 class="grow">${th('tools_title')}</h1></div>
-    <p class="muted">${th('tools_intro')}</p>
     <div class="card"><h2>${th('tools_lists')}</h2><p class="small muted">${th('tools_lists_text')}</p>
       ${labels.length ? labels.map((l) => `<div class="list-row"><span class="dot-color" style="background:${esc(l.color)}"></span><span class="grow">${esc(l.name)}</span>
         <span class="small muted">${th('tools_list_chats', { n: l.chats })}</span>
@@ -1767,39 +1941,37 @@ async function renderSettings() {
   const zones = ['America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles', 'America/Toronto',
     'America/Vancouver', 'Europe/London', 'Australia/Sydney', 'Australia/Melbourne', 'Australia/Brisbane', 'Australia/Perth', 'UTC']
   view.innerHTML = `
+    <div class="settings">
     <div class="page-head"><h1 class="grow">${th('set_title')}</h1></div>
-    <p class="muted">${th('set_intro')}</p>
     <details class="adv"><summary>${th('set_safety')}</summary>
     <div class="card"><h2>${th('set_hours')}</h2>
       <p class="small muted">${th('set_hours_text')}</p>
-      <div class="tw"><table><thead><tr><th>${th('set_col_country')}</th><th>${th('set_col_start')}</th><th>${th('set_col_end')}</th><th>${th('set_col_zone')}</th></tr></thead><tbody>
-      ${COUNTRIES.map((k) => { const w = s.windows[k] || { start: '', end: '', tz: '' }; return `<tr><td><b>${k}</b></td>
-        <td><input type="text" data-w="${k}:start" value="${esc(w.start)}" placeholder="13:00" style="width:90px"></td>
-        <td><input type="text" data-w="${k}:end" value="${esc(w.end)}" placeholder="16:00" style="width:90px"></td>
-        <td><select data-w="${k}:tz">${[...new Set([w.tz, ...zones])].filter(Boolean).map((z) => `<option ${z === w.tz ? 'selected' : ''}>${esc(z)}</option>`).join('')}</select></td></tr>` }).join('')}
+      <div class="tw"><table class="hours"><thead><tr><th>${th('set_col_country')}</th><th>${th('set_col_start')}</th><th>${th('set_col_end')}</th><th>${th('set_col_zone')}</th></tr></thead><tbody>
+      ${COUNTRIES.map((k) => { const w = s.windows[k] || { start: '', end: '', tz: '' }; return `<tr><td data-label="${esc(t('set_col_country'))}"><b>${k}</b></td>
+        <td data-label="${esc(t('set_col_start'))}"><input type="text" data-w="${k}:start" value="${esc(w.start)}" placeholder="13:00"></td>
+        <td data-label="${esc(t('set_col_end'))}"><input type="text" data-w="${k}:end" value="${esc(w.end)}" placeholder="16:00"></td>
+        <td data-label="${esc(t('set_col_zone'))}"><select data-w="${k}:tz">${[...new Set([w.tz, ...zones])].filter(Boolean).map((z) => `<option ${z === w.tz ? 'selected' : ''}>${esc(z)}</option>`).join('')}</select></td></tr>` }).join('')}
       </tbody></table></div>
       <h3>${th('set_days')}</h3>
       <div class="row">${DAYS.map((d, i) => `<label class="check"><input type="checkbox" data-day="${i}" ${s.send_days.includes(i) ? 'checked' : ''}> ${d}</label>`).join('')}</div>
-      <div class="row" style="margin-top:12px"><button class="btn primary" id="save-win">${th('set_save_hours')}</button></div></div>
+      <div class="row"><button class="btn primary" id="save-win">${th('set_save_hours')}</button></div></div>
 
     <div class="card"><h2>${th('set_plan')}</h2>
       <p class="small muted">${th('set_plan_text')}</p>
-      <div class="tw"><table><thead><tr><th>${th('set_col_from_day')}</th><th>${th('set_col_cap')}</th><th></th></tr></thead><tbody id="warm">
-        ${s.risk.warmup.map((r) => warmRow(r)).join('')}</tbody></table></div>
-      <div class="row" style="margin-top:8px"><button class="btn small" id="add-warm">${th('btn_add_step')}</button></div>
-      <label class="check" style="margin-top:12px"><input type="checkbox" id="rest_day" ${s.risk.rest_day ? 'checked' : ''}> ${th('set_rest_day')}</label>
-      <label class="check" style="margin-top:6px"><input type="checkbox" id="read_receipts" ${s.risk.send_read_receipts ? 'checked' : ''}> ${th('set_read_receipts')}</label>
-      <label class="check" style="margin-top:6px"><input type="checkbox" id="require_proxy" ${s.risk.require_proxy ? 'checked' : ''}> ${th('set_require_proxy')}</label>
+      <div class="check-list">
+        <label class="check"><input type="checkbox" id="rest_day" ${s.risk.rest_day ? 'checked' : ''}> ${th('set_rest_day')}</label>
+        <label class="check"><input type="checkbox" id="read_receipts" ${s.risk.send_read_receipts ? 'checked' : ''}> ${th('set_read_receipts')}</label>
+        <label class="check"><input type="checkbox" id="require_proxy" ${s.risk.require_proxy ? 'checked' : ''}> ${th('set_require_proxy')}</label></div>
       ${RISK_FIELDS.map(([title, fields]) => `<h3>${title}</h3><div class="form-grid">${fields.map(([k, l, h]) => `
         <label class="f">${esc(l)}${h ? `<span class="hint">${esc(h)}</span>` : ''}<input type="number" step="any" data-risk="${k}" value="${s.risk[k]}"></label>`).join('')}</div>`).join('')}
-      <div class="row" style="margin-top:14px"><button class="btn primary" id="save-risk">${th('set_save_plan')}</button></div></div>
+      <div class="row"><button class="btn primary" id="save-risk">${th('set_save_plan')}</button></div></div>
 
     <div class="card"><h2>${th('set_words')}</h2>
       <div class="form-grid">
         <label class="f">${th('set_stop_words')}<span class="hint">${th('set_stop_words_hint')}</span><textarea rows="7" id="w-opt">${esc(s.opt_out_words.join('\n'))}</textarea></label>
         <label class="f">${th('set_stop_phrases')}<span class="hint">${th('set_stop_phrases_hint')}</span><textarea rows="7" id="w-phr">${esc(s.opt_out_phrases.join('\n'))}</textarea></label>
         <label class="f">${th('set_complaints')}<span class="hint">${th('set_complaints_hint')}</span><textarea rows="7" id="w-neg">${esc(s.negative_words.join('\n'))}</textarea></label></div>
-      <div class="row" style="margin-top:12px"><button class="btn primary" id="save-words">${th('set_save_words')}</button></div></div>
+      <div class="row"><button class="btn primary" id="save-words">${th('set_save_words')}</button></div></div>
 
     </details>
     <div class="grid g2" id="alerts-backups">
@@ -1810,15 +1982,16 @@ async function renderSettings() {
           <label class="f">${th('set_tg_chat')}<input type="text" id="tg-chat" value="${esc(s.alerts.telegram_chat)}"></label>
           <label class="f">${th('set_ntfy')}<span class="hint">${th('set_ntfy_hint')}</span><input type="url" id="push" value="${esc(s.alerts.push_url)}"></label>
           <label class="check"><input type="checkbox" id="msg-alerts" ${s.alerts.messages ? 'checked' : ''}> ${th('set_msg_alerts')}</label></div>
-        <div class="row" style="margin-top:12px"><button class="btn primary" id="save-alerts">${th('btn_save')}</button><button class="btn" id="test-alerts">${th('set_send_test')}</button></div></div>
+        <div class="row"><button class="btn primary" id="save-alerts">${th('btn_save')}</button><button class="btn" id="test-alerts">${th('set_send_test')}</button></div></div>
       <div class="card"><h2>${th('set_backups')}</h2>
-        <p class="small muted">${th('set_backups_text', { last: b.last ? when(b.last) : th('set_never'), dir: esc(b.dir) })}</p>
+        <p class="small muted">${th('set_backups_text', { last: b.last ? when(b.last) : th('set_never') })}</p>
         ${b.items.slice(0, 6).map((i) => `<div class="small row"><span class="mono grow">${esc(i.name)}</span><span class="muted">${i.size_kb} KB</span></div>`).join('') || `<p class="small muted">${th('set_no_backups')}</p>`}
-        <div class="row" style="margin-top:12px"><button class="btn" id="backup">${th('set_backup_now')}</button></div></div>
+        <div class="row"><button class="btn" id="backup">${th('set_backup_now')}</button></div></div>
     </div>
     <div class="card" id="team"><h2>${th('team_title')}</h2><p class="small muted">${th('set_loading')}</p></div>
     <div class="card"><h2>${th('set_mode')}</h2><p class="small muted">${th('set_mode_now')} <b>${s.dry_run ? th('set_mode_test') : th('set_mode_live')}</b>${s.enabled ? '' : ` · <b>${th('set_mode_disabled')}</b>`}.
-      ${th('set_mode_change')}</p></div>`
+      ${th('set_mode_change')}</p></div>
+    </div>`
 
   $('#save-win').addEventListener('click', (e) => {
     const windows = {}
@@ -1826,10 +1999,8 @@ async function renderSettings() {
     const send_days = $$('[data-day]').filter((i) => i.checked).map((i) => Number(i.dataset.day))
     act(e.target, () => api('POST', '/api/settings', { windows, send_days }), t('set_hours_saved'))
   })
-  $('#add-warm').addEventListener('click', () => $('#warm').insertAdjacentHTML('beforeend', warmRow({ from_day: '', cap: '' })))
-  $('#warm').addEventListener('click', (e) => e.target.matches('[data-rmw]') && e.target.closest('tr').remove())
   $('#save-risk').addEventListener('click', (e) => {
-    const risk = { rest_day: $('#rest_day').checked, send_read_receipts: $('#read_receipts').checked, require_proxy: $('#require_proxy').checked, warmup: $$('#warm tr').map((tr) => ({ from_day: Number($('[data-f]', tr).value), cap: Number($('[data-c]', tr).value) })) }
+    const risk = { rest_day: $('#rest_day').checked, send_read_receipts: $('#read_receipts').checked, require_proxy: $('#require_proxy').checked }
     $$('[data-risk]').forEach((i) => { risk[i.dataset.risk] = Number(i.value) })
     act(e.target, () => api('POST', '/api/settings', { risk }), t('set_saved'))
   })
@@ -1875,10 +2046,10 @@ async function renderTeam() {
           <button class="btn small ghost" data-u="${u.id}" data-do="role" data-role="${u.role === 'admin' ? 'agent' : 'admin'}">${u.role === 'admin' ? th('team_make_inbox') : th('team_make_admin')}</button>
           <button class="btn small ghost" data-u="${u.id}" data-do="toggle" data-off="${u.disabled ? 0 : 1}">${u.disabled ? th('team_enable') : th('team_disable')}</button>
           <button class="btn small danger" data-u="${u.id}" data-do="del">${th('btn_delete')}</button></td></tr>`).join('')}</tbody></table></div>` : `<p class="small muted">${th('team_none')}</p>`}
-    <div class="form-grid" style="margin-top:10px"><label class="f">${th('team_name')}<input type="text" id="u-name" maxlength="32" autocomplete="off"></label>
+    <div class="form-grid" style="margin-top:14px"><label class="f">${th('team_name')}<input type="email" id="u-name" maxlength="100" autocomplete="off" placeholder="name@company.com"></label>
       <label class="f">${th('team_password')}<span class="hint">${th('team_password_hint')}</span><input type="password" id="u-pw" autocomplete="new-password"></label>
       <label class="f">${th('team_role')}<select id="u-role"><option value="agent">${th('team_role_inbox')}</option><option value="admin">${th('team_role_admin')}</option></select></label></div>
-    <div class="row" style="margin-top:10px"><button class="btn primary" id="u-add">${th('team_add')}</button></div>`
+    <div class="row"><button class="btn primary" id="u-add">${th('team_add')}</button></div>`
   $('#u-add', box).addEventListener('click', async (e) => {
     const res = await act(e.target, () => api('POST', '/api/users', { username: $('#u-name', box).value, password: $('#u-pw', box).value, role: $('#u-role', box).value }), t('team_added'))
     if (!res) return
@@ -1901,10 +2072,6 @@ async function renderTeam() {
     renderTeam()
   }))
 }
-const warmRow = (r) => `<tr><td><input type="number" min="1" data-f value="${r.from_day}" style="width:100px"></td>
-  <td><input type="number" min="1" data-c value="${r.cap}" style="width:100px"></td>
-  <td><button class="btn ghost small" data-rmw>${th('btn_remove')}</button></td></tr>`
-
 // ---------- start ----------
 applyTexts()
 document.title = t('app_name')

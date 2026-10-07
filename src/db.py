@@ -231,7 +231,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_wa ON messages (wa_id);
 CREATE INDEX IF NOT EXISTS idx_audit_at ON audit (at);
 """
 
-COUNTRIES = ["US", "CA", "UK", "AU"]
+COUNTRIES = ["US", "CA", "UK", "AU", "NL", "IE", "DK", "SE", "BE", "FI", "SG"]
 
 # Recipient-local best-response blocks. Each window is chosen so it is business
 # hours in every main zone of that country (US/CA: east 13-16 = west 10-13;
@@ -241,6 +241,14 @@ DEFAULT_WINDOWS = {
     "UK": {"start": "11:00", "end": "14:00", "tz": "Europe/London"},
     "CA": {"start": "13:00", "end": "16:00", "tz": "America/Toronto"},
     "US": {"start": "13:00", "end": "16:00", "tz": "America/New_York"},
+    # one time zone each: 11-14 local
+    "NL": {"start": "11:00", "end": "14:00", "tz": "Europe/Amsterdam"},
+    "IE": {"start": "11:00", "end": "14:00", "tz": "Europe/Dublin"},
+    "DK": {"start": "11:00", "end": "14:00", "tz": "Europe/Copenhagen"},
+    "SE": {"start": "11:00", "end": "14:00", "tz": "Europe/Stockholm"},
+    "BE": {"start": "11:00", "end": "14:00", "tz": "Europe/Brussels"},
+    "FI": {"start": "11:00", "end": "14:00", "tz": "Europe/Helsinki"},
+    "SG": {"start": "11:00", "end": "14:00", "tz": "Asia/Singapore"},
 }
 
 DEFAULT_RISK = {
@@ -316,6 +324,9 @@ current_actor: contextvars.ContextVar = contextvars.ContextVar("current_actor", 
 # Columns added after the first release: (table, column, definition).
 ADDED_COLUMNS = [
     ("accounts", "warmup", "TEXT"),
+    ("accounts", "warmup_custom", "INTEGER NOT NULL DEFAULT 0"),  # 1 = day-by-day calendar set by the owner (no rules applied)
+    ("accounts", "manual_cap", "INTEGER"),  # daily cap typed by the owner (NULL = follow the warm-up plan)
+    ("accounts", "followup_cap", "INTEGER"),  # most follow-ups per 24 h (NULL = only the daily limit)
     ("accounts", "warmup_hold_day", "INTEGER"),
     ("accounts", "proxy", "TEXT"),
     ("leads", "tz", "TEXT NOT NULL DEFAULT ''"),
@@ -344,6 +355,7 @@ ADDED_COLUMNS = [
     ("conversations", "about_at", "TEXT"),
     ("conversations", "jid", "TEXT"),
     ("conversations", "read_synced_at", "TEXT"),
+    ("conversations", "started_at", "TEXT"),  # a chat the owner started from a number seen in a chat (checked on WhatsApp)
 ]
 
 # States that mean "a message went out, or may have" — they count toward limits.
@@ -379,9 +391,32 @@ def init(path: Path) -> None:
                         zone = zones.lead_zone(row["country"], row["phone"], json.loads(row["data"] or "{}"))
                         if zone:
                             conn.execute("UPDATE leads SET tz=? WHERE id=?", (zone, row["id"]))
+        conn.execute("UPDATE messages SET status='server_ack' WHERE direction='out' AND kind='phone' AND (status IS NULL OR status='')")
+        # A message the server accepted is one tick, never a clock (older rows were left on "pending").
+        conn.execute("UPDATE messages SET status='server_ack' WHERE direction='out' AND status='pending' AND wa_id IS NOT NULL")
+        # A chat's "their last message" time can never be later than their newest saved message (re-timed messages).
+        conn.execute("UPDATE conversations SET last_in_at=(SELECT MAX(m.at) FROM messages m WHERE m.phone=conversations.phone "
+                     "AND m.direction='in' AND m.kind='incoming') WHERE last_in_at > (SELECT MAX(m.at) FROM messages m "
+                     "WHERE m.phone=conversations.phone AND m.direction='in' AND m.kind='incoming')")
+        # Ticks for older rows: your own "message yourself" chat is read; anything sent before their last message
+        # was delivered; everything sent before a read (or delivered) message in a chat counts as that too.
+        conn.execute("UPDATE messages SET status='read' WHERE direction='out' AND wa_id IS NOT NULL "
+                     "AND status IN ('pending','server_ack','delivered') AND phone IN (SELECT phone FROM accounts WHERE phone IS NOT NULL)")
+        conn.execute("UPDATE messages SET status='delivered' WHERE direction='out' AND wa_id IS NOT NULL "
+                     "AND status IN ('pending','server_ack') AND at <= (SELECT MAX(m2.at) FROM messages m2 "
+                     "WHERE m2.phone=messages.phone AND m2.direction='in' AND m2.kind='incoming')")
+        for best, lower in (("read", "'pending','server_ack','delivered'"), ("delivered", "'pending','server_ack'")):
+            conn.execute(f"UPDATE messages SET status='{best}' WHERE direction='out' AND wa_id IS NOT NULL AND status IN ({lower}) "
+                         f"AND at <= (SELECT MAX(m2.at) FROM messages m2 WHERE m2.phone=messages.phone AND m2.direction='out' "
+                         f"AND m2.status='{best}')")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_zone ON leads (campaign_id, country, tz)")
         for key, value in DEFAULT_SETTINGS.items():
             conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (key, value))
+        # Countries added in later versions get their default send window. A window you set is never touched.
+        saved = json.loads(conn.execute("SELECT value FROM settings WHERE key='country_windows'").fetchone()[0])
+        missing = {code: w for code, w in DEFAULT_WINDOWS.items() if code not in saved}
+        if missing:
+            conn.execute("UPDATE settings SET value=? WHERE key='country_windows'", (json.dumps({**saved, **missing}),))
         # New risk keys added in later versions get their defaults.
         risk = json.loads(conn.execute("SELECT value FROM settings WHERE key='risk'").fetchone()[0])
         merged = {**DEFAULT_RISK, **risk}
@@ -476,7 +511,7 @@ def audit(action: str, detail: str = "", level: str = "info", account_id: str | 
 
 # --- accounts ----------------------------------------------------------------
 
-ACCOUNT_EDITABLE = ("label", "warmup_offset", "warmup", "cap_override", "delay_min", "delay_max", "proxy")
+ACCOUNT_EDITABLE = ("label", "warmup_offset", "warmup", "cap_override", "warmup_custom", "manual_cap", "followup_cap", "delay_min", "delay_max", "proxy")
 
 
 def list_accounts(include_retired: bool = False) -> list[dict]:
@@ -682,7 +717,7 @@ def get_user(user_id: int | None = None, username: str | None = None) -> dict | 
         if user_id is not None:
             row = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
         else:
-            row = conn.execute("SELECT * FROM users WHERE username=?", ((username or "").strip(),)).fetchone()
+            row = conn.execute("SELECT * FROM users WHERE username=? COLLATE NOCASE", ((username or "").strip(),)).fetchone()
         return dict(row) if row else None
     finally:
         conn.close()
@@ -705,6 +740,8 @@ def count_users(role: str | None = None, active_only: bool = True) -> int:
 def create_user(username: str, password_hash: str, role: str) -> int:
     conn = connect()
     try:
+        if conn.execute("SELECT 1 FROM users WHERE username=? COLLATE NOCASE", (username,)).fetchone():
+            raise ValueError(msg("user_name_taken", name=repr(username)))
         cur = conn.execute(
             "INSERT INTO users (username, password_hash, role, created_at) VALUES (?, ?, ?, ?)",
             (username, password_hash, role, utcnow()),
