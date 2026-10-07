@@ -39,7 +39,7 @@ def deliver(text: str, cfg: dict | None = None) -> list[str]:
             errors.append(f"telegram: {exc}")
     if cfg.get("push_url"):
         try:
-            _post(cfg["push_url"], text.encode(), {"content-type": "text/plain", "Title": "WA Messenger"})
+            _post(cfg["push_url"], text.encode(), {"content-type": "text/plain", "Title": "Warmline"})
             done.append("push")
         except Exception as exc:  # noqa: BLE001
             errors.append(f"push: {exc}")

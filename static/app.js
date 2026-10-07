@@ -178,7 +178,7 @@ let current = ''
 const routes = {
   overview: renderOverview, accounts: renderAccounts, campaigns: renderCampaigns,
   inbox: renderInbox, contacts: renderContacts, checker: renderChecker, settings: renderSettings,
-  calls: renderCalls, media: renderMedia, tools: renderTools,
+  calls: renderCalls, media: renderMedia, tools: renderTools, guide: renderGuide,
 }
 
 let me = { role: 'admin', auth: false }
@@ -229,9 +229,7 @@ async function refreshFoot() {
       badge.textContent = o.unread
     })
     $('#side-foot').innerHTML = `
-      <div>${o.dry_run ? `<span class="pill warn" title="${th('foot_test_mode_tip')}">${th('foot_test_mode')}</span>` : `<span class="pill ok">${th('foot_live')}</span>`}
-        ${o.kill_switch ? `<span class="pill bad">${th('foot_kill_on')}</span>` : ''}</div>
-      <div>${th('foot_link')} ${o.gateway_ok ? th('foot_link_running') : `<span style="color:var(--danger)">${th('foot_link_down')}</span>`}</div>
+      ${o.kill_switch ? `<div><span class="pill bad">${th('foot_kill_on')}</span></div>` : ''}
       ${o.auth ? `<div>${esc(o.user || '')}${o.role !== 'admin' ? ` ${th('foot_inbox_role')}` : ''} · <a href="#" id="side-logout">${th('foot_logout')}</a></div>` : ''}`
     $('#side-logout')?.addEventListener('click', async (e) => {
       e.preventDefault()
@@ -254,9 +252,7 @@ $('#profile-btn').addEventListener('click', (e) => {
   const menu = document.createElement('div')
   menu.className = 'msg-menu pop-menu profile-menu'
   menu.innerHTML = `${me.role === 'admin' ? `<a class="msg-item" href="#/accounts">${esc(t('profile_numbers'))}</a>` : ''}
-    <div class="menu-info small">${me.dry_run ? `<span class="pill warn" title="${esc(t('foot_test_mode_tip'))}">${esc(t('foot_test_mode'))}</span>` : `<span class="pill ok">${esc(t('foot_live'))}</span>`}
-      ${me.kill_switch ? `<span class="pill bad">${esc(t('foot_kill_on'))}</span>` : ''}</div>
-    <div class="menu-info small">${esc(t('foot_link'))} ${me.gateway_ok ? esc(t('foot_link_running')) : `<span style="color:var(--danger)">${esc(t('foot_link_down'))}</span>`}</div>
+    ${me.kill_switch ? `<div class="menu-info small"><span class="pill bad">${esc(t('foot_kill_on'))}</span></div>` : ''}
     ${me.auth ? `<div class="menu-info small">${esc(me.user || '')}${me.role !== 'admin' ? ` ${esc(t('foot_inbox_role'))}` : ''}</div><button type="button" class="msg-item" id="logout">${esc(t('foot_logout'))}</button>` : ''}`
   document.body.append(menu)
   const r = e.currentTarget.getBoundingClientRect()
@@ -274,7 +270,7 @@ $$('.rail a').forEach((a) => { a.title = a.querySelector('.nav-label')?.textCont
 // ---------- overview ----------
 function banners(o) {
   const out = []
-  if (o.kill_switch) out.push(`<div class="banner danger"><b>${th('banner_kill_title')}</b><span class="grow">${th('banner_kill_text', { reason: esc(o.kill_reason) })}</span></div>`)
+  if (o.kill_switch) out.push(`<div class="banner danger"><b>${th('banner_kill_title')}</b><span class="grow">${th('banner_kill_text', { reason: esc(o.kill_reason) })}</span><button class="btn primary" id="kill-resume">${th('ov_resume')}</button></div>`)
   if (!o.gateway.gateway_ok) out.push(`<div class="banner danger"><b>${th('banner_link_title')}</b><span class="grow">${th('banner_link_text')}</span></div>`)
   if (!o.enabled) out.push(`<div class="banner danger"><b>${th('banner_disabled_title')}</b><span class="grow">${th('banner_disabled_text')}</span></div>`)
   if (o.worker?.last_error) out.push(`<div class="banner danger"><span class="grow">${esc(o.worker.last_error)}</span></div>`)
@@ -749,12 +745,13 @@ async function renderCampaigns(id, tab) {
   view.innerHTML = `
     <div class="page-head"><h1 class="grow">${th('camp_title')}</h1><button class="btn primary" id="new">${th('camp_new')}</button></div>
     ${campaigns.length ? `<div class="card tw"><table class="rows"><thead><tr><th>${th('camp_col_name')}</th><th>${th('camp_col_status')}</th><th class="num">${th('camp_col_leads')}</th>
-      <th class="num hide-sm">${th('camp_col_sent')}</th><th class="num hide-sm">${th('camp_col_waiting')}</th><th class="num hide-sm">${th('camp_col_replied')}</th><th class="num hide-sm">${th('camp_col_rate')}</th><th class="num hide-sm">${th('camp_col_stop')}</th></tr></thead><tbody>
+      <th class="num hide-sm">${th('camp_col_sent')}</th><th class="num hide-sm">${th('camp_col_waiting')}</th><th class="num hide-sm">${th('camp_col_replied')}</th><th class="num hide-sm">${th('camp_col_rate')}</th><th class="num hide-sm">${th('camp_col_stop')}</th><th></th></tr></thead><tbody>
       ${campaigns.map((c) => `<tr class="click" data-go="#/campaigns/${c.id}"><td><a href="#/campaigns/${c.id}"><b>${esc(c.name)}</b></a>
         ${c.template_errors.length ? `<div class="small" style="color:var(--danger)">${th('camp_needs_fixing')}</div>` : ''}</td>
         <td>${c.active ? `<span class="pill ok">${th('camp_running')}</span>` : `<span class="pill plain">${th('camp_stopped')}</span>`}</td>
         <td class="num">${c.total}</td><td class="num hide-sm">${c.sent}</td><td class="num hide-sm">${c.pending}</td>
-        <td class="num hide-sm">${c.replied}</td><td class="num hide-sm">${c.reply_rate ?? '—'}${c.reply_rate != null ? '%' : ''}</td><td class="num hide-sm">${c.opted_out}</td></tr>`).join('')}
+        <td class="num hide-sm">${c.replied}</td><td class="num hide-sm">${c.reply_rate ?? '—'}${c.reply_rate != null ? '%' : ''}</td><td class="num hide-sm">${c.opted_out}</td>
+        <td class="num">${c.active ? `<button class="btn danger" data-stop="${c.id}">${th('cp_stop')}</button>` : ''}</td></tr>`).join('')}
       </tbody></table></div>` : `<div class="card empty"><h2>${th('camp_none_title')}</h2>
       <p>${th('camp_none_text')}</p>
       <button class="btn primary" id="new2">${th('camp_new')}</button></div>`}`
@@ -794,6 +791,10 @@ async function renderCampaigns(id, tab) {
   })
   $('#new')?.addEventListener('click', create)
   $('#new2')?.addEventListener('click', create)
+  $$('[data-stop]').forEach((b) => b.addEventListener('click', async (e) => {
+    e.stopPropagation()
+    if (await act(b, () => api('POST', `/api/campaigns/${b.dataset.stop}/stop`, {}), t('cp_stopped_toast'))) renderCampaigns()
+  }))
   $$('tr[data-go]').forEach((row) => row.addEventListener('click', (e) => { if (!e.target.closest('a')) location.hash = row.dataset.go }))
 }
 
@@ -851,7 +852,7 @@ function campaignOverview(box, r) {
     <div class="kpis kpis-5">
       ${tile('people', t('res_leads'), fmtN(r.total), '')}
       ${tile('sent', t('res_people'), fmtN(r.sent), '')}
-      ${tile('rate', t('res_pending'), fmtN(r.pending), '')}
+      ${tile('rate', t('res_pending'), fmtN(r.pending), `<span class="small muted">${th('res_pending_hint')}</span>`)}
       ${tile('rate', t('res_replied'), fmtN(r.replied), r.reply_rate != null ? `<span class="small muted">${th('res_rate', { n: r.reply_rate })}</span>` : '')}
       ${tile('optout', t('res_said_stop'), fmtN(r.opted_out), '')}
     </div>
@@ -976,9 +977,9 @@ function campaignLeads(box, r) {
         <div class="row" style="margin-top:10px"><button class="btn primary" id="upload">${th('leads_upload')}</button></div>
         <div id="result" style="margin-top:10px"></div></div>
       <div class="card"><h2>${th('leads_format')}</h2>
-        <pre class="mono" style="background:var(--surface-2);padding:10px;border-radius:8px;overflow-x:auto;margin:0">name,phone,country,warm,city
-Jane's Bakery,+12025550101,US,yes,Austin
-Bob Plumbing,07700 900123,UK,,Leeds</pre>
+        <pre class="mono" style="background:var(--surface-2);padding:10px;border-radius:8px;overflow-x:auto;margin:0">business_name,phone,country,search_location,review_count,star_rating
+Jane's Bakery,+12025550101,US,Austin,128,4.7
+Bob Plumbing,07700 900123,UK,Leeds,56,4.5</pre>
         <ul class="small muted" style="padding-left:18px;margin:10px 0 0">
           <li>${th('leads_col_phone')}</li>
           <li>${th('leads_col_country')}</li>

@@ -87,7 +87,7 @@ def load_config(path: Path = CONFIG_PATH) -> Config:
 
 def new_config_text(password_hash: str) -> str:
     """A fresh config.yaml with random secrets."""
-    return f"""# WA Messenger config. Keep this file private: it holds secrets.
+    return f"""# Warmline config. Keep this file private: it holds secrets.
 # Created {datetime.now().isoformat(timespec='seconds')} by `wa.py setup`.
 
 enabled: true      # false = hard stop, nothing sends

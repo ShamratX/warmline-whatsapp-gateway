@@ -1,4 +1,4 @@
-# WA Messenger
+# Warmline
 
 Self-hosted WhatsApp sender for 5–20 of your own WhatsApp Business numbers (SIMs).
 One dashboard runs campaigns, warm-up caps, a reply inbox and account health.

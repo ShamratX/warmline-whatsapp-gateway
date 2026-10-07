@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""WA Messenger — one command for everything.
+"""Warmline — one command for everything.
 
   .venv/bin/python3 wa.py setup          first-time setup (config, password, gateway packages)
   .venv/bin/python3 wa.py start          run dashboard + WhatsApp gateway (leave it running)
@@ -60,7 +60,7 @@ def _node_ok(node: str) -> str | None:
 
 
 def cmd_setup(_args) -> None:
-    print("== WA Messenger setup ==")
+    print("== Warmline setup ==")
     if config.CONFIG_PATH.exists():
         print(f"config.yaml already exists — kept as is ({config.CONFIG_PATH}).")
     else:
@@ -180,7 +180,7 @@ def cmd_start(args) -> None:
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGTERM, shutdown)
     mode = "DRY RUN (nothing sends)" if cfg.dry_run else "LIVE"
-    print(f"WA Messenger running — {mode}\nDashboard: {url}\nStop: Control+C", flush=True)
+    print(f"Warmline running — {mode}\nDashboard: {url}\nStop: Control+C", flush=True)
     if not args.no_browser:
         threading.Timer(1.5, lambda: webbrowser.open(url)).start()
     server.run()
@@ -210,7 +210,7 @@ def cmd_check(_args) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="WA Messenger")
+    parser = argparse.ArgumentParser(description="Warmline")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("setup").set_defaults(fn=cmd_setup)
     sub.add_parser("set-password").set_defaults(fn=cmd_set_password)

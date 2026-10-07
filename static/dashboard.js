@@ -316,8 +316,7 @@ async function renderOverview() {
     <div class="page-head dash-head"><h1 class="grow">${th('ov_title')}</h1>
       <div class="seg" role="group" aria-label="${esc(t('dash_period_label'))}">${DASH_RANGES.map(([key, text]) => `<button type="button" class="seg-btn${dashRange === key ? ' on' : ''}" data-range="${key}" aria-pressed="${dashRange === key}">${th(text)}</button>`).join('')}</div>
       ${o.accounts.length > 1 ? `<label class="dash-select"><span class="sr-only">${th('dash_number_label')}</span><select id="dash-acc"><option value="">${th('dash_all_numbers')}</option>
-        ${o.accounts.map((a) => `<option value="${esc(a.id)}"${dashAccount === a.id ? ' selected' : ''}>${esc(a.label)}</option>`).join('')}</select></label>` : ''}
-      <button class="btn ${o.kill_switch ? 'primary' : 'danger solid'}" id="kill">${o.kill_switch ? th('ov_resume') : th('ov_kill')}</button></div>
+        ${o.accounts.map((a) => `<option value="${esc(a.id)}"${dashAccount === a.id ? ' selected' : ''}>${esc(a.label)}</option>`).join('')}</select></label>` : ''}</div>
     ${banners(o)}
     ${nextStepCard(o)}
     <div class="kpis">
@@ -372,10 +371,8 @@ async function renderOverview() {
     $('.dash')?.classList.add('loading')
     renderOverview()
   })
-  $('#kill').addEventListener('click', async (e) => {
-    const on = !o.kill_switch
-    if (on && !(await confirmBox(t('kill_confirm_title'), th('kill_confirm_text'), t('kill_confirm_button'), true))) return
-    await act(e.target, () => api('POST', '/api/kill', { on }), on ? t('kill_done') : t('kill_resumed'))
+  $('#kill-resume')?.addEventListener('click', async (e) => {
+    await act(e.target, () => api('POST', '/api/kill', { on: false }), t('kill_resumed'))
     renderOverview()
   })
   every(15000, renderOverview)

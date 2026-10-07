@@ -211,7 +211,7 @@ MESSAGES = {
 
     # ---------- phone alerts (alerts.py) ----------
     "alert_no_channel": "No alert channel set. Add a Telegram bot or a push URL in Settings.",
-    "alert_prefix": "WA Messenger: {text}",
+    "alert_prefix": "Warmline: {text}",
     "alert_push_https": "Push URL must start with https://",
 
     # ---------- dashboard requests (ui.py) ----------
@@ -247,7 +247,7 @@ MESSAGES = {
     "pick_send_day": "Pick at least one send day",
     "stop_must_stay": "'stop' must stay in the opt-out words",
     "alert_not_sent": "The alert did not go out. Check the token, chat id or URL.",
-    "alert_test": "WA Messenger: test alert. Alerts work.",
+    "alert_test": "Warmline: test alert. Alerts work.",
     "user_name_rule": "Type a real email address (for example name@company.com)",
     "user_role_rule": "Role must be admin or agent",
     "user_first_admin": "The first login must be an admin, or nobody could open Settings",
