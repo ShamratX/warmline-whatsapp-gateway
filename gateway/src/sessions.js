@@ -9,6 +9,7 @@ import makeWASocket, {
   Browsers,
   downloadMediaMessage,
   WAMessageStubType,
+  proto,
   isLidUser,
   makeCacheableSignalKeyStore,
   useMultiFileAuthState,
@@ -149,6 +150,8 @@ class Session {
     this.wanted = false // true while the session should stay up
     this.timer = null
     this.sent = new Map() // message id -> proto message (for retries) / bot-send marker
+    this.watched = new Set() // chats whose online / typing status we follow (WhatsApp forgets them on every reconnect)
+    this.sentAt = new Map() // message id -> real send time of a message the phone has to resend (see onMessages)
     this.sendChain = Promise.resolve()
     this.devices = new TtlCache(DEVICE_CACHE_MS)
     try {
@@ -202,7 +205,8 @@ class Session {
       browser: Browsers.macOS('Desktop'),
       markOnlineOnConnect: false,
       syncFullHistory: false,
-      shouldSyncHistoryMessage: () => false,
+      // Old chats are never pulled by themselves: only the answer to "Load older messages" is accepted.
+      shouldSyncHistoryMessage: ({ syncType }) => syncType === proto.HistorySync.HistorySyncType.ON_DEMAND,
       getMessage: async (key) => this.sent.get(key.id)?.message || undefined,
     })
     this.sock = sock
@@ -212,6 +216,8 @@ class Session {
     sock.ev.on('connection.update', (u) => this.onConnection(sock, u))
     sock.ev.on('messages.upsert', (u) => this.onMessages(sock, u).catch((e) => this.manager.log.error(`[${this.id}] upsert: ${e.message}`)))
     sock.ev.on('messages.update', (updates) => this.onUpdates(updates))
+    sock.ev.on('chats.update', (updates) => this.onChatsUpdate(sock, updates).catch(() => {}))
+    sock.ev.on('messaging-history.set', (h) => this.onHistory(sock, h).catch((e) => this.manager.log.error(`[${this.id}] history: ${e.message}`)))
     sock.ev.on('presence.update', (u) => this.onPresence(sock, u).catch(() => {}))
     sock.ev.on('call', (calls) => this.onCalls(sock, calls).catch((e) => this.manager.log.error(`[${this.id}] call: ${e.message}`)))
   }
@@ -242,6 +248,8 @@ class Session {
       this.phone = jidToPhone(sock.user?.id?.replace(/:\d+@/, '@')) || this.phone
       this.connectedAt = new Date().toISOString()
       this.setState('connected', { connected_at: this.connectedAt })
+      // Follow the same chats again, so online / typing keeps working after a reconnect or restart.
+      for (const jid of this.watched) sock.presenceSubscribe(jid).catch(() => {})
     }
     if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode
@@ -295,24 +303,39 @@ class Session {
     for (const msg of messages) {
       const key = msg.key || {}
       if (isIgnoredJid(key.remoteJid)) continue
+      // Could not be read yet (after time offline): the phone resends it later, stamped with the resend
+      // time. Keep the real send time from this placeholder so the chat stays in the right order.
+      if (msg.messageStubType === WAMessageStubType.CIPHERTEXT && key.id) {
+        const ts = Number(msg.messageTimestamp) || Math.floor(Date.now() / 1000)
+        this.sentAt.set(key.id, ts)
+        if (this.sentAt.size > 5000) this.sentAt.delete(this.sentAt.keys().next().value)
+        // Like WhatsApp Web: the chat shows "waiting for this message" until it can be read.
+        if (!key.fromMe) {
+          const phone = await this.phoneOf(sock, key)
+          if (phone) this.manager.emit({ type: 'message_waiting', account: this.id, phone, wa_id: key.id, at: new Date(ts * 1000).toISOString() })
+        }
+        continue
+      }
       const reaction = reactionOf(msg.message)
       const text = reaction ? null : messageText(msg.message)
       if (!reaction && text === null) continue
       const phone = await this.phoneOf(sock, key)
       if (!phone) continue
-      const at = msg.messageTimestamp
-        ? new Date(Number(msg.messageTimestamp) * 1000).toISOString()
-        : new Date().toISOString()
+      const sentAt = this.sentAt.get(key.id)
+      if (sentAt) this.sentAt.delete(key.id)
+      const ts = sentAt || Number(msg.messageTimestamp) || 0
+      const at = ts ? new Date(ts * 1000).toISOString() : new Date().toISOString()
       if (reaction) {
         // Shown as a badge on the reacted message, like in WhatsApp (by them, or by a person on the phone).
         this.manager.emit({ type: 'reaction', account: this.id, phone, wa_id: reaction.target, emoji: reaction.emoji, from_me: Boolean(key.fromMe), at })
         continue
       }
       if (key.fromMe && this.sent.has(key.id)) continue // our own send echoing back
-      // Photos, videos, voice notes, documents, stickers: saved to the media folder (live messages only).
+      // Photos, videos, voice notes, documents, stickers: saved to the media folder. 'append' = sent from
+      // your phone or caught up after time offline; those need their file too.
       const media = mediaOf(msg.message)
       let file = null
-      if (media && type === 'notify') file = await this.saveMedia(sock, msg, media).catch((e) => { this.manager.log.warn(`[${this.id}] media: ${e.message}`); return null })
+      if (media) file = await this.saveMedia(sock, msg, media).catch((e) => { this.manager.log.warn(`[${this.id}] media: ${e.message}`); return null })
       const body = file ? media.caption : text
       const quoted = quotedOf(msg.message)
       const extra = {
@@ -363,6 +386,51 @@ class Session {
     }
   }
 
+  // "Load older messages": ask the phone for the messages before the oldest one we have in this chat.
+  // The answer comes later through onHistory.
+  async loadOlder(phone, jid, oldest, count) {
+    const sock = this.needLive()
+    const chat = typeof jid === 'string' && /@(s\.whatsapp\.net|lid)$/.test(jid) ? jid : phoneToJid(phone)
+    if (!chat) throw httpError(400, 'invalid phone')
+    if (!oldest || typeof oldest.id !== 'string' || !(Number(oldest.ts) > 0)) throw httpError(400, 'no message to start from')
+    const n = Math.max(1, Math.min(50, Number(count) || 50))
+    await sock.fetchMessageHistory(n, { remoteJid: chat, id: oldest.id, fromMe: Boolean(oldest.from_me) }, Number(oldest.ts) * 1000)
+    return { ok: true, count: n }
+  }
+
+  // Older messages the phone sent after "Load older messages". Saved quietly: no alerts, no unread.
+  async onHistory(sock, { messages, syncType }) {
+    if (syncType !== proto.HistorySync.HistorySyncType.ON_DEMAND) return
+    for (const msg of messages || []) {
+      const key = msg.key || {}
+      if (!key.id || isIgnoredJid(key.remoteJid)) continue
+      const text = messageText(msg.message)
+      if (text === null || reactionOf(msg.message)) continue
+      const phone = await this.phoneOf(sock, key)
+      if (!phone) continue
+      const ts = Number(msg.messageTimestamp) || 0
+      if (!ts) continue
+      const media = mediaOf(msg.message)
+      const quoted = quotedOf(msg.message)
+      this.manager.emit({
+        type: 'history_message', account: this.id, phone, wa_id: key.id, from_me: Boolean(key.fromMe),
+        text: media ? media.caption || '' : text, at: new Date(ts * 1000).toISOString(),
+        ...(key.fromMe && statusWord(msg.status) ? { status: statusWord(msg.status) } : {}), // the phone's tick for it
+        ...(media ? { media_type: media.kind } : {}),
+        ...(quoted ? { quote_id: quoted.id, quote_text: quoted.text } : {}),
+      })
+    }
+  }
+
+  // A chat read on another device (phone, WhatsApp Web, desktop): WhatsApp tells every linked device.
+  async onChatsUpdate(sock, updates) {
+    for (const u of updates || []) {
+      if (u?.unreadCount !== 0 || !u.id || isIgnoredJid(u.id)) continue
+      const phone = await this.phoneOf(sock, { remoteJid: u.id })
+      if (phone) this.manager.emit({ type: 'chat_read', account: this.id, phone })
+    }
+  }
+
   onUpdates(updates) {
     for (const { key, update } of updates) {
       if (!key) continue
@@ -376,8 +444,12 @@ class Session {
         if (text !== null) this.manager.emit({ type: 'message_edited', account: this.id, wa_id: key.id, text, from_me: Boolean(key.fromMe) })
         continue
       }
+      // Their message read on another of your devices (phone, WhatsApp Web): WhatsApp sends a read-self receipt.
+      if (!key.fromMe && statusWord(update?.status) === 'read') {
+        this.manager.emit({ type: 'read_self', account: this.id, wa_id: key.id })
+        continue
+      }
       if (!key.fromMe || update?.status === undefined || update.status === null) continue
-      if (!this.sent.has(key.id)) continue
       const status = statusWord(update.status)
       if (status) this.manager.emit({ type: 'receipt', account: this.id, wa_id: key.id, status })
     }
@@ -392,8 +464,19 @@ class Session {
     const sock = this.needLive()
     const jid = phoneToJid(phone)
     if (!jid) throw httpError(400, 'invalid phone')
+    this.watched.add(jid)
+    if (this.watched.size > 200) this.watched.delete(this.watched.values().next().value)
     await sock.presenceSubscribe(jid)
     return { ok: true }
+  }
+
+  // Is this number on WhatsApp? (The account's own connection asks; nothing is sent to the person.)
+  async onWhatsApp(phone) {
+    const sock = this.needLive()
+    const jid = phoneToJid(phone)
+    if (!jid) throw httpError(400, 'invalid phone')
+    const [hit] = (await sock.onWhatsApp(jid)) || []
+    return { exists: Boolean(hit?.exists) }
   }
 
   // Profile picture, fetched through the account's own proxy and saved as avatar-<digits>.jpg.
@@ -503,15 +586,6 @@ class Session {
     if (!jid || !String(question || '').trim() || values.length < 2 || values.length > 12) throw httpError(400, 'invalid poll')
     const msg = await sock.sendMessage(jid, { poll: { name: String(question).trim().slice(0, 255), values, selectableCount: multiple ? values.length : 1 } }, quoteOptions(jid, quote))
     return this.sentResult(msg)
-  }
-
-  // A link to a WhatsApp voice or video call: the call itself happens in the WhatsApp app.
-  async callLink(kind) {
-    const sock = this.needLive()
-    if (kind !== 'voice' && kind !== 'video') throw httpError(400, 'invalid call type')
-    const token = await sock.createCallLink(kind === 'voice' ? 'audio' : 'video')
-    if (!token) throw httpError(502, 'WhatsApp did not make a call link')
-    return { url: `https://call.whatsapp.com/${kind}/${token}` }
   }
 
   sentResult(msg) {

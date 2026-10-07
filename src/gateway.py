@@ -96,11 +96,6 @@ def send_poll(account_id: str, phone: str, question: str, options: list[str], mu
                  {"to": phone, "question": question, "options": options, "multiple": multiple, "quote": quote}, timeout=30)
 
 
-def call_link(account_id: str, kind: str) -> dict:
-    """A link to a WhatsApp voice / video call (the call itself happens in the WhatsApp app)."""
-    return _call("POST", f"/accounts/{account_id}/call-link", {"kind": kind}, timeout=30)
-
-
 def react(account_id: str, phone: str, wa_id: str, from_me: bool, emoji: str) -> dict:
     """React to a message; emoji "" takes the reaction back."""
     return _call("POST", f"/accounts/{account_id}/react",
@@ -126,6 +121,11 @@ def presence(account_id: str, phone: str) -> dict:
     return _call("POST", f"/accounts/{account_id}/presence", {"phone": phone}, timeout=10)
 
 
+def exists(account_id: str, phone: str) -> dict:
+    """Is this number on WhatsApp? Returns {"exists": bool}."""
+    return _call("POST", f"/accounts/{account_id}/exists", {"phone": phone}, timeout=15)
+
+
 def avatar(account_id: str, phone: str) -> dict:
     """Fetch the profile picture into uploads/media. Returns {"file"}; 404 = no picture."""
     return _call("POST", f"/accounts/{account_id}/avatar", {"phone": phone}, timeout=20)
@@ -140,6 +140,12 @@ def read(account_id: str, phone: str, ids: list[str], jid: str | None = None, la
     jid = exact WhatsApp address of the chat; last = {"id", "from_me", "ts"} newest message in it."""
     return _call("POST", f"/accounts/{account_id}/read", {"phone": phone, "ids": ids, "jid": jid, "last": last},
                  timeout=20)
+
+
+def load_older(account_id: str, phone: str, jid: str | None, oldest: dict, count: int = 50) -> dict:
+    """Ask the phone for the messages before `oldest` = {"id", "from_me", "ts"}. They arrive later as events."""
+    return _call("POST", f"/accounts/{account_id}/load-older",
+                 {"phone": phone, "jid": jid, "oldest": oldest, "count": count}, timeout=20)
 
 
 def pairing_code(account_id: str, phone: str) -> dict:

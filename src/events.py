@@ -97,11 +97,32 @@ def _connection(conn, account_id: str, event: dict) -> None:
             values["linked_at"] = db.utcnow()
             db.audit("account_linked", msg("audit_linked", phone=event.get("phone") or "?"), account_id=account_id, conn=conn)
     db.update_account(account_id, values, conn=conn)
+    if state == "connected" and event.get("phone"):
+        _adopt_removed(conn, account_id, event["phone"])
     if state != acc["conn_state"]:
         level = "error" if state in health.FATAL_STATES else "info"
         db.audit("connection", f"{acc['conn_state']} -> {state}"
                  + (f" ({event.get('error')})" if event.get("error") else ""),
                  level, account_id=account_id, conn=conn)
+
+
+def _adopt_removed(conn, account_id: str, phone: str) -> None:
+    """A number that was removed and is added again: it takes over what the removed one had, so its chats keep
+    being answered from the same number. Chats, leads, sends, messages and history move to this account, its
+    warm-up plan and proxy are kept when this one has none, and the removed entry disappears."""
+    for old in conn.execute("SELECT * FROM accounts WHERE phone=? AND mode='retired' AND id != ?", (phone, account_id)).fetchall():
+        for table in ("conversations", "leads", "sends", "messages", "audit"):
+            conn.execute(f"UPDATE {table} SET account_id=? WHERE account_id=?", (account_id, old["id"]))
+        for block in conn.execute("SELECT campaign_id, reason, created_at FROM campaign_blocks WHERE account_id=?", (old["id"],)).fetchall():
+            conn.execute("INSERT OR IGNORE INTO campaign_blocks (campaign_id, account_id, reason, created_at) VALUES (?, ?, ?, ?)",
+                         (block["campaign_id"], account_id, block["reason"], block["created_at"]))
+        conn.execute("DELETE FROM campaign_blocks WHERE account_id=?", (old["id"],))
+        mine = dict(conn.execute("SELECT warmup, proxy FROM accounts WHERE id=?", (account_id,)).fetchone())
+        carry = {k: old[k] for k in ("warmup", "proxy") if not mine[k] and old[k]}
+        if carry:
+            db.update_account(account_id, carry, conn=conn)
+        conn.execute("DELETE FROM accounts WHERE id=?", (old["id"],))
+        db.audit("account_returned", msg("audit_account_returned", phone=phone), account_id=account_id, conn=conn)
 
 
 def _restriction(conn, account_id: str, event: dict) -> None:
@@ -170,8 +191,12 @@ def _incoming(conn, account_id: str, event: dict) -> None:
         return
     text = str(event.get("text") or "")[:4000]
     wa_id = event.get("wa_id")
-    if wa_id and conn.execute("SELECT 1 FROM messages WHERE wa_id=? AND direction='in'", (wa_id,)).fetchone():
-        return  # the same message delivered twice (live + catch-up after a reconnect)
+    if wa_id:
+        # It was shown as "waiting for this message": the real one replaces that line (counted once).
+        if conn.execute("DELETE FROM messages WHERE wa_id=? AND direction='in' AND kind='waiting'", (wa_id,)).rowcount:
+            conn.execute("UPDATE conversations SET unread=MAX(unread-1, 0) WHERE phone=?", (phone,))
+        elif conn.execute("SELECT 1 FROM messages WHERE wa_id=? AND direction='in'", (wa_id,)).fetchone():
+            return  # the same message delivered twice (live + catch-up after a reconnect)
     media, media_type = event.get("media"), event.get("media_type")
     shown = media_label(media_type if media else None, text)  # chat list / alert line
     _forward(conn, account_id, phone, shown, _is_lead(conn, phone))
@@ -183,6 +208,9 @@ def _incoming(conn, account_id: str, event: dict) -> None:
         (phone, account_id, text, event.get("wa_id"), at, media, media_type,
          event.get("quote_id"), str(event.get("quote_text") or "")[:300] or None),
     )
+    # They wrote after your messages, so those reached their phone: at least two grey ticks.
+    conn.execute("UPDATE messages SET status='delivered' WHERE phone=? AND direction='out' AND wa_id IS NOT NULL "
+                 "AND status IN ('pending', 'server_ack') AND at <= ?", (phone, at))
     opt_out = risk.is_opt_out(text, db.get_json("opt_out_words"), db.get_json("opt_out_phrases"))
     negative = risk.is_negative(text, db.get_json("negative_words"))
     conn.execute(
@@ -252,19 +280,24 @@ def _outgoing_manual(conn, account_id: str, event: dict) -> None:
     if wa_id and conn.execute("SELECT 1 FROM messages WHERE wa_id=?", (wa_id,)).fetchone():
         return  # sent from the dashboard inbox, already stored
     at = event.get("at") or db.utcnow()
+    own = conn.execute("SELECT 1 FROM accounts WHERE id=? AND phone=?", (account_id, phone)).fetchone()  # "message yourself"
     conn.execute(
         "INSERT INTO messages (phone, account_id, direction, kind, text, wa_id, at, media, media_type, "
-        "quote_wa_id, quote_text) VALUES (?, ?, 'out', 'phone', ?, ?, ?, ?, ?, ?, ?)",
+        f"quote_wa_id, quote_text, status) VALUES (?, ?, 'out', 'phone', ?, ?, ?, ?, ?, ?, ?, '{'read' if own else 'server_ack'}')",
         (phone, account_id, str(event.get("text") or "")[:4000], wa_id, at,
          event.get("media"), event.get("media_type"),
          event.get("quote_id"), str(event.get("quote_text") or "")[:300] or None),
     )
+    # The preview line follows this message unless something newer is already shown (catch-up order).
+    shown = media_label(event.get("media_type") if event.get("media") else None, str(event.get("text") or ""))[:200]
     conn.execute(
-        "INSERT INTO conversations (phone, account_id, last_out_at, last_manual_at) VALUES (?, ?, ?, ?) "
+        "INSERT INTO conversations (phone, account_id, last_out_at, last_manual_at, last_text) VALUES (?, ?, ?, ?, ?) "
         "ON CONFLICT(phone) DO UPDATE SET account_id=COALESCE(account_id, excluded.account_id), "
+        "last_text=CASE WHEN excluded.last_out_at >= MAX(COALESCE(last_in_at, ''), COALESCE(last_out_at, '')) "
+        "THEN excluded.last_text ELSE last_text END, "
         "last_out_at=MAX(COALESCE(last_out_at, ''), excluded.last_out_at), "
         "last_manual_at=MAX(COALESCE(last_manual_at, ''), excluded.last_manual_at)",
-        (phone, account_id, at, at),
+        (phone, account_id, at, at, shown),
     )
 
 
@@ -294,6 +327,71 @@ def _call(conn, account_id: str, event: dict) -> None:
         conn.execute("UPDATE conversations SET last_text=? WHERE phone=?", (label, phone))
 
 
+def _chat_read(conn, account_id: str, event: dict) -> None:
+    """The chat was read on another device: the dashboard's unread count follows, like WhatsApp."""
+    phone = str(event.get("phone") or "")
+    if phone:
+        conn.execute("UPDATE conversations SET unread=0 WHERE phone=? AND account_id=?", (phone, account_id))
+
+
+def _read_self(conn, account_id: str, event: dict) -> None:
+    """You read their message on another device (phone, WhatsApp Web). Everything up to it counts as
+    read here too; only messages that came in after it stay unread. No read receipt is sent again."""
+    row = conn.execute("SELECT phone, at FROM messages WHERE wa_id=? AND direction='in'", (event.get("wa_id"),)).fetchone()
+    if row is None:
+        return
+    conn.execute("UPDATE messages SET receipt_ok=1 WHERE phone=? AND direction='in' AND at<=?", (row["phone"], row["at"]))
+    left = conn.execute("SELECT COUNT(*) FROM messages WHERE phone=? AND direction='in' AND kind='incoming' "
+                        "AND deleted=0 AND at>?", (row["phone"], row["at"])).fetchone()[0]
+    conn.execute("UPDATE conversations SET unread=MIN(unread, ?) WHERE phone=?", (left, row["phone"]))
+
+
+def _waiting(conn, account_id: str, event: dict) -> None:
+    """A message that cannot be read yet (after time offline). Shown like WhatsApp Web until it arrives."""
+    phone, wa_id = str(event.get("phone") or ""), event.get("wa_id")
+    if not phone or not wa_id or conn.execute("SELECT 1 FROM messages WHERE wa_id=?", (wa_id,)).fetchone():
+        return
+    at, label = event.get("at") or db.utcnow(), msg("msg_waiting")
+    conn.execute("INSERT INTO messages (phone, account_id, direction, kind, text, wa_id, at) "
+                 "VALUES (?, ?, 'in', 'waiting', ?, ?, ?)", (phone, account_id, label, wa_id, at))
+    conn.execute(
+        "INSERT INTO conversations (phone, account_id, last_in_at, last_text, unread) VALUES (?, ?, ?, ?, 1) "
+        "ON CONFLICT(phone) DO UPDATE SET account_id=COALESCE(account_id, excluded.account_id), "
+        "last_in_at=MAX(COALESCE(last_in_at, ''), excluded.last_in_at), last_text=excluded.last_text, "
+        "unread=unread+1, archived=0, hidden=0", (phone, account_id, at, label))
+
+
+def _history(conn, account_id: str, event: dict) -> None:
+    """An older message the phone sent after "Load older messages". Saved quietly: only into a chat that
+    already exists, no unread, no alert, no read receipt, no change of who owns the chat."""
+    phone, wa_id = str(event.get("phone") or ""), event.get("wa_id")
+    if not phone or not wa_id or not event.get("at"):
+        return
+    if conn.execute("SELECT 1 FROM conversations WHERE phone=?", (phone,)).fetchone() is None:
+        return
+    mine = bool(event.get("from_me"))
+    if conn.execute("SELECT 1 FROM messages WHERE wa_id=?", (wa_id,)).fetchone():
+        if mine and event.get("status"):  # already saved: only its tick may be newer (the phone knows it)
+            _receipt(conn, account_id, {"wa_id": wa_id, "status": event["status"]})
+        return
+    media_type = event.get("media_type")
+    text = str(event.get("text") or "")[:4000]
+    if media_type and not text:
+        text = media_label(media_type, "") if f"media_{media_type}" in MESSAGES else f"[{media_type}]"
+    conn.execute(
+        "INSERT INTO messages (phone, account_id, direction, kind, text, wa_id, at, status, receipt_ok, quote_wa_id, quote_text) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+        (phone, account_id, "out" if mine else "in", "phone" if mine else "incoming", text, wa_id, event["at"],
+         (event.get("status") if event.get("status") in ("delivered", "read") else "server_ack") if mine else None,
+         event.get("quote_id"), str(event.get("quote_text") or "")[:300] or None))
+    if mine:  # same rule as live receipts: earlier than a delivered / read message means delivered / read too
+        for best, lower in (("read", ("pending", "server_ack", "delivered")), ("delivered", ("pending", "server_ack"))):
+            conn.execute(
+                f"UPDATE messages SET status=? WHERE phone=? AND direction='out' AND wa_id IS NOT NULL "
+                f"AND status IN ({','.join('?' * len(lower))}) AND at <= (SELECT MAX(at) FROM messages WHERE phone=? "
+                f"AND direction='out' AND status=?)", (best, phone, *lower, phone, best))
+
+
 def _deleted(conn, account_id: str, event: dict) -> None:
     """Someone deleted a message for everyone (them, or a person on the phone)."""
     row = conn.execute("SELECT phone, text FROM messages WHERE wa_id=?", (event.get("wa_id"),)).fetchone()
@@ -319,9 +417,14 @@ def _receipt(conn, account_id: str, event: dict) -> None:
     if row and risk.better_delivery(row["delivery"], status):
         conn.execute("UPDATE sends SET delivery=?, delivery_at=? WHERE id=?",
                      (status, event.get("at") or db.utcnow(), row["id"]))
-    msg = conn.execute("SELECT id, status FROM messages WHERE wa_id=?", (wa_id,)).fetchone()
+    msg = conn.execute("SELECT id, status, phone, at FROM messages WHERE wa_id=?", (wa_id,)).fetchone()
     if msg and risk.better_delivery(msg["status"], status):
         conn.execute("UPDATE messages SET status=? WHERE id=?", (status, msg["id"]))
+    if msg and status in ("delivered", "read"):
+        # Like WhatsApp: a message read (or delivered) means the earlier ones in that chat were too.
+        lower = ("pending", "server_ack") if status == "delivered" else ("pending", "server_ack", "delivered")
+        conn.execute(f"UPDATE messages SET status=? WHERE phone=? AND direction='out' AND at<=? AND wa_id IS NOT NULL "
+                     f"AND status IN ({','.join('?' * len(lower))})", (status, msg["phone"], msg["at"], *lower))
 
 
 HANDLERS = {
@@ -335,6 +438,10 @@ HANDLERS = {
     "message_deleted": _deleted,
     "message_edited": _edited,
     "receipt": _receipt,
+    "chat_read": _chat_read,
+    "read_self": _read_self,
+    "message_waiting": _waiting,
+    "history_message": _history,
 }
 
 

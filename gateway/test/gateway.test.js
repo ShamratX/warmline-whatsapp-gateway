@@ -298,7 +298,7 @@ test('actions: react, edit and delete use the message key of this chat', async (
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
-test('extras: location, contact card, poll, call link', async () => {
+test('extras: location, contact card, poll', async () => {
   assert.equal(vcardFor('Jane; Doe', '+1 (202) 555-0101'), 'BEGIN:VCARD\nVERSION:3.0\nFN:Jane Doe\nTEL;type=CELL;waid=12025550101:+12025550101\nEND:VCARD')
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-x-'))
   const manager = new SessionManager({ sessionsDir: path.join(dir, 's'), outbox: null, log: { info() {}, warn() {}, error() {} } })
@@ -307,7 +307,6 @@ test('extras: location, contact card, poll, call link', async () => {
   s.state = 'connected'
   s.sock = {
     sendMessage: async (jid, content, opts) => { sent.push({ jid, content, opts }); return { key: { id: 'X1' }, message: {} } },
-    createCallLink: async (type) => `tok-${type}`,
   }
   await s.sendPlace('+15551234567', { lat: 23.8, lng: 90.4, name: 'Shop', address: '' })
   assert.deepEqual(sent[0].content.location, { degreesLatitude: 23.8, degreesLongitude: 90.4, name: 'Shop', address: undefined })
@@ -320,10 +319,96 @@ test('extras: location, contact card, poll, call link', async () => {
   await s.sendPoll('+15551234567', 'Many?', ['a', 'b', 'c'], true)
   assert.equal(sent[3].content.poll.selectableCount, 3)
   await assert.rejects(s.sendPoll('+15551234567', 'One option', ['only'], false), (e) => e.status === 400)
-  assert.deepEqual(await s.callLink('voice'), { url: 'https://call.whatsapp.com/voice/tok-audio' })
-  assert.deepEqual(await s.callLink('video'), { url: 'https://call.whatsapp.com/video/tok-video' })
-  await assert.rejects(s.callLink('fax'), (e) => e.status === 400)
   fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('chat read on another device: only a read (unread 0) is passed on, groups are ignored', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-r-'))
+  const manager = new SessionManager({ sessionsDir: path.join(dir, 's'), outbox: null, log: { info() {}, warn() {}, error() {} } })
+  const s = manager.get('acc1', true)
+  const emitted = []
+  manager.emit = (e) => emitted.push(e)
+  const sock = { signalRepository: { lidMapping: { getPNForLID: async () => null } } }
+  await s.onChatsUpdate(sock, [
+    { id: '15551234567@s.whatsapp.net', unreadCount: 0 },
+    { id: '15557654321@s.whatsapp.net', unreadCount: 3 },
+    { id: '120363000000000000@g.us', unreadCount: 0 },
+  ])
+  assert.deepEqual(emitted, [{ type: 'chat_read', account: 'acc1', phone: '+15551234567' }])
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('read on another of your devices: a read receipt for their message becomes read_self', () => {
+  const manager = new SessionManager({ sessionsDir: fs.mkdtempSync(path.join(os.tmpdir(), 'gw-rs-')), outbox: null, log: { info() {}, warn() {}, error() {} } })
+  const s = manager.get('acc1', true)
+  const emitted = []
+  manager.emit = (e) => emitted.push(e)
+  s.onUpdates([
+    { key: { remoteJid: '15551234567@s.whatsapp.net', id: 'IN1', fromMe: false }, update: { status: 4 } },
+    { key: { remoteJid: '15551234567@s.whatsapp.net', id: 'IN2', fromMe: false }, update: { status: 3 } },
+    { key: { remoteJid: '15551234567@s.whatsapp.net', id: 'OUT1', fromMe: true }, update: { status: 4 } },
+  ])
+  assert.deepEqual(emitted, [
+    { type: 'read_self', account: 'acc1', wa_id: 'IN1' },
+    { type: 'receipt', account: 'acc1', wa_id: 'OUT1', status: 'read' },
+  ])
+})
+
+test('a message the phone resends after time offline keeps its real send time', async () => {
+  const manager = new SessionManager({ sessionsDir: fs.mkdtempSync(path.join(os.tmpdir(), 'gw-ts-')), outbox: null, log: { info() {}, warn() {}, error() {} } })
+  const s = manager.get('acc1', true)
+  const emitted = []
+  manager.emit = (e) => emitted.push(e)
+  const sock = { signalRepository: { lidMapping: { getPNForLID: async () => null } } }
+  const key = { remoteJid: '15551234567@s.whatsapp.net', id: 'LATE1', fromMe: false }
+  // 1. placeholder (could not be read yet) with the real time, 2. the phone's resend, stamped later
+  await s.onMessages(sock, { type: 'notify', messages: [{ key, messageStubType: 2, messageTimestamp: 1790000000 }] })
+  assert.deepEqual(emitted[0], { type: 'message_waiting', account: 'acc1', phone: '+15551234567', wa_id: 'LATE1', at: new Date(1790000000 * 1000).toISOString() })
+  await s.onMessages(sock, { type: 'append', messages: [{ key, message: { conversation: 'hello' }, messageTimestamp: 1790009999 }] })
+  assert.equal(emitted[1].type, 'message')
+  assert.equal(emitted[1].at, new Date(1790000000 * 1000).toISOString())
+  // a normal message keeps its own time
+  await s.onMessages(sock, { type: 'notify', messages: [{ key: { ...key, id: 'N1' }, message: { conversation: 'hi' }, messageTimestamp: 1790005000 }] })
+  assert.equal(emitted[2].at, new Date(1790005000 * 1000).toISOString())
+})
+
+test('online / typing: followed chats are followed again after a reconnect', async () => {
+  const manager = new SessionManager({ sessionsDir: fs.mkdtempSync(path.join(os.tmpdir(), 'gw-pr-')), outbox: null, log: { info() {}, warn() {}, error() {} } })
+  const s = manager.get('acc1', true)
+  manager.emit = () => {}
+  const asked = []
+  const sock = { user: { id: '15550000000:1@s.whatsapp.net' }, presenceSubscribe: async (jid) => { asked.push(jid) } }
+  s.sock = sock
+  s.state = 'connected'
+  await s.subscribePresence('+15551234567')
+  assert.deepEqual(asked, ['15551234567@s.whatsapp.net'])
+  await s.onConnection(sock, { connection: 'open' })
+  assert.deepEqual(asked, ['15551234567@s.whatsapp.net', '15551234567@s.whatsapp.net'])
+})
+
+test('load older messages: the phone is asked, its answer is passed on quietly', async () => {
+  const manager = new SessionManager({ sessionsDir: fs.mkdtempSync(path.join(os.tmpdir(), 'gw-lo-')), outbox: null, log: { info() {}, warn() {}, error() {} } })
+  const s = manager.get('acc1', true)
+  const emitted = []
+  manager.emit = (e) => emitted.push(e)
+  const asked = []
+  const sock = { fetchMessageHistory: async (...a) => { asked.push(a) }, signalRepository: { lidMapping: { getPNForLID: async () => null } } }
+  s.sock = sock
+  s.state = 'connected'
+  await assert.rejects(s.loadOlder('+15551234567', null, null, 50), (e) => e.status === 400)
+  await s.loadOlder('+15551234567', '15551234567@s.whatsapp.net', { id: 'OLD1', from_me: false, ts: 1790000000 }, 500)
+  assert.deepEqual(asked, [[50, { remoteJid: '15551234567@s.whatsapp.net', id: 'OLD1', fromMe: false }, 1790000000000]])
+  const key = { remoteJid: '15551234567@s.whatsapp.net', fromMe: false }
+  await s.onHistory(sock, { syncType: 6, messages: [
+    { key: { ...key, id: 'H1' }, message: { conversation: 'older text' }, messageTimestamp: 1789990000 },
+    { key: { ...key, id: 'H2', fromMe: true }, message: { conversation: 'my older text' }, messageTimestamp: 1789990100 },
+    { key: { ...key, id: 'H3' }, message: { reactionMessage: { key: { id: 'H1' }, text: '\u{1F44D}' } }, messageTimestamp: 1789990200 },
+  ] })
+  await s.onHistory(sock, { syncType: 1, messages: [{ key: { ...key, id: 'X' }, message: { conversation: 'not asked for' }, messageTimestamp: 1789990300 }] })
+  assert.deepEqual(emitted.map((e) => [e.type, e.wa_id, e.from_me, e.at]), [
+    ['history_message', 'H1', false, new Date(1789990000 * 1000).toISOString()],
+    ['history_message', 'H2', true, new Date(1789990100 * 1000).toISOString()],
+  ])
 })
 
 test('mark read: receipts go to the exact chat address and the whole chat is marked read', async () => {
