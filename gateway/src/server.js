@@ -53,10 +53,19 @@ function reply(res, status, body) {
   res.end(JSON.stringify(body))
 }
 
-export function createServer({ manager, token, version }) {
+export function createServer({ manager, token, version, checker = null }) {
   if (!token || token.length < 16) throw new Error('GATEWAY_TOKEN must be at least 16 characters')
 
+  const needChecker = () => {
+    if (!checker) throw httpError(503, 'checker is not available')
+    return checker
+  }
   const routes = [
+    ['GET', /^\/checker$/, async () => needChecker().status()],
+    ['POST', /^\/checker\/connect$/, async () => needChecker().connect()],
+    ['POST', /^\/checker\/disconnect$/, async () => needChecker().disconnect('manual')],
+    ['POST', /^\/checker\/check$/, async (m, body) => needChecker().startJob(body.phones)],
+    ['POST', /^\/checker\/stop$/, async () => needChecker().stopJob()],
     ['GET', /^\/health$/, async () => ({ ok: true, version, accounts: manager.list().length })],
     ['GET', /^\/accounts$/, async () => ({ accounts: manager.list() })],
     ['GET', /^\/accounts\/([^/]+)$/, async (m) => {

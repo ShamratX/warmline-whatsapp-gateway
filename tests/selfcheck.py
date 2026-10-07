@@ -104,7 +104,7 @@ def check_rules() -> None:
     assert engine.lead_phone("+31612345678", "Ireland")[0] is None            # country and number disagree
     assert engine.lead_phone("+31612345678", "")[1] == "NL" and engine.lead_phone("+6591234567", "")[1] == "SG"
     assert engine.country_code("", "+353871234567") == "IE" and engine.country_code("", "+187655501") == ""
-    assert all(c in db.DEFAULT_WINDOWS for c in db.COUNTRIES) and set(db.default_limits()) == set(db.COUNTRIES)
+    assert all(c in db.DEFAULT_WINDOWS for c in db.COUNTRIES)
 
     text, missing = risk.render("Hi {{name}} in {{city}}", {"business_name": "Bob"})
     assert text == "Hi Bob in" and missing == ["city"]
@@ -154,7 +154,6 @@ def check_rules() -> None:
     assert cap_on({**acc, "cap_penalty": 1}, 8) <= 10
     assert cap_on({**acc, "cap_factor": 0.5}, 8) <= 12
     assert cap_on({**acc, "cap_override": 5}, 8) == 5
-    assert cap_on(acc, 8, cold=True) <= 12
     assert risk.daily_cap({**acc, "warmup_offset": 30}, date(2026, 10, 8), cfg)["age"] == 38
     assert risk.daily_cap({**acc, "linked_at": None}, date(2026, 10, 8), cfg)["cap"] == 0
     # Health warnings hold the warm-up: day 25 stays on day 8's step while warmup_hold_day is set.
@@ -226,7 +225,7 @@ def check_engine(tmp: Path) -> None:
     assert db.get_account(A1)["phone"] == "+15550000001"
 
     cid = db.create_campaign("Test")
-    db.update_campaign(cid, {"templates": GOOD, "limits": db.default_limits(10, 10)})
+    db.update_campaign(cid, {"templates": GOOD})
     csv_path = tmp / "leads.csv"
     csv_path.write_text(CSV, encoding="utf-8")
     stats = engine.import_csv(cid, csv_path)
@@ -277,12 +276,10 @@ def check_engine(tmp: Path) -> None:
     conn.execute("DELETE FROM sends WHERE step=9")
     conn.close()
 
-    # Campaign country limit.
-    db.update_campaign(cid, {"limits": {"US": {"new": 1, "followup": 5}, "CA": {"new": 0, "followup": 0}}})
-    reasons = Counter()
-    assert engine.next_item(db.get_account(A2), ctx(), reasons) is None
-    assert any("daily limit for new messages" in r for r in reasons), reasons
-    db.update_campaign(cid, {"limits": db.default_limits(10, 10)})
+    # A campaign has no limit of its own: the numbers' limits decide (an old "limits" value is ignored).
+    db.update_campaign(cid, {"limits": {"US": {"new": 0, "followup": 0}}})
+    assert db.get_campaign(cid)["limits"] in ({}, {"US": {"new": 0, "followup": 0}})
+    assert not any("this campaign's daily limit" in r for r in (lambda c: (engine.next_item(db.get_account(A2), ctx(), c), c)[1])(Counter()))
 
     # Daily cap gate.
     db.update_account(A2, {"cap_override": 1})
@@ -587,7 +584,8 @@ def check_worker(tmp: Path) -> None:
     db.update_account(a["id"], {"connected_at": "2020-01-01T00:00:00+00:00",
                                 "linked_at": "2020-01-01T00:00:00+00:00", "delay_min": 0, "delay_max": 0})
     cid = db.create_campaign("Worker")
-    db.update_campaign(cid, {"templates": GOOD, "limits": {"US": {"new": 2, "followup": 0}}})
+    db.update_campaign(cid, {"templates": GOOD})
+    db.update_account(a["id"], {"cap_override": 2})
     path = tmp / "w.csv"
     path.write_text("name,phone,country,city\nA,+12025550301,US,X\nB,+12025550302,US,Y\nC,+12025550303,US,Z\n",
                     encoding="utf-8")
@@ -597,7 +595,7 @@ def check_worker(tmp: Path) -> None:
     deadline = time.time() + 15
     while time.time() < deadline and len(sent_log) - before < 2:
         time.sleep(0.1)
-    assert len(sent_log) - before == 2, sent_log[before:]  # campaign limit: 2 new today
+    assert len(sent_log) - before == 2, sent_log[before:]  # the number's own limit: 2 today
     time.sleep(0.5)
     assert len(sent_log) - before == 2
     engine.stop_campaign(cid)
@@ -710,7 +708,7 @@ def check_zones(tmp: Path) -> None:
     a = engine.create_account("Z")
     link(a["id"], "+15550000009")
     cid = db.create_campaign("Zones")
-    db.update_campaign(cid, {"templates": GOOD, "limits": db.default_limits(10, 10)})
+    db.update_campaign(cid, {"templates": GOOD})
     path = tmp / "z.csv"
     path.write_text("name,phone,country,city,state\nEast,+12125550101,US,NYC,\nWest,+13105550101,US,LA,\n"
                     "Perth,0412 000 111,AU,Perth,WA\n", encoding="utf-8")
@@ -1767,7 +1765,6 @@ def check_new_countries(tmp: Path) -> None:
     result = engine.import_csv(cid, path)
     assert result["added"] == 8 and result["invalid_phone"] == 1, result
     assert result["by_country"] == {"NL": 2, "IE": 1, "DK": 1, "SE": 1, "BE": 1, "FI": 1, "SG": 1}, result["by_country"]
-    assert {c: v["new"] for c, v in db.get_campaign(cid)["limits"].items()}.keys() >= {"NL", "SG"}
 
 
 def check_readd_number(tmp: Path) -> None:
@@ -1862,11 +1859,97 @@ def check_daily_limit(tmp: Path) -> None:
     assert client.post(f"/api/accounts/{capped['id']}", json={"followup_cap": "x"}, headers=H).status_code == 400
     ctx = engine.context(datetime.now(timezone.utc))
     code = next(iter(ctx["days"]))
-    camp = {"id": 1, "limits": {code: {"new": 99, "followup": 99}}, "lead_type": "warm"}
+    camp = {"id": 1}
     ctx["acct_followup_24h"]["x"] = 2
     assert "follow-up limit" in engine._slot_ok({"id": "x", "followup_cap": 2}, camp, code, "followup", ctx)
     assert engine._slot_ok({"id": "x", "followup_cap": 2}, camp, code, "new", ctx) is None
     assert engine._slot_ok({"id": "x", "followup_cap": None}, camp, code, "followup", ctx) is None
+
+
+def check_number_checker(tmp: Path) -> None:
+    """Number checker: numbers are cleaned, counted against a daily limit, and only admins reach it."""
+    import checker
+    from ui import create_app
+    assert checker.normalize("01712345678") == "+8801712345678" and checker.normalize("008801712345678") == "+8801712345678"
+    assert checker.normalize("wa +1 (646) 326-6065") == "+16463266065" and checker.normalize("12345") is None and checker.normalize("+0123456789") is None
+    assert checker.parse("01711111111\n+8801711111111, 01722222222;xx\n\n") == {"phones": ["+8801711111111", "+8801722222222"], "bad": ["xx"]}
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    db.utcnow = lambda: ISO
+    asked, up = [], {"state": "connected", "job": None}
+    gateway.checker_status = lambda: dict(up)
+    gateway.checker_check = lambda phones: asked.append(phones) or {"state": "connected", "job": {"state": "running", "total": len(phones), "done": 0, "results": []}}
+    gateway.checker_connect = lambda: {"state": "qr"}
+    gateway.checker_disconnect = lambda: {"state": "off"}
+    app = create_app(cfg)
+    c = app.test_client()
+    H = {"X-Requested-With": "wa"}
+    assert c.get("/api/checker").get_json()["daily_limit"] == 500
+    res = c.post("/api/checker/check", json={"numbers": "01711111111\n+8801711111111\nbad"}, headers=H).get_json()
+    assert asked == [["+8801711111111"]] and res["skipped"] == ["bad"] and res["used_today"] == 1, (asked, res)
+    assert c.post("/api/checker/check", json={"numbers": "nope"}, headers=H).status_code == 400
+    assert c.post("/api/checker/check", json={"numbers": "\n".join(f"+1555000{i:04d}" for i in range(501))}, headers=H).status_code == 400
+    db.set_json("risk", {**db.get_json("risk"), "checker_daily": 10})  # the limit is a setting
+    over = c.post("/api/checker/check", json={"numbers": "\n".join(f"+1555000{i:04d}" for i in range(10))}, headers=H)
+    assert over.status_code == 400 and "left today" in over.get_json()["error"], over.get_json()
+    assert len(asked) == 1  # nothing was sent to the gateway for the refused list
+    assert c.post("/api/checker/connect", json={}, headers=H).get_json()["state"] == "qr"
+    assert c.post("/api/checker/disconnect", json={}, headers=H).get_json()["state"] == "off"
+    down = lambda: (_ for _ in ()).throw(gateway.GatewayError(0, "down"))
+    gateway.checker_status = down
+    assert c.get("/api/checker").get_json()["state"] == "service_down"
+    # numbers from files: CSV (phone column), Excel, Word, text; old formats and tricks are refused
+    import io
+    import zipfile
+    csv_bytes = "name,Phone Number,city\nA,01711111111,X\nB,+8801722222222,Y\nC,bad,Z\nD,01711111111,X\n".encode()
+    got = checker.from_file("leads.csv", csv_bytes)
+    assert got["phones"] == ["+8801711111111", "+8801722222222"] and got["skipped"] == 1 and got["column"], got
+    plain = checker.from_file("list.txt", b"+8801711111111\n+16463266065, 01733333333;nope\n")
+    assert plain["phones"] == ["+8801711111111", "+16463266065", "+8801733333333"] and not plain["column"], plain
+
+    def zipped(files):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            for name, content in files.items():
+                z.writestr(name, content)
+        return buf.getvalue()
+    sheet = ('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+             '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>'
+             '<row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>8.801744444444E12</v></c></row>'
+             '<row r="3"><c r="A3" t="inlineStr"><is><t>Bo</t></is></c><c r="B3" t="s"><v>3</v></c></row>'
+             '</sheetData></worksheet>')
+    shared = ('<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>Name</t></si><si><t>WhatsApp</t></si>'
+              '<si><t>Al</t></si><si><t>+8801755555555</t></si></sst>')
+    xlsx = zipped({"xl/worksheets/sheet1.xml": sheet, "xl/sharedStrings.xml": shared, "[Content_Types].xml": "<x/>"})
+    assert checker.from_file("people.xlsx", xlsx)["phones"] == ["+8801744444444", "+8801755555555"]
+    docx = zipped({"word/document.xml": '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+                   '<w:p><w:r><w:t>Call list</w:t></w:r></w:p><w:p><w:r><w:t>+880 1766 666666</w:t></w:r></w:p>'
+                   '<w:p><w:r><w:t>01777777777</w:t></w:r></w:p></w:body></w:document>'})
+    assert checker.from_file("notes.docx", docx)["phones"] == ["+8801766666666", "+8801777777777"]
+    for bad_name, bad_data, word in (("old.xls", bytes.fromhex("D0CF11E0A1B11AE1") + b"x" * 50, ".xlsx"),
+                                     ("e.docx", zipped({"word/document.xml": '<!DOCTYPE x [<!ENTITY a "b">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>'}), "Could not read"),
+                                     ("z.zip", zipped({"a.txt": "x"}), "Could not read"),
+                                     ("pic.png", b"\x89PNG\x00\x00" + b"x" * 40, "Could not read"),
+                                     ("empty.csv", b"", "empty"),
+                                     ("none.txt", b"hello\nworld\n", "No phone numbers"),
+                                     ("big.csv", b"1" * (checker.MAX_FILE_BYTES + 1), "too big")):
+        try:
+            checker.from_file(bad_name, bad_data)
+            raise AssertionError(bad_name)
+        except ValueError as exc:
+            assert word in str(exc), (bad_name, str(exc))
+    up = c.post("/api/checker/upload", data={"file": (io.BytesIO(csv_bytes), "leads.csv")}, headers=H, content_type="multipart/form-data").get_json()
+    assert up["numbers"] == "+8801711111111\n+8801722222222" and up["count"] == 2 and up["skipped"] == 1, up
+    assert c.post("/api/checker/upload", data={}, headers=H, content_type="multipart/form-data").status_code == 400
+    # an inbox-only login cannot use it
+    boss = app.test_client()
+    boss.post("/api/users", json={"username": "boss", "password": "boss-password-1", "role": "admin"}, headers=H)
+    assert boss.post("/login", json={"username": "boss", "password": "boss-password-1"}).status_code == 200
+    boss.post("/api/users", json={"username": "ann", "password": "ann-password-1", "role": "agent"}, headers=H)
+    ann = app.test_client()
+    assert ann.post("/login", json={"username": "ann", "password": "ann-password-1"}).status_code == 200
+    assert ann.get("/api/checker").status_code == 403 and ann.post("/api/checker/check", json={"numbers": "+15550000001"}, headers=H).status_code == 403
+    assert ann.post("/api/checker/upload", data={"file": (io.BytesIO(csv_bytes), "leads.csv")}, headers=H, content_type="multipart/form-data").status_code == 403
 
 
 def check_pages_data(tmp: Path) -> None:
@@ -1924,7 +2007,7 @@ def main() -> None:
     check_rules()
     for fn in (check_engine, check_dry_run, check_worker, check_api, check_zones, check_hold,
                check_proxy, check_team, check_migration, check_message_alerts,
-               check_reply_same_number, check_start_chat, check_media, check_reactions, check_inbox_basics, check_message_actions, check_chat_list, check_extras, check_pages_data, check_chat_read_elsewhere, check_load_older, check_dashboard, check_contacts, check_ticks_catch_up, check_new_countries, check_readd_number, check_daily_limit):
+               check_reply_same_number, check_start_chat, check_media, check_reactions, check_inbox_basics, check_message_actions, check_chat_list, check_extras, check_pages_data, check_chat_read_elsewhere, check_load_older, check_dashboard, check_contacts, check_ticks_catch_up, check_new_countries, check_readd_number, check_daily_limit, check_number_checker):
         with tempfile.TemporaryDirectory() as tmp:
             fn(Path(tmp))
         print(f"  ok  {fn.__name__}")

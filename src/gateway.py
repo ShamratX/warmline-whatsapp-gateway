@@ -126,6 +126,28 @@ def exists(account_id: str, phone: str) -> dict:
     return _call("POST", f"/accounts/{account_id}/exists", {"phone": phone}, timeout=15)
 
 
+def checker_status() -> dict:
+    """The number checker's own login and its running or last check."""
+    return _call("GET", "/checker", timeout=5)
+
+
+def checker_connect() -> dict:
+    return _call("POST", "/checker/connect", {}, timeout=20)
+
+
+def checker_disconnect() -> dict:
+    """Log the checker out and delete its session."""
+    return _call("POST", "/checker/disconnect", {}, timeout=15)
+
+
+def checker_check(phones: list[str]) -> dict:
+    return _call("POST", "/checker/check", {"phones": phones}, timeout=15)
+
+
+def checker_stop() -> dict:
+    return _call("POST", "/checker/stop", {}, timeout=5)
+
+
 def avatar(account_id: str, phone: str) -> dict:
     """Fetch the profile picture into uploads/media. Returns {"file"}; 404 = no picture."""
     return _call("POST", f"/accounts/{account_id}/avatar", {"phone": phone}, timeout=20)

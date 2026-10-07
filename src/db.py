@@ -67,9 +67,9 @@ CREATE TABLE IF NOT EXISTS campaigns (
   followup_mode      TEXT NOT NULL DEFAULT 'auto',   -- auto|manual
   followups_released INTEGER NOT NULL DEFAULT 0,
   gap_days           INTEGER NOT NULL DEFAULT 3,
-  lead_type          TEXT NOT NULL DEFAULT 'warm',   -- warm|cold (cold = half caps)
+  lead_type          TEXT NOT NULL DEFAULT 'warm',   -- no longer used; kept so older databases stay valid
   templates          TEXT NOT NULL DEFAULT '{"first": [], "followups": []}',
-  limits             TEXT NOT NULL DEFAULT '{}',     -- {"US": {"new": 40, "followup": 40}}
+  limits             TEXT NOT NULL DEFAULT '{}',     -- no longer used (numbers hold the limits); kept so older databases stay valid
   last_sent_at       TEXT,
   created_at         TEXT NOT NULL
 );
@@ -279,7 +279,7 @@ DEFAULT_RISK = {
     "rest_day": True,            # one random rest day per account per week
     "require_proxy": False,      # True = an account without its own proxy sends nothing
     "send_read_receipts": True,  # opening a chat in the dashboard shows blue ticks to the customer
-    "cold_factor": 0.5,          # cold campaigns use this share of caps
+    "checker_daily": 500,        # numbers the checker may look up per day
     "low_reply_rate": 3.0,       # %, after reply_min_sends
     "reply_min_sends": 50,
     "stuck_hours": 2,            # one tick for this long = stuck
@@ -586,19 +586,15 @@ def get_campaign(campaign_id: int) -> dict | None:
         conn.close()
 
 
-def default_limits(new: int = 40, followup: int = 40) -> dict:
-    return {code: {"new": new, "followup": followup} for code in COUNTRIES}
-
-
-def create_campaign(name: str, limits: dict | None = None) -> int:
+def create_campaign(name: str) -> int:
     name = (name or "").strip()
     if not name:
         raise ValueError(msg("campaign_name_required"))
     conn = connect()
     try:
         cur = conn.execute(
-            "INSERT INTO campaigns (name, limits, created_at) VALUES (?, ?, ?)",
-            (name, json.dumps(limits or default_limits()), utcnow()),
+            "INSERT INTO campaigns (name, created_at) VALUES (?, ?)",
+            (name, utcnow()),
         )
         return int(cur.lastrowid)
     except sqlite3.IntegrityError as exc:
@@ -627,11 +623,6 @@ def update_campaign(campaign_id: int, values: dict) -> dict:
         if mode not in ("auto", "manual"):
             raise ValueError(msg("followup_mode_rule"))
         fields["followup_mode"] = mode
-    if "lead_type" in values:
-        kind = str(values["lead_type"]).strip().lower()
-        if kind not in ("warm", "cold"):
-            raise ValueError(msg("lead_type_rule"))
-        fields["lead_type"] = kind
     if "templates" in values:
         tpl = values["templates"] or {}
         first = [str(t).strip() for t in tpl.get("first") or [] if str(t).strip()][:5]
@@ -642,17 +633,6 @@ def update_campaign(campaign_id: int, values: dict) -> dict:
                 break
             followups.append(variants)
         fields["templates"] = json.dumps({"first": first, "followups": followups})
-    if "limits" in values:
-        limits: dict = {}
-        for code, row in dict(values["limits"]).items():
-            code = str(code).strip().upper()
-            limits[code] = {}
-            for kind in ("new", "followup"):
-                count = int((row or {}).get(kind) or 0)
-                if count < 0:
-                    raise ValueError(msg("limits_rule"))
-                limits[code][kind] = count
-        fields["limits"] = json.dumps(limits)
     if fields.get("gap_days", current["gap_days"]) < 1:
         raise ValueError(msg("gap_rule"))
 

@@ -227,7 +227,7 @@ def has_limit(account: dict) -> bool:
     return bool(account.get("manual_cap")) or bool(account_plan(account))
 
 
-def _manual_cap(account: dict, manual: int, today: date, cfg: dict, cold: bool) -> dict:
+def _manual_cap(account: dict, manual: int, today: date, cfg: dict) -> dict:
     """A daily cap the owner typed in: it stays exactly as set (no warm-up, no automatic growth).
     Health problems can still only lower it, and each day draws 80-100 % of it."""
     age = account_age(account.get("linked_at"), account.get("warmup_offset", 0), today)
@@ -239,13 +239,11 @@ def _manual_cap(account: dict, manual: int, today: date, cfg: dict, cold: bool) 
     cap = max(1, math.floor(cap * spread)) if cap > 0 else 0
     if account.get("cap_override"):
         cap = min(cap, int(account["cap_override"]))
-    if cold:
-        cap = math.floor(cap * float(cfg.get("cold_factor", 0.5)))
     why = msg("why_manual", cap=manual) + (msg("why_today", cap=cap) if cap < manual else "")
     return {"cap": cap, "age": age, "plan": None, "planned": manual, "held": False, "next": None, "manual": True, "why": why}
 
 
-def daily_cap(account: dict, today: date, cfg: dict, cold: bool = False) -> dict:
+def daily_cap(account: dict, today: date, cfg: dict) -> dict:
     """Today's cap for one account (first messages + follow-ups together).
 
     The cap comes from the account's own hand-set warm-up plan for its day,
@@ -253,11 +251,11 @@ def daily_cap(account: dict, today: date, cfg: dict, cold: bool = False) -> dict
     up a step while health warnings last (warmup_hold_day), and each day draws
     80-100 % of it so no account runs at its cap every day. Safety can only
     lower it further: health penalty steps, the stuck-delivery factor, a manual
-    override, and cold lists.
+    override.
     """
     manual = account.get("manual_cap")
     if manual:
-        return _manual_cap(account, int(manual), today, cfg, cold)
+        return _manual_cap(account, int(manual), today, cfg)
     plan = account_plan(account)
     if not plan:
         return {"cap": 0, "age": None, "plan": None, "next": None,
@@ -285,8 +283,6 @@ def daily_cap(account: dict, today: date, cfg: dict, cold: bool = False) -> dict
     cap = max(1, math.floor(cap * spread)) if cap > 0 else 0
     if account.get("cap_override"):
         cap = min(cap, int(account["cap_override"]))
-    if cold:
-        cap = math.floor(cap * float(cfg.get("cold_factor", 0.5)))
     upcoming = [r for r in plan if r["from_day"] > age]
     why = msg("why_plan", age=age, planned=planned)
     if held:

@@ -17,6 +17,7 @@ from werkzeug.utils import secure_filename
 
 import alerts
 import backup
+import checker
 import contacts
 import db
 import engine
@@ -404,8 +405,7 @@ def create_app(cfg: Config) -> Flask:
             report = engine.campaign_report(c["id"])
             rows.append({k: report[k] for k in ("total", "sent", "pending", "replied", "opted_out",
                                                  "reply_rate", "followups_sent", "template_errors")}
-                        | {"id": c["id"], "name": c["name"], "active": c["active"],
-                           "lead_type": c["lead_type"]})
+                        | {"id": c["id"], "name": c["name"], "active": c["active"]})
         return ok({"campaigns": rows})
 
     @app.post("/api/campaigns")
@@ -658,6 +658,35 @@ def create_app(cfg: Config) -> Flask:
     def api_load_older(phone: str):
         return ok(engine.load_older(phone))
 
+    @app.get("/api/checker")
+    def api_checker():
+        return ok(checker.status())
+
+    @app.post("/api/checker/connect")
+    def api_checker_connect():
+        return ok(checker.connect())
+
+    @app.post("/api/checker/disconnect")
+    def api_checker_disconnect():
+        return ok(checker.disconnect())
+
+    @app.post("/api/checker/upload")
+    def api_checker_upload():
+        file = request.files.get("file")
+        if not file or not file.filename:
+            return fail(msg("choose_file"))
+        found = checker.from_file(file.filename, file.read(checker.MAX_FILE_BYTES + 1))
+        return ok({"numbers": "\n".join(found["phones"]), "count": len(found["phones"]), "found": found["found"],
+                   "skipped": found["skipped"], "column": found["column"], "filename": secure_filename(file.filename)[:80]})
+
+    @app.post("/api/checker/check")
+    def api_checker_check():
+        return ok(checker.start(str(body().get("numbers") or "")))
+
+    @app.post("/api/checker/stop")
+    def api_checker_stop():
+        return ok(checker.stop())
+
     @app.get("/api/number-check")
     def api_number_check():
         return ok(engine.number_check(request.args.get("from", ""), request.args.get("number", "")))
@@ -882,7 +911,7 @@ RISK_LIMITS = {
     "per_window_min": (1, 50), "per_window_max": (1, 50),
     "delay_min": (30, 3600), "delay_max": (30, 7200), "batch_min": (1, 50), "batch_max": (1, 50),
     "break_min": (1, 600), "break_max": (1, 600), "jitter_minutes": (0, 60),
-    "reconnect_quiet_minutes": (0, 120), "cold_factor": (0.1, 1.0), "low_reply_rate": (0, 50),
+    "reconnect_quiet_minutes": (0, 120), "checker_daily": (10, 5000), "low_reply_rate": (0, 50),
     "reply_min_sends": (10, 1000), "stuck_hours": (1, 48), "stuck_min": (1, 100),
     "stuck_ratio": (5, 100), "optout_day_limit": (1, 50), "disconnect_red_minutes": (5, 1440),
     "fail_limit": (1, 10), "global_red_accounts": (1, 50),

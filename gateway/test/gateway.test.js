@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { EventEmitter } from 'node:events'
 import { test } from 'node:test'
+import { Checker } from '../src/checker.js'
 import { Outbox } from '../src/outbox.js'
 import { createServer } from '../src/server.js'
 import { httpError, saveProxy, SessionManager } from '../src/sessions.js'
@@ -433,4 +435,122 @@ test('mark read: receipts go to the exact chat address and the whole chat is mar
   assert.deepEqual(res2, { ok: true, count: 1, synced: false })
   assert.equal(calls[2][1][0].remoteJid, '15551234567@s.whatsapp.net')
   fs.rmSync(dir, { recursive: true, force: true })
+})
+
+// ---------- number checker ----------
+
+function fakeChecker(extra = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'checker-'))
+  const calls = { open: 0, ask: [], logout: 0, waits: [] }
+  const socks = []
+  const open = async () => {
+    calls.open += 1
+    const sock = {
+      ev: new EventEmitter(),
+      user: { id: '8801700000001:5@s.whatsapp.net' },
+      onWhatsApp: async (...jids) => {
+        calls.ask.push(jids.length)
+        if (extra.fail) throw new Error('rate limited')
+        return jids.filter((j) => Number(j.split('@')[0]) % 2 === 0).map((jid) => ({ jid, exists: true }))
+      },
+      logout: async () => { calls.logout += 1 },
+      end() {},
+    }
+    sock.ev.on = sock.ev.addListener.bind(sock.ev)
+    socks.push(sock)
+    return sock
+  }
+  const checker = new Checker({ dir, open, wait: async (ms) => calls.waits.push(ms), batch: 10, log: { error() {} }, ...extra.opts })
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, 'creds.json'), '{}')
+  return { checker, calls, socks, dir }
+}
+
+test('checker: QR, connect, check in small groups, YES and NO', async () => {
+  const { checker, calls, socks } = fakeChecker()
+  await checker.connect()
+  socks[0].ev.emit('connection.update', { qr: 'qr-data' })
+  assert.equal((await checker.status()).state, 'qr')
+  assert.ok((await checker.status()).qr_image.startsWith('data:image/png'))
+  assert.throws(() => checker.startJob(['+15550000010']), /checker is qr/)
+  socks[0].ev.emit('connection.update', { connection: 'open' })
+  assert.equal(checker.state, 'connected')
+  assert.equal(checker.phone, '+8801700000001')
+  const phones = Array.from({ length: 25 }, (_, i) => `+1555000${String(1000 + i)}`)
+  checker.startJob(phones)
+  await new Promise((r) => setTimeout(r, 30))
+  const done = checker.summary().job
+  assert.equal(done.state, 'done')
+  assert.deepEqual(calls.ask, [10, 10, 5]) // small groups
+  assert.equal(calls.waits.length, 2) // a wait between groups, none after the last
+  assert.ok(calls.waits.every((w) => w >= 2000 && w <= 5000))
+  assert.equal(done.done, 25)
+  assert.deepEqual(done.results.map((r) => r.whatsapp), phones.map((p) => Number(p.slice(1)) % 2 === 0))
+  await checker.disconnect()
+})
+
+test('checker: disconnect logs out and deletes the session', async () => {
+  const { checker, dir } = fakeChecker()
+  await checker.connect()
+  assert.ok(fs.existsSync(dir))
+  const out = await checker.disconnect()
+  assert.equal(out.state, 'off') // even before the QR is scanned, the folder is gone
+  assert.ok(!fs.existsSync(dir))
+})
+
+test('checker: a connected session logs out on disconnect', async () => {
+  const { checker, calls, socks, dir } = fakeChecker()
+  await checker.connect()
+  socks[0].ev.emit('connection.update', { connection: 'open' })
+  await checker.disconnect()
+  assert.equal(calls.logout, 1)
+  assert.ok(!fs.existsSync(dir))
+  assert.equal(checker.state, 'off')
+})
+
+test('checker: disconnects by itself when idle', async () => {
+  const { checker, socks, dir } = fakeChecker({ opts: { idleMs: 25 } })
+  await checker.connect()
+  socks[0].ev.emit('connection.update', { connection: 'open' })
+  await new Promise((r) => setTimeout(r, 80))
+  assert.equal(checker.state, 'off')
+  assert.equal(checker.summary().error, 'idle')
+  assert.ok(!fs.existsSync(dir))
+})
+
+test('checker: stops at the first error, rejects bad lists, cleanup removes leftovers', async () => {
+  const { checker, socks, dir } = fakeChecker({ fail: true })
+  await checker.connect()
+  socks[0].ev.emit('connection.update', { connection: 'open' })
+  assert.throws(() => checker.startJob([]), /no numbers/)
+  assert.throws(() => checker.startJob(['abc']), /invalid number/)
+  assert.throws(() => checker.startJob(Array.from({ length: 501 }, (_, i) => `+1555${String(1000000 + i)}`)), /at most 500/)
+  checker.startJob(['+15550000010', '+15550000011'])
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(checker.summary().job.state, 'error')
+  assert.match(checker.summary().job.error, /rate limited/)
+  await checker.disconnect()
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, 'creds.json'), '{}')
+  checker.cleanup()
+  assert.ok(!fs.existsSync(dir))
+})
+
+test('checker routes need the token and a checker', async () => {
+  const manager = new SessionManager({ sessionsDir: fs.mkdtempSync(path.join(os.tmpdir(), 'sess-')), log: { info() {}, warn() {}, error() {} } })
+  const { checker } = fakeChecker()
+  const server = createServer({ manager, token: 'x'.repeat(20), version: 't', checker })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  const base = `http://127.0.0.1:${server.address().port}`
+  const auth = { authorization: `Bearer ${'x'.repeat(20)}` }
+  assert.equal((await fetch(`${base}/checker`)).status, 401)
+  const res = await fetch(`${base}/checker`, { headers: auth })
+  assert.equal(res.status, 200)
+  assert.equal((await res.json()).state, 'off')
+  assert.equal((await fetch(`${base}/checker/check`, { method: 'POST', headers: auth, body: JSON.stringify({ phones: ['+15550000010'] }) })).status, 409)
+  server.close()
+  const bare = createServer({ manager, token: 'x'.repeat(20), version: 't' })
+  await new Promise((r) => bare.listen(0, '127.0.0.1', r))
+  assert.equal((await fetch(`http://127.0.0.1:${bare.address().port}/checker`, { headers: auth })).status, 503)
+  bare.close()
 })

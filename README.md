@@ -34,7 +34,7 @@ Every direct chat your numbers receive, leads and others. You answer from the nu
 - **Chat list:** filters (All, Unread, Favourites, Leads, Archived, your own lists), pin, mute, archive, mark unread, clear and delete chat, contact info with About, block.
 - **Sending:** text with *bold* _italic_ ~strike~, emojis, photos, videos, documents, voice notes, stickers, view-once photos, a location, a contact card, a poll, and ready-made answers (type `/shortcut`).
 - **Calls cannot be made or answered here.** The WhatsApp library has no call support. A call you miss appears as a line in the chat (and an alert); answer it on the phone.
-- **Menus:** the main menu on the left is always there (Dashboard, Numbers, Campaigns, Inbox, Contacts, Settings, plus the status). On Inbox pages a slim icon rail sits next to it with: Chats, Calls (calls your numbers received), Business tools (your lists and quick replies), Media (every photo, video, voice note and document of every chat), and the round picture (Numbers, mode, log out).
+- **Menus:** the main menu on the left is always there (Dashboard, Numbers, Campaigns, Inbox, Contacts, Checker, Settings, plus the status). On a phone it becomes a slim top bar with a menu button that opens a dropdown (a red number on the button shows unread chats; it closes when you pick a page, tap outside, or press Esc). On Inbox pages a slim icon rail sits next to it with: Chats, Calls (calls your numbers received), Business tools (your lists and quick replies), Media (every photo, video, voice note and document of every chat), and the round picture (Numbers, mode, log out).
 - Not built: Status, Channels, Communities, Ads, group chats. Poll votes are not shown. The round + in the chat list only opens an existing chat: new people are messaged by campaigns.
 
 ## 1. Install (once)
@@ -86,6 +86,7 @@ To run it 24/7 and after reboots, see `deploy/` (macOS launchd, Linux systemd, W
 - **Dashboard** (pick 7, 30, 90 days or all time, and one number or all). Key numbers with change against the period before: people who replied, reply rate, messages sent, opt-outs, how fast you answer, chats waiting for you. Then: **responses over time** (with a table view), **responses by country** (click a country to see those people), a **campaign funnel** (contacted, delivered, read, replied), **when people write** (by day and hour, your computer's time), and **who is waiting for your reply**. Below: your numbers and campaigns.
 - A "response" is a person who wrote to you; one person counts once a day. Countries come from the campaign list when the person is a lead, otherwise from the number's calling code (+1 splits into US, Canada and the Caribbean by area code).
 - Reply rate and the funnel use campaign leads only. They stay empty until a campaign has sent messages.
+- **Checker** tells you which phone numbers are on WhatsApp. Press *Connect* and scan the QR code with a **spare** phone (Linked devices), choose or drop a file (**CSV, Excel .xlsx, Word .docx or a text file**, up to 5 MB; old `.xls` / `.doc` must be saved as the new format first; a table with a *phone / mobile / whatsapp / number* header uses just that column), then press *Check numbers*. It looks them up in small groups with short waits, shows Yes / No, and lets you copy or download the numbers that have WhatsApp (a CSV with a `phone` column, ready to upload to a campaign). Its login is **separate** from your sending numbers and is **deleted** when you press *Disconnect*, after 10 minutes without a check, when the gateway stops or restarts, and when the checker folder is found after a crash. Limit: *Number checks per day* in Settings → Safety rules (500 by default), at most 500 numbers at a time. The numbers from your file are not saved on the server; only the count for the daily limit is. Checking many numbers is itself a ban risk for the checking number, so use a spare one.
 - **Contacts** lists everyone you have talked to: country, status (waiting for you, replied, no reply yet, opted out), campaign and number. Filter by country, status, number or search; **Download CSV** gives the same list (each download is logged in Activity).
 
 ## 3. First run, step by step
@@ -94,9 +95,10 @@ The **Dashboard** page shows a checklist until setup is done. In order:
 
 1. **Numbers → Add number.** Name it, say how long it has sent business messages (brand new, a few weeks, 2+ months), and check its daily limit: *messages per day now* and *grow slowly up to*. Before linking, the number needs a profile photo, business name and description, and a few days of normal use.
 2. **Link with QR.** On that phone: WhatsApp Business → Linked devices → Link a device → scan. The phone may then be switched off.
-3. **Campaigns → New campaign.** Pick *warm* (replied before / opted in) or *cold* (half caps).
+3. **Campaigns → New campaign.** Type a name. Nothing else: sending limits, follow-up limits and warm-up are set on each number.
 4. **Messages tab:** 3–5 first-message variants, optional follow-ups. No links. End with a question. Use CSV fields like `{{name}}`.
-5. **Leads tab:** upload a CSV (format below).
+5. **Leads tab:** upload a CSV (format below). You can upload more leads into the same campaign at any time, even while it runs; phones already in it are skipped.
+   A campaign has no sending limit of its own: every number follows **its own** daily limit, follow-up limit and warm-up (Numbers page). Results shows leads, sent, to send, replied and said stop.
 6. **Run campaign** while in dry run. Check *Show what sends next* in Results.
 7. Set `dry_run: false` in `config.yaml`, restart, send ~10 real messages to your own numbers.
 8. Add more accounts **one at a time**, each through its own warm-up. Never link all on the same day.
@@ -136,7 +138,6 @@ Upload only numbers known to have WhatsApp. The app runs no number checks.
 | Opt-out | STOP and similar words (editable) stop every account for that number forever |
 | Typing indicator | Shown 2–12 s before each send, scaled to message length |
 | Reconnect safety | Gateway retries with growing waits (5 s → 10 min), never re-links by itself; nothing sends for 5 min after a reconnect |
-| Cold lists | Half the caps |
 | Own IP per account (optional) | Numbers → Settings → *Proxy* (`socks5://user:password@host:port` or `http://…`). The gateway always connects that account through it — never directly, even if the proxy fails. Two accounts cannot share one proxy. Settings → *Each account must use its own proxy* stops accounts without one |
 
 ### Health brakes (automatic)

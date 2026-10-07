@@ -35,7 +35,7 @@ function toast(text, bad = false) {
   el.className = 'toast' + (bad ? ' bad' : '')
   el.textContent = text
   $('#toasts').append(el)
-  setTimeout(() => el.remove(), bad ? 7000 : 3500)
+  setTimeout(() => el.remove(), 4000)
 }
 
 // Run an action from a button: disables it, shows errors as a toast.
@@ -177,7 +177,7 @@ let timer = null
 let current = ''
 const routes = {
   overview: renderOverview, accounts: renderAccounts, campaigns: renderCampaigns,
-  inbox: renderInbox, contacts: renderContacts, settings: renderSettings,
+  inbox: renderInbox, contacts: renderContacts, checker: renderChecker, settings: renderSettings,
   calls: renderCalls, media: renderMedia, tools: renderTools,
 }
 
@@ -441,18 +441,21 @@ function bindLimit(el, { getAge, start, maximum, daily, warm }) {
 function addAccount() {
   modal(`<h2>${th('add_title')}</h2>
     <div class="stack">
-      <label class="f">${th('add_name')}<input type="text" id="label" maxlength="60" placeholder="${esc(t('add_name_example'))}"><span class="hint">${th('add_name_hint')}</span></label>
-      ${limitHtml({ pickAge: true })}
+      <label class="f">${th('add_name')}<input type="text" id="label" maxlength="60" placeholder="${esc(t('add_name_example'))}"></label>
+      <label class="f" id="add-daily-f">${th('lim_daily')}<input type="number" id="add-daily" min="1" max="150" inputmode="numeric"><span class="hint warn-text" id="add-warn" hidden>${th('add_daily_warn', { n: safeLevel(1) })}</span></label>
+      <label class="f">${th('lim_followups')}<input type="number" id="add-fu" min="0" max="150" inputmode="numeric" placeholder="${esc(t('lim_followups_none'))}"></label>
+      <label class="check"><input type="checkbox" id="add-warm"> ${th('add_warm')}</label>
+      <p class="small muted" id="add-warm-note" hidden>${th('add_warm_note')}</p>
     </div>
     <div class="actions"><button class="btn" data-close>${th('btn_cancel')}</button><button class="btn primary" id="go">${th('add_go')}</button></div>`,
   (el, close) => {
-    const age = () => $('#lim-age .seg-btn.on', el).dataset.age
-    const lim = bindLimit(el, { getAge: () => 1 + AGE_OFFSET[age()] })
+    const daily = $('#add-daily', el), warm = $('#add-warm', el)
+    daily.addEventListener('input', () => { $('#add-warn', el).hidden = !(Number(daily.value) > safeLevel(1)) })
+    warm.addEventListener('change', () => { $('#add-daily-f', el).hidden = warm.checked; $('#add-warm-note', el).hidden = !warm.checked })
     const go = async () => {
-      const warm = lim.state.warm
-      if (!warm && !$('#lim-daily', el).value) { toast(t('lim_daily_need'), true); $('#lim-daily', el).focus(); return }
-      const acc = await act($('#go', el), () => api('POST', '/api/accounts', { label: $('#label', el).value, age: age(), followup_cap: $('#lim-fu', el).value,
-        ...(warm ? { start: $('#lim-start', el).value, maximum: $('#lim-max', el).value } : { manual_cap: $('#lim-daily', el).value }) }))
+      if (!warm.checked && !daily.value) { toast(t('lim_daily_need'), true); daily.focus(); return }
+      const acc = await act($('#go', el), () => api('POST', '/api/accounts', { label: $('#label', el).value, age: 'new', followup_cap: $('#add-fu', el).value,
+        ...(warm.checked ? {} : { manual_cap: daily.value }) }))
       if (!acc) return
       close()
       await linkFlow(acc.id, false)
@@ -483,8 +486,6 @@ function showQr(id) {
       <div class="connect-left">
         <h2 class="connect-title" id="c-title">${th('qr_title')}</h2>
         <ol class="connect-steps" id="c-steps"></ol>
-        <a href="#" class="connect-link" id="c-help">${th('qr_help')}</a>
-        <p class="small muted" id="c-help-text" hidden>${th('qr_help_text')}</p>
       </div>
       <div class="connect-right" id="c-right">
         <div class="qr-box" id="qr"><div class="spinner"></div></div>
@@ -492,7 +493,6 @@ function showQr(id) {
     </div>
     <p class="small muted connect-state" id="qr-state">${th('qr_getting')}</p>
     <div class="connect-foot">
-      <label class="check" title="${th('qr_stay_tip')}"><input type="checkbox" checked disabled> ${th('qr_stay')}</label>
       <a href="#" class="connect-link" id="c-switch">${th('qr_switch_phone')}</a>
     </div>
     <div class="actions"><button class="btn" data-close>${th('btn_close')}</button></div></div>`)
@@ -519,7 +519,6 @@ function showQr(id) {
       $('#qr-state', m.el).textContent = t('phone_code_ready')
     })
   }
-  $('#c-help', m.el).addEventListener('click', (e) => { e.preventDefault(); $('#c-help-text', m.el).hidden = !$('#c-help-text', m.el).hidden })
   $('#c-switch', m.el).addEventListener('click', (e) => {
     e.preventDefault()
     mode = mode === 'qr' ? 'phone' : 'qr'
@@ -564,9 +563,9 @@ function showQr(id) {
       }
       if (mode !== 'qr') return
       const qr = $('#qr', m.el)
-      if (d.qr_image && qr) qr.innerHTML = `<img alt="${th('qr_alt')}" src="${d.qr_image}"><span class="qr-logo">${PHONE_ICON}</span>`
+      if (d.qr_image && qr) qr.innerHTML = `<img alt="" src="${d.qr_image}"><span class="qr-logo">${PHONE_ICON}</span>`
       $('#qr-state', m.el).textContent = d.gateway_error ? t('qr_link_error', { error: d.gateway_error }) :
-        d.qr_image ? t('qr_changes') : t('qr_starting')
+        d.qr_image ? '' : t('qr_starting')
     } catch (err) {
       $('#qr-state', m.el).textContent = err.message
     }
@@ -752,7 +751,6 @@ async function renderCampaigns(id, tab) {
     ${campaigns.length ? `<div class="card tw"><table class="rows"><thead><tr><th>${th('camp_col_name')}</th><th>${th('camp_col_status')}</th><th class="num">${th('camp_col_leads')}</th>
       <th class="num hide-sm">${th('camp_col_sent')}</th><th class="num hide-sm">${th('camp_col_waiting')}</th><th class="num hide-sm">${th('camp_col_replied')}</th><th class="num hide-sm">${th('camp_col_rate')}</th><th class="num hide-sm">${th('camp_col_stop')}</th></tr></thead><tbody>
       ${campaigns.map((c) => `<tr class="click" data-go="#/campaigns/${c.id}"><td><a href="#/campaigns/${c.id}"><b>${esc(c.name)}</b></a>
-        ${c.lead_type === 'cold' ? ` <span class="pill plain">${th('camp_cold')}</span>` : ''}
         ${c.template_errors.length ? `<div class="small" style="color:var(--danger)">${th('camp_needs_fixing')}</div>` : ''}</td>
         <td>${c.active ? `<span class="pill ok">${th('camp_running')}</span>` : `<span class="pill plain">${th('camp_stopped')}</span>`}</td>
         <td class="num">${c.total}</td><td class="num hide-sm">${c.sent}</td><td class="num hide-sm">${c.pending}</td>
@@ -762,15 +760,38 @@ async function renderCampaigns(id, tab) {
       <button class="btn primary" id="new2">${th('camp_new')}</button></div>`}`
   const create = () => modal(`<h2>${th('new_camp_title')}</h2><div class="stack">
       <label class="f">${th('new_camp_name')}<input type="text" id="c-name" maxlength="80"></label>
-      <label class="f">${th('new_camp_who')}
-        <select id="c-type"><option value="warm">${th('new_camp_warm')}</option>
-        <option value="cold">${th('new_camp_cold')}</option></select></label>
-      <p class="small muted">${th('new_camp_law')}</p></div>
+      </div>
       <div class="actions"><button class="btn" data-close>${th('btn_cancel')}</button><button class="btn primary" id="go">${th('new_camp_create')}</button></div>`,
-  (el, close) => $('#go', el).addEventListener('click', async (e) => {
-    const res = await act(e.target, () => api('POST', '/api/campaigns', { name: $('#c-name', el).value, lead_type: $('#c-type', el).value }))
-    if (res) { close(); location.hash = `#/campaigns/${res.id}/messages` }
-  }))
+  (el, close) => {
+    const input = $('#c-name', el)
+    const showErr = (text) => {
+      $('.field-err', el)?.remove()
+      input.classList.toggle('invalid', !!text)
+      if (!text) return
+      const p = document.createElement('div')
+      p.className = 'field-err'
+      p.setAttribute('role', 'alert')
+      p.textContent = text
+      input.after(p)
+      input.focus()
+    }
+    input.addEventListener('input', () => showErr(''))
+    const go = async () => {
+      showErr('')
+      const btn = $('#go', el)
+      btn.disabled = true
+      try {
+        const res = await api('POST', '/api/campaigns', { name: input.value })
+        close(); location.hash = `#/campaigns/${res.id}/messages`
+      } catch (err) {
+        showErr(err.message)
+      } finally {
+        btn.disabled = false
+      }
+    }
+    $('#go', el).addEventListener('click', go)
+    $('#c-name', el).addEventListener('keydown', (e) => e.key === 'Enter' && go(e))
+  })
   $('#new')?.addEventListener('click', create)
   $('#new2')?.addEventListener('click', create)
   $$('tr[data-go]').forEach((row) => row.addEventListener('click', (e) => { if (!e.target.closest('a')) location.hash = row.dataset.go }))
@@ -789,7 +810,7 @@ async function renderCampaign(id, tab) {
   view.innerHTML = `
     <div class="page-head"><a class="btn ghost small" href="#/campaigns">${th('cp_back')}</a></div>
     <div class="page-head"><div class="grow"><h1>${esc(c.name)}</h1>
-      <div class="small muted">${th('cp_summary', { type: c.lead_type === 'cold' ? th('cp_cold') : th('cp_warm'), total: r.total, followups: c.send_followups ? (c.followup_mode === 'auto' ? th('cp_fu_auto') : th('cp_fu_manual')) : th('cp_fu_off') })}</div></div>
+      <div class="small muted">${th('cp_summary', { total: r.total, followups: c.send_followups ? (c.followup_mode === 'auto' ? th('cp_fu_auto') : th('cp_fu_manual')) : th('cp_fu_off') })}</div></div>
       ${c.active ? `<span class="pill ok">${th('camp_running')}</span>` : `<span class="pill plain">${th('camp_stopped')}</span>`}
       ${c.active ? `<button class="btn toggle-big" id="stop">${th('cp_stop')}</button>`
         : `<button class="btn primary toggle-big" id="run" ${blocked || !r.total ? 'disabled' : ''}>${th('cp_run')}</button>`}
@@ -827,9 +848,10 @@ function campaignOverview(box, r) {
     r.dry ? th('res_test', { n: r.dry }) : '',
   ].filter(Boolean)
   box.innerHTML = `
-    <div class="kpis">
-      ${tile('people', t('res_people'), fmtN(r.sent), '')}
-      ${tile('sent', t('res_pending'), fmtN(r.pending), '')}
+    <div class="kpis kpis-5">
+      ${tile('people', t('res_leads'), fmtN(r.total), '')}
+      ${tile('sent', t('res_people'), fmtN(r.sent), '')}
+      ${tile('rate', t('res_pending'), fmtN(r.pending), '')}
       ${tile('rate', t('res_replied'), fmtN(r.replied), r.reply_rate != null ? `<span class="small muted">${th('res_rate', { n: r.reply_rate })}</span>` : '')}
       ${tile('optout', t('res_said_stop'), fmtN(r.opted_out), '')}
     </div>
@@ -837,7 +859,7 @@ function campaignOverview(box, r) {
     <div class="grid g2">
       <div class="card dcard"><div class="dcard-head"><h2>${th('res_today')}</h2></div>
         ${today.length ? `<div class="trows">${today.map((x) => `<div class="trow"><span class="ctry-code">${esc(x.country)}</span><span class="trow-name">${esc(x.name)}</span>
-          <span class="small">${th('res_today_new', { used: x.new, cap: x.new_cap })}</span><span class="small muted">${th('res_today_fu', { used: x.followup, cap: x.followup_cap })}</span></div>`).join('')}</div>`
+          <span class="small">${th('res_today_new', { n: x.new })}</span><span class="small muted">${th('res_today_fu', { n: x.followup })}</span></div>`).join('')}</div>`
           : `<p class="muted">${th('res_today_none')}</p>`}
         ${c.send_followups && c.followup_mode === 'manual' ? `<hr><div class="row"><span class="grow small muted">${th('res_manual')}</span>
           <button class="btn small" id="release">${th('res_release')}</button></div>` : ''}</div>
@@ -988,28 +1010,19 @@ function campaignSettings(box, r) {
   box.innerHTML = `
     <div class="card"><h2>${th('opt_general')}</h2><div class="form-grid">
       <label class="f">${th('opt_name')}<input type="text" id="name" value="${esc(c.name)}"></label>
-      <label class="f">${th('opt_lead_type')}<select id="lead_type"><option value="warm" ${c.lead_type === 'warm' ? 'selected' : ''}>${th('opt_warm')}</option>
-        <option value="cold" ${c.lead_type === 'cold' ? 'selected' : ''}>${th('opt_cold')}</option></select></label>
       <label class="f">${th('opt_gap')}<input type="number" id="gap_days" min="1" value="${c.gap_days}"></label>
       <label class="f">${th('opt_mode')}<select id="followup_mode"><option value="auto" ${c.followup_mode === 'auto' ? 'selected' : ''}>${th('opt_auto')}</option>
         <option value="manual" ${c.followup_mode === 'manual' ? 'selected' : ''}>${th('opt_manual')}</option></select></label></div>
       <div class="row" style="margin-top:12px;gap:20px">
         <label class="check"><input type="checkbox" id="send_new" ${c.send_new ? 'checked' : ''}> ${th('opt_send_new')}</label>
         <label class="check"><input type="checkbox" id="send_followups" ${c.send_followups ? 'checked' : ''}> ${th('opt_send_followups')}</label></div></div>
-    <details class="adv"><summary>${th('opt_limits')}</summary>
-      <p class="small muted">${th('opt_limits_text')}</p>
-      <div class="tw"><table><thead><tr><th>${th('opt_col_country')}</th><th>${th('opt_col_new')}</th><th>${th('opt_col_followups')}</th></tr></thead><tbody>
-      ${COUNTRIES.map((k) => `<tr><td>${k}</td><td><input type="number" min="0" data-lim="${k}:new" value="${c.limits[k]?.new ?? 0}"></td>
-        <td><input type="number" min="0" data-lim="${k}:followup" value="${c.limits[k]?.followup ?? 0}"></td></tr>`).join('')}</tbody></table></div></details>
     <div class="row" style="margin-bottom:16px"><button class="btn primary" id="save">${th('opt_save')}</button><span class="grow"></span>
       <button class="btn danger" id="delete">${th('opt_delete')}</button></div>`
   $('#save').addEventListener('click', async (e) => {
-    const limits = {}
-    $$('[data-lim]').forEach((i) => { const [k, kind] = i.dataset.lim.split(':'); (limits[k] ||= {})[kind] = Number(i.value) })
     const body = {
-      name: $('#name').value, lead_type: $('#lead_type').value, gap_days: Number($('#gap_days').value),
+      name: $('#name').value, gap_days: Number($('#gap_days').value),
       followup_mode: $('#followup_mode').value, send_new: $('#send_new').checked ? 1 : 0,
-      send_followups: $('#send_followups').checked ? 1 : 0, limits,
+      send_followups: $('#send_followups').checked ? 1 : 0,
     }
     if (await act(e.target, () => api('POST', `/api/campaigns/${c.id}`, body), t('opt_saved'))) renderCampaign(c.id, 'settings')
   })
@@ -1891,32 +1904,12 @@ async function renderTools() {
 }
 
 // ---------- settings ----------
-const RISK_FIELDS = [
-  [t('rf_spread'), [
-    ['per_window_min', t('rf_per_window_min'), t('rf_per_window_min_hint')],
-    ['per_window_max', t('rf_per_window_max'), ''],
-    ['delay_min', t('rf_delay_min'), t('rf_delay_min_hint')],
-    ['delay_max', t('rf_delay_max'), ''],
-    ['batch_min', t('rf_batch_min'), ''],
-    ['batch_max', t('rf_batch_max'), ''],
-    ['break_min', t('rf_break_min'), ''],
-    ['break_max', t('rf_break_max'), ''],
-    ['jitter_minutes', t('rf_jitter'), t('rf_jitter_hint')],
-    ['reconnect_quiet_minutes', t('rf_quiet'), t('rf_quiet_hint')],
-    ['cold_factor', t('rf_cold'), t('rf_cold_hint')],
-  ]],
-  [t('rf_brakes'), [
-    ['low_reply_rate', t('rf_low_reply'), t('rf_low_reply_hint')],
-    ['reply_min_sends', t('rf_reply_min'), ''],
-    ['stuck_hours', t('rf_stuck_hours'), ''],
-    ['stuck_min', t('rf_stuck_min'), t('rf_stuck_min_hint')],
-    ['stuck_ratio', t('rf_stuck_ratio'), ''],
-    ['optout_day_limit', t('rf_optout'), t('rf_optout_hint')],
-    ['disconnect_red_minutes', t('rf_disconnect'), ''],
-    ['fail_limit', t('rf_fail'), ''],
-    ['global_red_accounts', t('rf_global'), ''],
-  ]],
+// The pace and brake rules, each one a sentence with its numbers inside it: {name} becomes an input for that setting.
+const SAFETY_RULES = [
+  ['set_pace', [['rule_wait', 'rule_wait_hint'], ['rule_break', ''], ['rule_share', 'rule_share_hint'], ['rule_shift', 'rule_shift_hint'], ['rule_quiet', ''], ['rule_checker', '']]],
+  ['set_brakes', [['brake_replies', ''], ['brake_stuck', ''], ['brake_stop', ''], ['brake_disconnect', ''], ['brake_fail', ''], ['brake_global', '']]],
 ]
+const ruleHtml = (key, hintKey, risk) => `<div class="rule"><p>${esc(t(key)).replace(/\{(\w+)\}/g, (_, k) => `<input type="number" step="any" data-risk="${k}" value="${esc(risk[k])}" aria-label="${esc(k.replace(/_/g, ' '))}">`)}</p>${hintKey ? `<span class="rule-hint">${th(hintKey)}</span>` : ''}</div>`
 
 async function renderSettings() {
   const s = await api('GET', '/api/settings')
@@ -1941,12 +1934,12 @@ async function renderSettings() {
 
     <div class="card"><h2>${th('set_plan')}</h2>
       <p class="small muted">${th('set_plan_text')}</p>
+      <h3>${th('set_options')}</h3>
       <div class="check-list">
         <label class="check"><input type="checkbox" id="rest_day" ${s.risk.rest_day ? 'checked' : ''}> ${th('set_rest_day')}</label>
         <label class="check"><input type="checkbox" id="read_receipts" ${s.risk.send_read_receipts ? 'checked' : ''}> ${th('set_read_receipts')}</label>
         <label class="check"><input type="checkbox" id="require_proxy" ${s.risk.require_proxy ? 'checked' : ''}> ${th('set_require_proxy')}</label></div>
-      ${RISK_FIELDS.map(([title, fields]) => `<h3>${title}</h3><div class="form-grid">${fields.map(([k, l, h]) => `
-        <label class="f">${esc(l)}${h ? `<span class="hint">${esc(h)}</span>` : ''}<input type="number" step="any" data-risk="${k}" value="${s.risk[k]}"></label>`).join('')}</div>`).join('')}
+      ${SAFETY_RULES.map(([title, rules]) => `<h3>${th(title)}</h3>${rules.map(([k, h]) => ruleHtml(k, h, s.risk)).join('')}`).join('')}
       <div class="row"><button class="btn primary" id="save-risk">${th('set_save_plan')}</button></div></div>
 
     <div class="card"><h2>${th('set_words')}</h2>
@@ -2055,7 +2048,24 @@ async function renderTeam() {
     renderTeam()
   }))
 }
+// ---------- phone menu: the button in the top bar opens a dropdown ----------
+function initNavMenu() {
+  const side = $('#side'), button = $('#nav-toggle'), backdrop = $('#nav-backdrop')
+  const set = (open) => {
+    side.classList.toggle('open', open)
+    button.setAttribute('aria-expanded', String(open))
+    backdrop.hidden = !open
+  }
+  button.addEventListener('click', () => set(!side.classList.contains('open')))
+  backdrop.addEventListener('click', () => set(false))
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && side.classList.contains('open')) { set(false); button.focus() } })
+  $$('#side-menu .nav a').forEach((a) => a.addEventListener('click', () => set(false)))
+  window.addEventListener('hashchange', () => set(false))
+  window.matchMedia('(min-width: 861px)').addEventListener('change', () => set(false))
+}
+
 // ---------- start ----------
 applyTexts()
+initNavMenu()
 document.title = t('app_name')
 refreshFoot().then(route)

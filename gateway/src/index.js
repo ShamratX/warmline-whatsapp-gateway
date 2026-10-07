@@ -6,6 +6,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import pino from 'pino'
 import { Outbox } from './outbox.js'
+import { Checker } from './checker.js'
 import { createServer } from './server.js'
 import { SessionManager } from './sessions.js'
 
@@ -36,9 +37,17 @@ const manager = new SessionManager({
   mediaDir,
 })
 
+// The number checker has its own throw-away login. Anything a crash left behind is deleted, never reused.
+const checker = new Checker({
+  dir: path.resolve(process.env.CHECKER_DIR || path.join(path.dirname(sessionsDir), 'checker-session')),
+  log,
+  baileysLogger: pino({ level: process.env.BAILEYS_LOG_LEVEL || 'error' }),
+})
+checker.cleanup()
+
 let server
 try {
-  server = createServer({ manager, token, version: pkg.version })
+  server = createServer({ manager, token, version: pkg.version, checker })
 } catch (err) {
   log.error(err.message)
   process.exit(2)
@@ -53,6 +62,7 @@ server.listen(port, host, () => {
 async function shutdown(signal) {
   log.info(`${signal}: closing sessions`)
   server.close()
+  await Promise.race([checker.disconnect('shutdown'), new Promise((r) => setTimeout(r, 3000))]).catch(() => {})
   // close sockets but keep sessions linked; never log out on shutdown
   for (const s of manager.sessions.values()) {
     s.wanted = false

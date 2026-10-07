@@ -18,6 +18,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
 import mimetypes
 import random
 import re
@@ -290,17 +291,13 @@ def context(now: datetime) -> dict:
     try:
         since = _iso(now - timedelta(hours=24))
         acct_24h: Counter = Counter()
-        acct_cold_24h: Counter = Counter()
         acct_followup_24h: Counter = Counter()
         for row in conn.execute(
-            f"SELECT s.account_id, c.lead_type, COUNT(*) n FROM sends s "
-            f"LEFT JOIN campaigns c ON c.id=s.campaign_id "
-            f"WHERE s.created_at >= ? AND s.state IN ({COUNTED_SQL}) GROUP BY s.account_id, c.lead_type",
+            f"SELECT account_id, COUNT(*) n FROM sends "
+            f"WHERE created_at >= ? AND state IN ({COUNTED_SQL}) GROUP BY account_id",
             (since,),
         ):
-            acct_24h[row["account_id"]] += row["n"]
-            if row["lead_type"] == "cold":
-                acct_cold_24h[row["account_id"]] += row["n"]
+            acct_24h[row["account_id"]] = row["n"]
         for row in conn.execute(
             f"SELECT account_id, COUNT(*) n FROM sends WHERE created_at >= ? AND step>0 AND state IN ({COUNTED_SQL}) GROUP BY account_id",
             (since,),
@@ -338,7 +335,6 @@ def context(now: datetime) -> dict:
         "days": days,
         "campaigns": campaigns,
         "acct_24h": acct_24h,
-        "acct_cold_24h": acct_cold_24h,
         "acct_followup_24h": acct_followup_24h,
         "acct_window": acct_window,
         "camp_country": camp_country,
@@ -407,12 +403,20 @@ def followup_limit(account: dict, ctx: dict) -> int | None:
     number's own limit, else None (only the daily limit counts)."""
     day = cap_for(account, ctx) if (account.get("warmup_custom") and not account.get("manual_cap")) else {}
     if day.get("followup") is not None:
-        return int(day["followup"])
-    return int(account["followup_cap"]) if account.get("followup_cap") is not None else None
+        limit = int(day["followup"])
+    elif account.get("followup_cap") is not None:
+        limit = int(account["followup_cap"])
+    else:
+        return None
+    if limit <= 0:
+        return limit
+    # Same daily 80-100 % draw as the daily limit, so follow-ups don't run at the exact limit every day.
+    spread = risk.seeded(account["id"], ctx["now"].date().isoformat(), "fu_spread").uniform(risk.DAILY_SPREAD, 1.0)
+    return max(1, math.floor(limit * spread))
 
 
 def _slot_ok(account: dict, campaign: dict, country: str, kind: str, ctx: dict) -> str | None:
-    """Per-window cap for the account and the campaign's country limit."""
+    """Per-window share for the number and its follow-up limit. A campaign has no limit of its own."""
     aid = account["id"]
     day = ctx["days"].get(country)
     if day is None:
@@ -423,14 +427,6 @@ def _slot_ok(account: dict, campaign: dict, country: str, kind: str, ctx: dict) 
     fu_cap = followup_limit(account, ctx)
     if kind == "followup" and fu_cap is not None and ctx["acct_followup_24h"][aid] >= fu_cap:
         return msg("slot_followup_cap", n=fu_cap)
-    limit = int((campaign["limits"].get(country) or {}).get(kind) or 0)
-    if ctx["camp_country"][(campaign["id"], country, kind)] >= limit:
-        return msg("slot_campaign_limit", country=country, n=limit,
-                   kind=msg("slot_kind_new") if kind == "new" else msg("slot_kind_followups"))
-    if campaign["lead_type"] == "cold":
-        cap = cap_for(account, ctx)["cap"]
-        if ctx["acct_cold_24h"][aid] >= int(cap * float(ctx["risk"]["cold_factor"])):
-            return msg("slot_cold_used")
     return None
 
 
@@ -2083,12 +2079,10 @@ def campaign_report(campaign_id: int) -> dict:
     sent = first["sent"]
     today = []
     for code in ctx["windows"]:
-        lim = campaign["limits"].get(code) or {}
         today.append({
             "country": code, "name": countries.country_name(code), "leads": lead_countries.get(code, 0),
-            "new": ctx["camp_country"][(campaign_id, code, "new")], "new_cap": lim.get("new", 0),
+            "new": ctx["camp_country"][(campaign_id, code, "new")],
             "followup": ctx["camp_country"][(campaign_id, code, "followup")],
-            "followup_cap": lim.get("followup", 0),
         })
     errors, warnings = risk.check_templates(campaign["templates"])
     return {
@@ -2125,8 +2119,7 @@ def overview() -> dict:
     on, why = db.kill_switch()
     campaigns = []
     for c in db.list_campaigns():
-        campaigns.append({"id": c["id"], "name": c["name"], "active": c["active"],
-                          "lead_type": c["lead_type"]})
+        campaigns.append({"id": c["id"], "name": c["name"], "active": c["active"]})
     return {
         "kill_switch": on, "kill_reason": why,
         "dry_run": bool(_cfg and _cfg.dry_run), "enabled": bool(_cfg and _cfg.enabled),
