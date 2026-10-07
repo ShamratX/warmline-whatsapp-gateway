@@ -656,108 +656,91 @@ async function accountSettings(id) {
   })
 }
 
-// ---------- warm-up calendar: day-by-day limits set by hand ----------
+// ---------- warm-up: how many messages a day, week by week ----------
 const safeLevel = (day) => (day <= 7 ? 20 : day <= 14 ? 50 : day <= 30 ? 100 : 150) // same ceilings as the server
 
 async function renderWarmup(id) {
   const a = (await api('GET', '/api/accounts')).accounts.find((x) => x.id === id)
   if (!a) { location.hash = '#/accounts'; return }
-  const today = a.age || 0 // 0 = not connected yet, day 1 starts when it connects
-  const cells = {} // day -> { cap, fu }: only what is typed; an empty day keeps the day before
-  for (const r of a.plan || []) cells[r.from_day] = { cap: r.cap, fu: r.followup ?? null }
-  let weeks = Math.max(8, Math.ceil((Math.max(0, ...Object.keys(cells).map(Number)) + 1) / 7) + 1)
-  const dateOf = (day) => {
-    if (!today) return ''
-    const d = new Date(); d.setDate(d.getDate() + day - today)
-    return d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })
-  }
-  const effective = (upTo) => { // what each day really gets, carrying values forward
+  const today = a.age || 0 // 0 = not connected yet; day 1 starts when it connects
+  const eachDay = (plan, upTo) => { // what the saved plan gives on every day
     const out = []; let cap = null, fu = null
     for (let d = 1; d <= upTo; d++) {
-      if (cells[d]?.cap != null) cap = cells[d].cap
-      if (cells[d]?.fu != null) fu = cells[d].fu
+      const step = (plan || []).find((r) => r.from_day === d)
+      if (step) { cap = step.cap; fu = step.followup ?? null }
       out[d] = { cap, fu }
     }
     return out
   }
+  const saved = eachDay(a.plan, 400)
+  const wk = {} // week number -> { cap, fu }, only what is typed; an empty week keeps the week before
+  let weeks = Math.max(8, Math.ceil(((a.plan || []).reduce((m, r) => Math.max(m, r.from_day), 1)) / 7) + 2)
+  for (let w = 1; w <= weeks; w++) {
+    const d = (w - 1) * 7 + 1, prev = saved[d - 1] || {}
+    if (a.plan && (saved[d].cap !== prev.cap || saved[d].fu !== prev.fu || w === 1)) wk[w] = { cap: saved[d].cap, fu: saved[d].fu }
+  }
+  const range = (w) => {
+    if (!today) return ''
+    const f = (n) => { const d = new Date(); d.setDate(d.getDate() + n - today); return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) }
+    return `${f((w - 1) * 7 + 1)} – ${f(w * 7)}`
+  }
+  const effective = () => { const out = []; let cap = null, fu = null; for (let w = 1; w <= weeks; w++) { if (wk[w]?.cap != null) cap = wk[w].cap; if (wk[w]?.fu != null) fu = wk[w].fu; out[w] = { cap, fu } } return out }
   const draw = () => {
-    const eff = effective(weeks * 7)
+    const eff = effective()
     view.innerHTML = `
       <a class="back" href="#/accounts">${th('wu_back')}</a>
       <div class="page-head"><div class="grow"><h1>${th('wu_title')}</h1>
         <div class="small muted">${esc(a.phone || a.label)}${a.country_name ? ' · ' + esc(a.country_name) : ''} · ${today ? th('wu_day_of', { n: today }) : th('wu_not_linked')}</div></div>
         <button class="btn primary" id="wu-save">${th('wu_save')}</button></div>
-      <div class="card"><div class="row" style="align-items:flex-end;gap:12px;flex-wrap:wrap">
-        <label class="f" style="margin:0">${th('lim_start')}<input type="number" id="wu-start" min="1" max="150" style="width:130px"></label>
-        <label class="f" style="margin:0">${th('lim_max')}<input type="number" id="wu-max" min="1" max="150" style="width:130px"></label>
-        <button class="btn" id="wu-fill">${th('wu_fill')}</button><span class="grow"></span>
-        <span class="small muted wu-legend"><i class="wu-dot"></i>${th('wu_legend')}</span></div>
-        <div class="row" style="align-items:flex-end;gap:12px;flex-wrap:wrap;margin-top:12px">
-        <label class="f" style="margin:0">${th('wu_w1')}<input type="number" id="wk-1" min="1" max="150" value="5" style="width:90px"></label>
-        <label class="f" style="margin:0">${th('wu_w2')}<input type="number" id="wk-2" min="1" max="150" value="7" style="width:90px"></label>
-        <label class="f" style="margin:0">${th('wu_add_a')}<input type="number" id="wk-a" min="0" max="50" value="2" style="width:90px"></label>
-        <label class="f" style="margin:0">${th('wu_add_b')}<input type="number" id="wk-b" min="0" max="50" value="3" style="width:90px"></label>
-        <button class="btn" id="wk-fill">${th('wu_fill_weeks')}</button></div>
-        <p class="small muted" style="margin:10px 0 0">${th('wu_help')}</p></div>
-      <div class="wu-grid">${Array.from({ length: weeks * 7 }, (_, i) => {
-        const day = i + 1, past = today && day < today, e = eff[day], mine = cells[day] || {}
-        const high = e.cap != null && e.cap > safeLevel(day)
-        return `<div class="wu-cell${day === today ? ' now' : ''}${past ? ' past' : ''}${high ? ' high' : ''}">
-          <div class="wu-head"><b>${th('wu_day', { n: day })}</b><span class="small muted">${day === today ? th('wu_today') : esc(dateOf(day))}</span></div>
-          <label><span class="small muted">${th('wu_msgs')}</span><input type="number" min="1" max="150" data-day="${day}" data-k="cap" value="${mine.cap ?? ''}" placeholder="${e.cap ?? ''}" ${past ? 'disabled' : ''} aria-label="${esc(t('wu_msgs'))} ${day}"></label>
-          <label><span class="small muted">${th('wu_fu')}</span><input type="number" min="0" max="150" data-day="${day}" data-k="fu" value="${mine.fu ?? ''}" placeholder="${e.fu ?? '–'}" ${past ? 'disabled' : ''} aria-label="${esc(t('wu_fu'))} ${day}"></label></div>`
-      }).join('')}</div>
-      <div style="text-align:center;margin-top:12px"><button class="btn" id="wu-more">${th('wu_more')}</button></div>`
-    const sEl = $('#wu-start'), mEl = $('#wu-max')
-    sEl.value = (a.plan && capAt(a.plan, Math.max(1, today))) || ''
-    mEl.value = (a.plan && Math.max(...a.plan.map((r) => r.cap))) || ''
-    $$('.wu-grid input').forEach((i) => i.addEventListener('change', () => {
-      const day = Number(i.dataset.day), k = i.dataset.k
-      const v = i.value === '' ? null : Number(i.value)
-      cells[day] = { ...(cells[day] || {}), [k]: v }
-      if (cells[day].cap == null && cells[day].fu == null) delete cells[day]
-      const scroll = window.scrollY
-      draw(); window.scrollTo(0, scroll)
+      <div class="card"><h2>${th('wu_quick')}</h2>
+        <div class="wu-quick">
+          <label class="f">${th('wu_w1')}<input type="number" id="wk-1" min="1" max="150" value="5"></label>
+          <label class="f">${th('wu_w2')}<input type="number" id="wk-2" min="1" max="150" value="7"></label>
+          <label class="f">${th('wu_add_each')}<input type="number" id="wk-a" min="0" max="50" value="2"></label>
+          <button class="btn" id="wk-fill">${th('wu_fill_all')}</button></div>
+        <p class="small muted" style="margin:12px 0 0">${th('wu_help')}</p></div>
+      <div class="card wu-weeks">
+        <div class="wu-row wu-headrow"><span>${th('wu_col_week')}</span><span>${th('wu_col_msgs')}</span><span>${th('wu_col_fu')}</span></div>
+        ${Array.from({ length: weeks }, (_, i) => {
+          const w = i + 1, first = (w - 1) * 7 + 1, past = today && w * 7 < today, now = today && first <= today && today <= w * 7
+          const e = eff[w], mine = wk[w] || {}, high = e.cap != null && e.cap > safeLevel(first)
+          return `<div class="wu-row${past ? ' past' : ''}${now ? ' now' : ''}${high ? ' high' : ''}">
+            <span class="wu-week"><b>${th('wu_week', { n: w })}</b>${now ? ` <span class="pill ok">${th('wu_now')}</span>` : ''}<span class="small muted">${esc(range(w))}</span></span>
+            <label><span class="wu-lab small muted">${th('wu_col_msgs')}</span><input type="number" min="1" max="150" data-w="${w}" data-k="cap" value="${mine.cap ?? ''}" placeholder="${e.cap ?? ''}" ${past ? 'disabled' : ''} aria-label="${esc(t('wu_col_msgs'))}, ${esc(t('wu_week', { n: w }))}"></label>
+            <label><span class="wu-lab small muted">${th('wu_col_fu')}</span><input type="number" min="0" max="150" data-w="${w}" data-k="fu" value="${mine.fu ?? ''}" placeholder="${e.fu ?? '–'}" ${past ? 'disabled' : ''} aria-label="${esc(t('wu_col_fu'))}, ${esc(t('wu_week', { n: w }))}"></label></div>`
+        }).join('')}</div>
+      <div class="row" style="justify-content:space-between;margin-top:4px"><span class="small muted wu-legend"><i class="wu-dot"></i>${th('wu_legend')}</span>
+        <button class="btn" id="wu-more">${th('wu_more')}</button></div>`
+    $$('.wu-weeks input').forEach((i) => i.addEventListener('change', () => {
+      const w = Number(i.dataset.w), k = i.dataset.k
+      wk[w] = { ...(wk[w] || {}), [k]: i.value === '' ? null : Number(i.value) }
+      if (wk[w].cap == null && wk[w].fu == null) delete wk[w]
+      const y = window.scrollY; draw(); window.scrollTo(0, y)
     }))
     $('#wu-more').addEventListener('click', () => { weeks += 4; draw() })
-    $('#wu-fill').addEventListener('click', async (e) => {
-      const r = await act(e.target, () => api('POST', '/api/plan-preview', { age: Math.max(1, today), start: sEl.value, maximum: mEl.value }))
-      if (!r) return
-      const from = Math.max(1, today)
-      for (const d of Object.keys(cells).map(Number)) if (d >= from) delete cells[d]
-      cells[from] = { cap: capAt(r.steps, from), fu: effective(from)[from]?.fu ?? null }
-      for (const st of r.steps) if (st.from_day > from) cells[st.from_day] = { cap: st.cap, fu: null }
-      weeks = Math.max(weeks, Math.ceil((Math.max(...Object.keys(cells).map(Number)) + 1) / 7) + 1)
-      draw()
-    })
     $('#wk-fill').addEventListener('click', () => {
-      const [w1, w2, a1, b1] = ['#wk-1', '#wk-2', '#wk-a', '#wk-b'].map((q) => Number($(q).value))
+      const [w1, w2, add] = ['#wk-1', '#wk-2', '#wk-a'].map((q) => Number($(q).value))
       if (!(w1 >= 1 && w2 >= 1)) { toast(t('wu_week_need'), true); return }
-      const from = Math.max(1, today)
-      for (const d of Object.keys(cells).map(Number)) if (d >= from) delete cells[d]
-      let cap = w1
-      for (let wk = 0; wk < weeks; wk++) { // week 1 = days 1-7; from week 3 each week adds a few, alternating the two amounts
-        cap = wk === 0 ? w1 : wk === 1 ? w2 : Math.min(150, cap + (wk % 2 === 0 ? a1 : b1))
-        const first = wk * 7 + 1
-        if (first + 6 < from) continue
-        const day = Math.max(first, from)
-        cells[day] = { cap, fu: cells[day]?.fu ?? null }
-      }
+      const first = Math.max(1, Math.ceil(today / 7)) // weeks that are over stay as they are
+      for (let w = first; w <= weeks; w++) wk[w] = { cap: Math.min(150, w === 1 ? w1 : w === 2 ? w2 : w2 + (w - 2) * add), fu: wk[w]?.fu ?? null }
       draw()
     })
     $('#wu-save').addEventListener('click', async (e) => {
-      if (cells[1]?.cap == null) { toast(t('wu_need_day1'), true); return }
+      const eff2 = effective()
+      if (eff2[1].cap == null) { toast(t('wu_need_week1'), true); return }
       const steps = []; let cap = null, fu = null
       for (let d = 1; d <= weeks * 7; d++) {
-        const nc = cells[d]?.cap ?? cap, nf = cells[d]?.fu ?? fu
-        if (d === 1 || nc !== cap || nf !== fu) steps.push({ from_day: d, cap: nc, followup: nf })
-        cap = nc; fu = nf
+        const w = Math.ceil(d / 7)
+        const now = today && d < today ? saved[d] : eff2[w] // days that are over keep what they had
+        if (now.cap == null) continue
+        if (!steps.length || now.cap !== cap || now.fu !== fu) steps.push({ from_day: steps.length ? d : 1, cap: now.cap, followup: now.fu })
+        cap = now.cap; fu = now.fu
       }
       await act(e.target, () => api('POST', `/api/accounts/${encodeURIComponent(id)}`, { schedule: steps }), t('wu_saved'))
     })
   }
   draw()
-  $('.wu-cell.now')?.scrollIntoView({ block: 'center' })
+  $('.wu-row.now')?.scrollIntoView({ block: 'center' })
 }
 
 // ---------- campaigns ----------

@@ -672,47 +672,27 @@ input[type=color] { width: 40px; height: 38px; padding: 3px; border: 1px solid v
 #lim-warmbox[hidden], #lim-manual[hidden] { display: none; }
 #lim-warmbox { display: grid; gap: 10px; }
 
-/* ---------- Warm-up calendar ---------- */
+/* ---------- Warm-up plan ---------- */
 .back { display: inline-block; margin-bottom: 8px; font-weight: 600; font-size: 14px; }
-.wu-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
-.wu-cell { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 8px 10px; display: grid; gap: 6px; box-shadow: var(--shadow); }
-.wu-cell.now { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
-.wu-cell.past { opacity: .55; }
-.wu-cell.high { border-color: var(--warn); background: var(--warn-soft); }
-.wu-head { display: flex; flex-direction: column; line-height: 1.25; }
-.wu-cell input { width: 100%; padding: 6px 8px; font-size: 14px; }
-.wu-cell label { display: grid; gap: 2px; }
+.wu-quick { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
+.wu-quick .f { width: 150px; }
+.wu-weeks { padding: 6px 18px; }
+.wu-row { display: grid; grid-template-columns: minmax(150px, 1.3fr) 1fr 1fr; gap: 14px; align-items: center; padding: 10px 0; border-bottom: 1px solid var(--border); }
+.wu-row:last-child { border-bottom: 0; }
+.wu-headrow { font-size: 11.5px; text-transform: uppercase; letter-spacing: .04em; color: var(--fg-3); padding: 8px 0; }
+.wu-week { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.wu-week .small { flex-basis: 100%; }
+.wu-row input { width: 100%; max-width: 160px; }
+.wu-row .wu-lab { display: none; }
+.wu-row.past { opacity: .55; }
+.wu-row.high input:not(:disabled) { border-color: var(--warn); background: var(--warn-soft); }
 .wu-legend { display: inline-flex; align-items: center; gap: 6px; }
 .wu-dot { width: 10px; height: 10px; border-radius: 3px; background: var(--warn-soft); border: 1px solid var(--warn); display: inline-block; }
-@media (max-width: 900px) { .wu-grid { grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); } }
-
-/* ---------- Settings page: one width, aligned fields, even gaps ---------- */
-.settings > details.adv { border: 0; background: none; padding: 0; margin: 0 0 16px; }
-.settings > details.adv > summary { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); padding: 14px 18px; }
-.settings > details.adv[open] > summary { margin-bottom: 16px; }
-.settings .card h2 { margin: 0 0 8px; }
-.settings .card h3 { margin: 18px 0 8px; font-size: 14px; }
-.settings .card > p.small { margin: 0 0 14px; }
-.settings .form-grid { gap: 14px 12px; align-items: stretch; }
-.settings .form-grid > label.f { display: flex; flex-direction: column; gap: 4px; }
-.settings .form-grid > label.f > :is(input, select, .dd, textarea) { margin-top: auto; }
-.settings .card > .row:last-child, .settings .card > .actions { margin-top: 16px; }
-.check-list { display: grid; gap: 10px; margin: 4px 0 6px; }
-.settings .stack { display: grid; gap: 14px; }
-table.hours input[type=text] { width: 96px; }
-.settings .grid.g2 { margin-bottom: 16px; }
-.settings .grid.g2 > .card { margin-bottom: 0; }
-@media (max-width: 700px) {
-  table.hours thead { display: none; }
-  table.hours, table.hours tbody { display: block; }
-  table.hours tr { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; padding: 12px 0; border-bottom: 1px solid var(--border); }
-  table.hours td { display: block; padding: 0; border: 0; min-width: 0; }
-  table.hours td::before { content: attr(data-label); display: block; font-size: 11.5px; color: var(--fg-3); margin-bottom: 3px; text-transform: uppercase; letter-spacing: .04em; }
-  table.hours td:first-child, table.hours td:last-child { grid-column: 1 / -1; }
-  table.hours td:first-child::before { display: none; }
-  table.hours input[type=text] { width: 100%; }
+@media (max-width: 600px) {
+  .wu-headrow { display: none; }
+  .wu-row { grid-template-columns: 1fr 1fr; gap: 8px 12px; }
+  .wu-week { grid-column: 1 / -1; }
+  .wu-row .wu-lab { display: block; margin-bottom: 3px; }
+  .wu-row input { max-width: none; }
+  .wu-quick .f { width: calc(50% - 6px); }
 }
-
-.settings .card > .stack + .row, .settings .card > .check-list + .row { margin-top: 16px; }
-.settings .card > .row { margin-top: 16px; }
-.settings .card .row .btn { min-height: 36px; }
