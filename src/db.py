@@ -469,6 +469,15 @@ def init(path: Path) -> None:
         conn.close()
 
 
+def number_name(label: str | None, phone: str | None) -> str:
+    """How a number is shown everywhere: "+8801711000000 - Sales" once it has a name, else just the number."""
+    label, phone = (label or "").strip(), (phone or "").strip()
+    digits = lambda s: "".join(c for c in s if c.isdigit())  # noqa: E731
+    if phone and label and digits(label) != digits(phone):
+        return f"{phone} - {label}"
+    return phone or label
+
+
 def connect() -> sqlite3.Connection:
     if _DB_PATH is None:
         raise RuntimeError("db.init() not called")
@@ -477,6 +486,7 @@ def connect() -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=15000")
     conn.execute("PRAGMA foreign_keys=ON")
+    conn.create_function("number_name", 2, number_name, deterministic=True)
     return conn
 
 

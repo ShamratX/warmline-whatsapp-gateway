@@ -31,7 +31,7 @@ async function renderContacts(country) {
         ${d.countries.map((c) => `<option value="${esc(c.country)}"${c.country === country ? ' selected' : ''}>${esc(c.name)} (${fmtN(c.n)})</option>`).join('')}
         ${country && !d.countries.some((c) => c.country === country) ? `<option value="${esc(country)}" selected>${esc(country)}</option>` : ''}</select></label>
       ${accounts.length > 1 ? `<label class="dash-select"><span class="sr-only">${th('dash_number_label')}</span><select id="ct-acc"><option value="">${th('dash_all_numbers')}</option>
-        ${accounts.map((a) => `<option value="${esc(a.id)}"${contactsState.account === a.id ? ' selected' : ''}>${esc(a.label)}</option>`).join('')}</select></label>` : ''}
+        ${accounts.map((a) => `<option value="${esc(a.id)}"${contactsState.account === a.id ? ' selected' : ''}>${esc(numberText(a))}</option>`).join('')}</select></label>` : ''}
     </div>
     <div class="filter-chips" style="margin-bottom:12px">${CONTACT_STATUS.map(([k, key]) => `<button type="button" class="filter-chip${contactsState.status === k ? ' on' : ''}" data-status="${k}">${th(key)} <span class="small">${fmtN(d.statuses[k] || 0)}</span></button>`).join('')}</div>
     ${d.items.length ? `<div class="card contact-list">

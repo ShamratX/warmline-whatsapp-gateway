@@ -1372,7 +1372,7 @@ def check_chat_list(tmp: Path) -> None:
     asked = []
     gateway.about = lambda acc, ph: asked.append(ph) or {"about": "Open 9-5"}
     info = engine.contact_info(C)
-    assert info["about"] == "Open 9-5" and info["name"] == "Name2" and info["account"] == "SIM L"
+    assert info["about"] == "Open 9-5" and info["name"] == "Name2" and info["account"].endswith(" - SIM L"), info  # number - name
     engine.contact_info(C)
     assert asked == [C]
     # Block / unblock: sent to WhatsApp, remembered; actions on a blocked contact are refused.
@@ -1514,6 +1514,15 @@ def check_chat_read_elsewhere(tmp: Path) -> None:
         conn.close()
     assert rows == [("incoming", "real one")], rows
     assert {c["phone"]: c["unread"] for c in engine.conversations()}["+12025559903"] == 1
+    # Resent hours later (the app was off): it keeps the real send time of its waiting line, not the resend time.
+    events.process([{"type": "message_waiting", "account": acc["id"], "phone": "+12025559903", "wa_id": "w2", "at": "2026-10-08T16:37:10.000Z"}])
+    events.process([{"type": "message", "account": acc["id"], "phone": "+12025559903", "text": "late", "wa_id": "w2", "at": "2026-10-08T19:44:19.000Z"}])
+    conn = db.connect()
+    try:
+        late = conn.execute("SELECT kind, at FROM messages WHERE wa_id='w2'").fetchall()
+    finally:
+        conn.close()
+    assert [tuple(r) for r in late] == [("incoming", "2026-10-08T16:37:10.000Z")], [tuple(r) for r in late]
     # Ticks: when a later message is read, the earlier ones in that chat show read too (not the failed one).
     t = lambda m: (NOW + timedelta(minutes=m)).isoformat(timespec="seconds")
     for i, m in enumerate((1, 2, 3)):
@@ -2040,10 +2049,10 @@ def check_new_chat_number(tmp: Path) -> None:
     assert asked == [(two["id"], "+14155550100")]
     # a national number takes the country of the number you write from
     r = engine.start_new_chat(one["id"], "01712 345678")
-    assert r["phone"] == "+8801712345678" and engine.contact_info("+8801712345678")["account"] == "Sales", r
+    assert r["phone"] == "+8801712345678" and engine.contact_info("+8801712345678")["account"].endswith(" - Sales"), r
     # the same person again, from the other number: opened, never moved
     r = engine.start_new_chat(one["id"], "+14155550100")
-    assert r["existing"] is True and r["same"] is False and r["owner"] == "Support" and "Support" in r["message"], r
+    assert r["existing"] is True and r["same"] is False and r["owner"].endswith(" - Support") and r["owner"] in r["message"], r
     assert [c for c in engine.conversations() if c["phone"] == "+14155550100"][0]["account_id"] == two["id"]
     assert len(asked) == 2                                                                  # WhatsApp was not asked again
     for args, word in (((off["id"], "+14155550100"), "offline"), (("nope", "+14155550100"), "Pick"), ((one["id"], "12"), "full phone"),
@@ -2185,7 +2194,7 @@ def check_silent_phone_notice(tmp: Path) -> None:
     for _ in range(120):                                            # about 40 minutes with the phone off
         backfill.step(t)
         t += timedelta(seconds=20)
-    assert [n["label"] for n in backfill.silent_numbers(t)] == ["Quiet SIM"], backfill.silent_numbers(t)
+    assert [n["label"] for n in backfill.silent_numbers(t)] == ["+15550000001 - Quiet SIM"], backfill.silent_numbers(t)
     assert isinstance(engine.overview()["history_silent"], list)                    # shown on the dashboard
     answering["on"] = True                                          # the phone is back: the next probe is answered
     for _ in range(40):
@@ -2319,7 +2328,7 @@ def check_backfill_two_numbers(tmp: Path) -> None:
     done_live = conn.execute("SELECT SUM(older_done) FROM conversations WHERE account_id=?", (live["id"],)).fetchone()[0]
     conn.close()
     assert done_live == 2, done_live                                              # finished despite the 80 silent chats
-    named = {n["label"] for n in backfill.silent_numbers(t)}
+    named = {n["label"].split(" - ", 1)[-1] for n in backfill.silent_numbers(t)}  # "number - name": the name part
     assert {"Quiet", "Small"} <= named and "Live" not in named, named
 
 

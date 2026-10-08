@@ -138,7 +138,7 @@ def silent_numbers(now: datetime | None = None) -> list[dict]:
     conn = db.connect()
     try:
         rows = conn.execute(
-            "SELECT a.id, a.label, MAX(c.older_answered_at) answered, MAX(c.older_asked_at) asked, "
+            "SELECT a.id, number_name(a.label, a.phone) label, MAX(c.older_answered_at) answered, MAX(c.older_asked_at) asked, "
             "SUM(c.older_asked_at IS NOT NULL AND (c.older_answered_at IS NULL OR c.older_answered_at < c.older_asked_at)) waiting, "
             "COUNT(*) pending FROM accounts a JOIN conversations c ON c.account_id=a.id WHERE a.conn_state='connected' AND a.mode != 'retired' "
             "AND c.older_done=0 GROUP BY a.id").fetchall()

@@ -52,7 +52,7 @@ def make_red(account_id: str, reason: str, collapse: bool = False) -> None:
     db.audit("account_red", reason, "error", account_id=account_id)
     if collapse:
         db.audit("collapse_signal", reason, "warn", account_id=account_id)
-    alerts.alert(f"red:{account_id}:{reason}", msg("alert_red", label=acc["label"], reason=reason))
+    alerts.alert(f"red:{account_id}:{reason}", msg("alert_red", label=db.number_name(acc["label"], acc["phone"]), reason=reason))
     check_global()
 
 
@@ -198,7 +198,7 @@ def evaluate(account: dict, now: datetime | None = None) -> dict:
             updates["factor_at"] = _iso(now)
             db.audit("paused_24h", reasons[-1], "warn", account_id=aid)
             db.audit("collapse_signal", reasons[-1], "warn", account_id=aid)
-            alerts.alert(f"stuck:{aid}", msg("alert_stuck", label=account["label"], reason=reasons[-1]))
+            alerts.alert(f"stuck:{aid}", msg("alert_stuck", label=db.number_name(account["label"], account["phone"]), reason=reasons[-1]))
 
     if reasons:
         updates.update(health="yellow", health_reason="; ".join(reasons))

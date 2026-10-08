@@ -309,7 +309,7 @@ def create_app(cfg: Config) -> Flask:
             where.append("(a.action LIKE ? OR a.detail LIKE ? OR a.phone LIKE ?)")
             params += [f"%{request.args['q']}%"] * 3
         limit = max(1, min(1000, int(request.args.get("limit", 200))))
-        sql = ("SELECT a.*, ac.label account, c.name campaign FROM audit a "
+        sql = ("SELECT a.*, number_name(ac.label, ac.phone) account, c.name campaign FROM audit a "
                "LEFT JOIN accounts ac ON ac.id=a.account_id LEFT JOIN campaigns c ON c.id=a.campaign_id")
         if where:
             sql += " WHERE " + " AND ".join(where)

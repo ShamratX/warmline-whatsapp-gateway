@@ -65,7 +65,7 @@ def dashboard(range_key: str = "all", account_id: str = "", now: datetime | None
             "SELECT phone, account_id, opted_out, opted_out_at, last_in_at, last_out_at, muted, hidden, blocked, "
             "contact_name, last_text FROM conversations WHERE 1=1" + acc_sql, acc_args)]
         lead_rows = conn.execute("SELECT phone, campaign_id, country FROM leads ORDER BY id").fetchall()
-        accounts = {r["id"]: r["label"] for r in conn.execute("SELECT id, label FROM accounts")}
+        accounts = {r["id"]: r["label"] for r in conn.execute("SELECT id, number_name(label, phone) label FROM accounts")}
         campaigns = [dict(r) for r in conn.execute("SELECT id, name, active FROM campaigns ORDER BY id")]
         leads_per_campaign = {r["campaign_id"]: r["n"] for r in conn.execute(
             "SELECT campaign_id, COUNT(*) n FROM leads GROUP BY campaign_id")}

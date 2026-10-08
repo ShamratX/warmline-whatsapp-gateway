@@ -176,13 +176,13 @@ def _forward(conn, account_id: str, phone: str, text: str, lead: bool) -> None:
     muted = conn.execute("SELECT muted FROM conversations WHERE phone=?", (phone,)).fetchone()
     if muted and muted["muted"]:
         return  # the chat is muted
-    acc = conn.execute("SELECT label FROM accounts WHERE id=?", (account_id,)).fetchone()
+    acc = conn.execute("SELECT label, phone FROM accounts WHERE id=?", (account_id,)).fetchone()
     row = conn.execute("SELECT data FROM leads WHERE phone=? ORDER BY id LIMIT 1", (phone,)).fetchone()
     data = {k.lower(): v for k, v in json.loads(row["data"]).items()} if row else {}
     name = data.get("name") or data.get("business_name") or data.get("first_name") or ""
     who = f"{name} ({phone})" if name else phone
     tag = "" if lead else " " + msg("fwd_not_lead")
-    alerts.notify_message(msg("fwd_message", account=acc["label"] if acc else account_id, who=who, tag=tag, text=text[:500]))
+    alerts.notify_message(msg("fwd_message", account=db.number_name(acc["label"], acc["phone"]) if acc else account_id, who=who, tag=tag, text=text[:500]))
 
 
 def _incoming(conn, account_id: str, event: dict) -> None:
@@ -191,9 +191,12 @@ def _incoming(conn, account_id: str, event: dict) -> None:
         return
     text = str(event.get("text") or "")[:4000]
     wa_id = event.get("wa_id")
+    held = None
     if wa_id:
         # It was shown as "waiting for this message": the real one replaces that line (counted once).
-        if conn.execute("DELETE FROM messages WHERE wa_id=? AND direction='in' AND kind='waiting'", (wa_id,)).rowcount:
+        held = conn.execute("SELECT at FROM messages WHERE wa_id=? AND direction='in' AND kind='waiting'", (wa_id,)).fetchone()
+        if held:
+            conn.execute("DELETE FROM messages WHERE wa_id=? AND direction='in' AND kind='waiting'", (wa_id,))
             conn.execute("UPDATE conversations SET unread=MAX(unread-1, 0) WHERE phone=?", (phone,))
         elif conn.execute("SELECT 1 FROM messages WHERE wa_id=? AND direction='in'", (wa_id,)).fetchone():
             return  # the same message delivered twice (live + catch-up after a reconnect)
@@ -201,6 +204,10 @@ def _incoming(conn, account_id: str, event: dict) -> None:
     shown = media_label(media_type if media else None, text)  # chat list / alert line
     _forward(conn, account_id, phone, shown, _is_lead(conn, phone))
     at = event.get("at") or db.utcnow()
+    # The phone resends it stamped with the resend time; the waiting line kept the real send time (also after a
+    # restart of the app), so the chat stays in the order the phone shows.
+    if held and held["at"] and db.parse_utc(held["at"]) < db.parse_utc(at):
+        at = held["at"]
     name = str(event.get("name") or "").strip()[:80] or None
     conn.execute(
         "INSERT INTO messages (phone, account_id, direction, kind, text, wa_id, at, media, media_type, "

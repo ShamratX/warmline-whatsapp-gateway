@@ -12,6 +12,7 @@ let dashRange = dashStore.get('dash-range', 'all')
 let dashAccount = dashStore.get('dash-account', '')
 let dashDraw = [] // redraw functions of the charts on the open page (window resize)
 let dashCountriesOpen = false
+let dashNumbersOpen = false
 
 const fmtN = (n) => Number(n || 0).toLocaleString()
 
@@ -78,17 +79,6 @@ function niceStep(max) {
   const pow = 10 ** Math.floor(Math.log10(raw))
   const f = raw / pow
   return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * pow
-}
-
-function spark(values) {
-  const v = values.slice(-14)
-  if (v.length < 2 || Math.max(...v) === 0) return ''
-  const w = 84, h = 28, max = Math.max(...v)
-  const pts = v.map((x, i) => [(i / (v.length - 1)) * (w - 8) + 4, h - 4 - (x / max) * (h - 10)])
-  const last = pts[pts.length - 1]
-  return `<svg class="spark" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" aria-hidden="true">
-    <polyline points="${pts.map((p) => p.join(',')).join(' ')}" fill="none" stroke="var(--fg-3)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-    <circle cx="${last[0]}" cy="${last[1]}" r="4" fill="var(--dash-s1)" stroke="var(--surface)" stroke-width="2"/></svg>`
 }
 
 // Change against the period before, as a small chip. The comparison is in the chip's hover text.
@@ -263,15 +253,6 @@ function bindHeat(root) {
 }
 
 // ---------- waiting for you ----------
-function waitingCard(d) {
-  if (!d.waiting.length) return `<div class="caught-up"><svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>
-    <b>${th('dash_waiting_none')}</b></div>`
-  return `<div class="wait-list">${d.waiting.map((w) => `<a class="wait" href="#/inbox/${encodeURIComponent(w.phone)}">
-    ${avatarHtml(w.phone, w.name || w.phone, 36)}<span class="wait-body"><b>${esc(w.name || w.phone)}</b>
-    <span class="small muted wait-text">${esc(waPlain(w.text))}</span></span>
-    <span class="small wait-time ${w.minutes >= 720 ? 'late' : 'muted'}">${esc(durText(w.minutes))}</span></a>`).join('')}</div>`
-}
-
 // The state of the whole system in one row: what a person selling with this app looks at first.
 function statusStrip(o) {
   const online = o.accounts.filter((a) => a.mode !== 'retired')
@@ -289,18 +270,13 @@ function statusStrip(o) {
     ${cell(t('dash_st_today'), `${fmtN(o.sent_24h)}${capNow ? `<span class="muted small"> / ${fmtN(capNow)}</span>` : ''}`)}
     ${cell(t('dash_st_replies'), fmtN(o.replies_24h))}
     ${cell(t('dash_st_unread'), o.unread ? `<a href="#/inbox">${fmtN(o.unread)}</a>` : '0')}
-    ${o.history?.total && o.history.done < o.history.total ? cell(t('dash_st_history'), `${fmtN(o.history.done)} / ${fmtN(o.history.total)}`, `<span class="small muted">${th('dash_st_history_hint')}</span>`) : ''}
+    ${o.history?.total && o.history.done < o.history.total ? cell(t('dash_st_history'), `${fmtN(o.history.done)} / ${fmtN(o.history.total)}`) : ''}
     ${cell(t('dash_st_backup'), o.last_backup_at ? esc(ago(o.last_backup_at)) : `<span class="muted">${th('dash_st_backup_none')}</span>`)}
   </div>`
 }
 
-function quickActions(o) {
-  return `<div class="dash-actions">
-    <a class="btn primary" href="#/campaigns">${th('dash_qa_campaign')}</a>
-    <a class="btn" href="#/accounts">${th('dash_qa_number')}</a>
-    <a class="btn" href="#/inbox">${th('dash_qa_inbox')}${o.unread ? ` <span class="count-badge">${fmtN(o.unread)}</span>` : ''}</a>
-    <a class="btn" href="#/contacts">${th('dash_qa_contacts')}</a>
-  </div>`
+function quickActions() {
+  return `<div class="dash-actions"><a class="btn primary" href="#/campaigns">${th('dash_qa_campaign')}</a></div>`
 }
 
 // Delivery and service quality for the chosen period, from numbers the dashboard already has.
@@ -318,23 +294,16 @@ function qualityStrip(d) {
 }
 
 // Each number: how it is doing, how much it sent in the last 24 h against its limit, and when it sends next.
-function numbersCard(o, d) {
-  const rows = o.accounts.filter((a) => a.mode !== 'retired')
-  if (!rows.length) return ''
-  const stat = Object.fromEntries((d.accounts || []).map((a) => [a.id, a]))
-  const body = `<div class="tw"><table class="dtable">
-    <thead><tr><th>${th('dash_nums_col_number')}</th><th>${th('dash_nums_col_state')}</th><th>${th('dash_nums_col_today')}</th>
-      <th class="num">${th('dash_nums_col_replies')}</th><th class="num">${th('dash_nums_col_sent')}</th><th>${th('dash_nums_col_next')}</th></tr></thead>
-    <tbody>${rows.map((a) => {
-    const cap = a.cap_today || 0, used = a.sent_24h || 0, pct = cap ? Math.min(100, Math.round((100 * used) / cap)) : 0
-    const s = stat[a.id] || {}
-    return `<tr><td data-label="${esc(t('dash_nums_col_number'))}"><a href="#/accounts"><b>${esc(a.phone || a.label)}</b></a><div class="small muted">${esc(a.label)}${a.country_name ? ` · ${esc(a.country_name)}` : ''}</div></td>
-      <td data-label="${esc(t('dash_nums_col_state'))}">${accountPill(a)}</td>
-      <td data-label="${esc(t('dash_nums_col_today'))}"><div class="bar${pct >= 90 ? ' warn' : ''}"><i style="width:${pct}%"></i></div><span class="small muted">${fmtN(used)} / ${fmtN(cap)}</span></td>
-      <td class="num" data-label="${esc(t('dash_nums_col_replies'))}">${fmtN(s.people)}</td><td class="num" data-label="${esc(t('dash_nums_col_sent'))}">${fmtN(s.sent)}</td>
-      <td class="small" data-label="${esc(t('dash_nums_col_next'))}">${a.next_at ? esc(clock(a.next_at)) : th('dash_nums_none_next')}</td></tr>`
-  }).join('')}</tbody></table></div>`
-  return `<div class="card dcard"><div class="dcard-head"><h2>${th('dash_nums_title')}</h2></div>${body}</div>`
+function numbersCard(o) {
+  const all = o.accounts.filter((a) => a.mode !== 'retired')
+  if (!all.length) return ''
+  const rows = dashNumbersOpen ? all : all.slice(0, 4)
+  const body = `<div class="tw${dashNumbersOpen ? ' nums-scroll' : ''}"><table class="dtable">
+    <thead><tr><th>${th('dash_nums_col_number')}</th><th>${th('dash_nums_col_state')}</th></tr></thead>
+    <tbody>${rows.map((a) => `<tr><td data-label="${esc(t('dash_nums_col_number'))}"><a href="#/accounts"><b>${esc(numberText(a))}</b></a><div class="small muted">${a.country_name ? `${esc(a.country_name)} · ` : ''}${th('dash_nums_sent_today', { used: fmtN(a.sent_24h || 0), cap: fmtN(a.cap_today || 0) })}</div></td>
+      <td data-label="${esc(t('dash_nums_col_state'))}">${accountPill(a)}</td></tr>`).join('')}</tbody></table></div>
+    ${all.length > 4 ? `<button type="button" class="btn small ghost" id="nums-more">${dashNumbersOpen ? th('dash_show_less') : th('dash_nums_show_all', { n: all.length })}</button>` : ''}`
+  return `<div class="card dcard nums-card"><div class="dcard-head"><h2>${th('dash_nums_title')}</h2></div>${body}</div>`
 }
 
 function campaignsCard(d) {
@@ -347,7 +316,8 @@ function campaignsCard(d) {
       <td class="num" data-label="${esc(t('dash_camps_col_leads'))}">${fmtN(c.leads)}</td><td class="num" data-label="${esc(t('dash_camps_col_contacted'))}">${fmtN(c.contacted)}</td>
       <td class="num" data-label="${esc(t('dash_camps_col_replied'))}">${fmtN(c.replied)}</td>
       <td class="num" data-label="${esc(t('dash_camps_col_rate'))}">${c.reply_rate === null ? '—' : `${c.reply_rate}%`}</td></tr>`).join('')}</tbody></table></div>`
-    : `<p class="muted">${th('dash_camps_none')}</p>`
+    : ''
+  if (!body) return `<div class="card camps-empty"><span class="muted grow">${th('dash_camps_none')}</span><a class="btn small" href="#/campaigns">${th('dash_qa_campaign')}</a></div>`
   return `<div class="card dcard"><div class="dcard-head"><h2>${th('dash_camps_title')}</h2></div>${body}</div>`
 }
 
@@ -389,40 +359,35 @@ async function renderOverview() {
   const k = d.kpi, days = Number(d.range) || 0
   const empty = !d.has_inbound && !d.has_sends
   const hasSent = d.series.some((p) => p.sent > 0)
-  const card = (title, body, extra = '') => `<div class="card dcard"><div class="dcard-head"><h2>${title}</h2>${extra}</div>${body}</div>`
+  const card = (title, body, extra = '', cls = '') => `<div class="card dcard${cls ? ` ${cls}` : ''}"><div class="dcard-head"><h2>${title}</h2>${extra}</div>${body}</div>`
   view.innerHTML = `
     <div class="dash">
     <div class="page-head dash-head"><h1 class="grow">${th('ov_title')}</h1>
       <div class="seg" role="group" aria-label="${esc(t('dash_period_label'))}">${DASH_RANGES.map(([key, text]) => `<button type="button" class="seg-btn${dashRange === key ? ' on' : ''}" data-range="${key}" aria-pressed="${dashRange === key}">${th(text)}</button>`).join('')}</div>
       ${o.accounts.length > 1 ? `<label class="dash-select"><span class="sr-only">${th('dash_number_label')}</span><select id="dash-acc"><option value="">${th('dash_all_numbers')}</option>
-        ${o.accounts.map((a) => `<option value="${esc(a.id)}"${dashAccount === a.id ? ' selected' : ''}>${esc(a.label)}</option>`).join('')}</select></label>` : ''}</div>
+        ${o.accounts.map((a) => `<option value="${esc(a.id)}"${dashAccount === a.id ? ' selected' : ''}>${esc(numberText(a))}</option>`).join('')}</select></label>` : ''}</div>
     ${banners(o)}
     ${nextStepCard(o)}
     ${statusStrip(o)}
-    ${quickActions(o)}
+    ${quickActions()}
     <div class="kpis">
-      ${tile('people', t('dash_people_replied'), fmtN(k.people), deltaHtml(k.people, d.prev?.people, true, days), spark(d.series.map((p) => p.people)))}
+      ${tile('people', t('dash_people_replied'), fmtN(k.people), deltaHtml(k.people, d.prev?.people, true, days))}
       ${tile('rate', t('dash_reply_rate'), k.reply_rate === null ? '—' : `${k.reply_rate}%`, k.contacted ? deltaHtml(k.reply_rate, d.prev?.reply_rate ?? null, true, days) : '', '', k.contacted ? t('dash_x_of_y', { x: k.replied_of_contacted, y: k.contacted }) : t('dash_rate_hint'))}
-      ${tile('sent', t('dash_msgs_sent'), fmtN(k.sent), deltaHtml(k.sent, d.prev?.sent, true, days), spark(d.series.map((p) => p.sent)))}
+      ${tile('sent', t('dash_msgs_sent'), fmtN(k.sent), deltaHtml(k.sent, d.prev?.sent, true, days))}
       ${tile('optout', t('dash_optouts'), fmtN(k.optouts), deltaHtml(k.optouts, d.prev?.optouts, false, days))}
     </div>
     ${qualityStrip(d)}
     ${empty ? `<div class="card empty"><h2>${th('dash_empty_title')}</h2></div>` : `
     <div class="dash-cols">
-      <div class="dash-col">
         ${card(th('dash_chart_title'), `<div class="chart" id="series-chart"></div><div id="series-table" hidden>${seriesTable(d)}</div>`,
           `<div class="legend">${hasSent ? `<span><i style="background:var(--dash-s1)"></i>${th('dash_people_replied')}</span><span><i style="background:var(--dash-s2)"></i>${th('dash_msgs_sent')}</span>` : ''}</div>
           <button type="button" class="icon-btn small-icon" id="series-toggle" aria-pressed="false" aria-label="${esc(t('dash_table_view'))}" title="${esc(t('dash_table_view'))}"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>`)}
-        ${card(th('dash_countries_title'), countriesCard(d))}
-        ${d.funnel ? card(th('dash_funnel_title'), funnelCard(d)) : ''}
-      </div>
-      <div class="dash-col">
-        ${card(`${th('dash_waiting_title')}${d.kpi.waiting ? ` <span class="count-badge">${fmtN(d.kpi.waiting)}</span>` : ''}`, waitingCard(d),
-          d.kpi.waiting > d.waiting.length ? `<a class="small see-all" href="#/contacts" id="see-waiting">${th('dash_see_all')}</a>` : '')}
         ${card(th('dash_heat_title'), heatCard(d), heatScale())}
-      </div>
+        ${card(th('dash_countries_title'), countriesCard(d), '', 'ctry-card')}
+        ${numbersCard(o)}
+        ${d.funnel ? card(th('dash_funnel_title'), funnelCard(d), '', 'dash-wide') : ''}
     </div>`}
-    ${numbersCard(o, d)}
+    ${empty ? numbersCard(o) : ''}
     ${campaignsCard(d)}
     </div>`
 
@@ -442,7 +407,7 @@ async function renderOverview() {
   }
   bindHeat(view)
   $('#ctry-more')?.addEventListener('click', () => { dashCountriesOpen = !dashCountriesOpen; renderOverview() })
-  $('#see-waiting')?.addEventListener('click', () => { contactsState.status = 'waiting'; contactsState.q = ''; contactsState.limit = 100 })
+  $('#nums-more')?.addEventListener('click', () => { dashNumbersOpen = !dashNumbersOpen; renderOverview() })
   $$('.seg-btn').forEach((b) => b.addEventListener('click', () => {
     dashRange = b.dataset.range
     dashStore.set('dash-range', dashRange)

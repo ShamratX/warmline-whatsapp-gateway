@@ -852,16 +852,16 @@ def preview(limit_per_account: int = 1) -> list[dict]:
     for account in db.list_accounts():
         gate = account_gate(account, ctx)
         if gate:
-            out.append({"account": account["label"], "status": gate})
+            out.append({"account": db.number_name(account["label"], account["phone"]), "status": gate})
             continue
         reasons: Counter = Counter()
         item = next_item(account, ctx, reasons)
         if not item:
-            out.append({"account": account["label"], "status": _summary(reasons)})
+            out.append({"account": db.number_name(account["label"], account["phone"]), "status": _summary(reasons)})
             continue
         text, variant, problem = message_for(item, account["id"], ctx["acct_total"][account["id"]])
         out.append({
-            "account": account["label"],
+            "account": db.number_name(account["label"], account["phone"]),
             "status": "ready",
             "campaign": item["campaign"]["name"],
             "phone": item["lead"]["phone"],
@@ -1022,7 +1022,7 @@ def clean_proxy(raw, account_id: str | None = None) -> str | None:
             continue
         theirs = urlsplit(other["proxy"])
         if (theirs.hostname or "").lower() == key[0] and theirs.port == key[1]:
-            raise ValueError(msg("proxy_shared", label=other["label"]))
+            raise ValueError(msg("proxy_shared", label=db.number_name(other["label"], other["phone"])))
     return text
 
 
@@ -1128,7 +1128,7 @@ def conversations(only_unread: bool = False, search: str = "", leads_only: bool 
     conn = db.connect()
     try:
         sql = (
-            "SELECT c.*, a.label account_label, "
+            "SELECT c.*, number_name(a.label, a.phone) account_label, "
             "MAX(COALESCE(c.last_in_at, ''), COALESCE(c.last_out_at, ''), COALESCE(c.started_at, '')) last_at, "
             "(SELECT direction FROM messages m WHERE m.phone=c.phone AND m.deleted != 2 ORDER BY m.at DESC, m.id DESC LIMIT 1) last_dir, "
             "(SELECT status FROM messages m WHERE m.phone=c.phone AND m.deleted != 2 ORDER BY m.at DESC, m.id DESC LIMIT 1) last_status, "
@@ -1191,7 +1191,7 @@ def _named_rows(sql: str, params: tuple = ()) -> list[dict]:
     conn = db.connect()
     try:
         rows = conn.execute(
-            "SELECT m.id, m.phone, m.direction, m.text, m.at, m.status, m.media, m.media_type, a.label account_label, "
+            "SELECT m.id, m.phone, m.direction, m.text, m.at, m.status, m.media, m.media_type, number_name(a.label, a.phone) account_label, "
             "c.contact_name, (SELECT data FROM leads WHERE phone=m.phone ORDER BY id LIMIT 1) lead_data "
             "FROM messages m LEFT JOIN conversations c ON c.phone=m.phone LEFT JOIN accounts a ON a.id=m.account_id "
             + sql, params).fetchall()
@@ -1317,7 +1317,7 @@ def _chat_account_any(chat) -> dict:
     if account is None:
         raise ValueError(msg("reply_no_owner"))
     if account["conn_state"] != "connected":
-        raise ValueError(msg("reply_not_connected", label=account["label"]))
+        raise ValueError(msg("reply_not_connected", label=db.number_name(account["label"], account["phone"])))
     return account
 
 
@@ -1403,7 +1403,7 @@ def contact_info(phone: str) -> dict:
     return {
         "phone": phone, "name": _chat_name(lead["data"] if lead else None, chat["contact_name"]),
         "contact_name": chat["contact_name"], "push_name": chat["push_name"] or "", "username": chat["username"] or "", "about": about or "",
-        "account": account["label"] if account else "", "campaign": lead["campaign"] if lead else None,
+        "account": db.number_name(account["label"], account["phone"]) if account else "", "campaign": lead["campaign"] if lead else None,
         "fields": {k: v for k, v in fields.items() if k.lower() not in ("phone", "name") and v},
         "starred": starred, "media": media, "labels": labels,
         "pinned": bool(chat["pinned"]), "muted": bool(chat["muted"]),
@@ -1439,7 +1439,7 @@ def thread(phone: str, seen: bool = True) -> dict:
     conn = db.connect()
     try:
         chat = conn.execute(
-            "SELECT c.*, a.label account_label, a.conn_state, "
+            "SELECT c.*, number_name(a.label, a.phone) account_label, a.conn_state, "
             "(SELECT data FROM leads WHERE phone=c.phone ORDER BY id LIMIT 1) lead_data "
             "FROM conversations c LEFT JOIN accounts a ON a.id=c.account_id WHERE c.phone=?", (phone,)
         ).fetchone()
@@ -1632,7 +1632,7 @@ def start_new_chat(account_id: str, raw: str, name: str = "") -> dict:
         raise ValueError(msg("number_invalid"))
     conn = db.connect()
     try:
-        have = conn.execute("SELECT c.account_id, a.label FROM conversations c LEFT JOIN accounts a ON a.id=c.account_id "
+        have = conn.execute("SELECT c.account_id, number_name(a.label, a.phone) label FROM conversations c LEFT JOIN accounts a ON a.id=c.account_id "
                             "WHERE c.phone=?", (phone,)).fetchone()
     finally:
         conn.close()
@@ -1657,7 +1657,7 @@ def start_new_chat(account_id: str, raw: str, name: str = "") -> dict:
     finally:
         conn.close()
     db.audit("chat_started", phone, account_id=account_id, phone=phone)
-    return {"phone": phone, "existing": False, "same": True, "owner": account["label"], "message": ""}
+    return {"phone": phone, "existing": False, "same": True, "owner": db.number_name(account["label"], account["phone"]), "message": ""}
 
 
 _presence_asked: dict[str, float] = {}  # phone -> when we last asked WhatsApp to tell us typing / online
@@ -1791,7 +1791,7 @@ def reply(cfg: Config, phone: str, text: str, quote: dict | None = None) -> dict
     if account is None:
         raise ValueError(msg("reply_no_owner"))
     if account["conn_state"] != "connected":
-        raise ValueError(msg("reply_not_connected", label=account["label"]))
+        raise ValueError(msg("reply_not_connected", label=db.number_name(account["label"], account["phone"])))
     # Test mode (dry_run) blocks automatic campaign sends only. A reply typed here by a
     # person, to someone who wrote first, always goes out.
     try:
@@ -1861,7 +1861,7 @@ def reply_media(cfg: Config, phone: str, file_name: str, mimetype: str, original
     if account is None:
         raise ValueError(msg("reply_no_owner"))
     if account["conn_state"] != "connected":
-        raise ValueError(msg("reply_not_connected", label=account["label"]))
+        raise ValueError(msg("reply_not_connected", label=db.number_name(account["label"], account["phone"])))
     kind = media_kind(mimetype, voice, sticker)
     if kind in ("voice", "sticker"):
         caption = ""  # voice notes and stickers have no caption on WhatsApp
@@ -1934,7 +1934,7 @@ def _chat_account(phone: str) -> dict:
     if account is None:
         raise ValueError(msg("reply_no_owner"))
     if account["conn_state"] != "connected":
-        raise ValueError(msg("reply_not_connected", label=account["label"]))
+        raise ValueError(msg("reply_not_connected", label=db.number_name(account["label"], account["phone"])))
     return account
 
 
@@ -2191,13 +2191,13 @@ def campaign_report(campaign_id: int) -> dict:
         lead_countries = {r["country"]: r["n"] for r in conn.execute(
             "SELECT country, COUNT(*) n FROM leads WHERE campaign_id=? GROUP BY country", (campaign_id,))}
         by_account = [dict(r) for r in conn.execute(
-            "SELECT a.label, s.account_id, COUNT(*) sent, "
+            "SELECT number_name(a.label, a.phone) label, s.account_id, COUNT(*) sent, "
             "SUM(CASE WHEN s.delivery IN ('delivered','read') THEN 1 ELSE 0 END) delivered "
             "FROM sends s LEFT JOIN accounts a ON a.id=s.account_id "
             "WHERE s.campaign_id=? AND s.state='sent' GROUP BY s.account_id ORDER BY sent DESC",
             (campaign_id,))]
         blocks = [dict(r) for r in conn.execute(
-            "SELECT b.*, a.label FROM campaign_blocks b LEFT JOIN accounts a ON a.id=b.account_id "
+            "SELECT b.*, number_name(a.label, a.phone) label FROM campaign_blocks b LEFT JOIN accounts a ON a.id=b.account_id "
             "WHERE b.campaign_id=?", (campaign_id,))]
         by_day = [dict(r) for r in conn.execute(
             "SELECT day, SUM(CASE WHEN step=0 AND state='sent' THEN 1 ELSE 0 END) new, "
@@ -2276,7 +2276,7 @@ def export_csv(campaign_id: int) -> str:
     conn = db.connect()
     try:
         leads = conn.execute(
-            "SELECT l.*, a.label account FROM leads l LEFT JOIN accounts a ON a.id=l.account_id "
+            "SELECT l.*, number_name(a.label, a.phone) account FROM leads l LEFT JOIN accounts a ON a.id=l.account_id "
             "WHERE l.campaign_id=? ORDER BY l.id", (campaign_id,)).fetchall()
         sends: dict[int, dict[int, dict]] = {}
         for row in conn.execute(

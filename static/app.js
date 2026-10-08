@@ -208,11 +208,11 @@ async function route() {
   let name = routes[parts[0]] ? parts[0] : home
   if (me.role !== 'admin' && name !== 'inbox') name = 'inbox' // team logins answer chats only
   current = location.hash
-  if (name !== shownPage) { // a new page fades in (CSS .page-in); chat to chat inside the inbox does not
+  const hash = location.hash
+  const fresh = name !== shownPage // a new page fades in (CSS .page-in); chat to chat inside the inbox does not
+  if (fresh) {
     shownPage = name
     view.classList.remove('page-in')
-    void view.offsetWidth
-    view.classList.add('page-in')
   }
   // The main menu is always there. Inbox pages add the WhatsApp-style icon rail next to it.
   const chatMode = CHAT_PAGES.includes(name)
@@ -225,6 +225,11 @@ async function route() {
   } catch (err) {
     view.innerHTML = `<div class="card"><h2>${th('error_title')}</h2><p class="muted">${esc(err.message)}</p>
       <a class="btn" href="">${th('error_reload')}</a></div>`
+  }
+  // fade in once the page's own content is there (pages that load more data, like the Inbox, would pop in otherwise)
+  if (fresh && location.hash === hash) {
+    void view.offsetWidth
+    view.classList.add('page-in')
   }
 }
 window.addEventListener('hashchange', route)
@@ -305,7 +310,6 @@ function banners(o) {
   if (o.kill_switch) out.push(`<div class="banner danger"><b>${th('banner_kill_title')}</b><span class="grow">${th('banner_kill_text', { reason: esc(o.kill_reason) })}</span><button class="btn primary" id="kill-resume">${th('ov_resume')}</button></div>`)
   if (!o.gateway.gateway_ok) out.push(`<div class="banner danger"><b>${th('banner_link_title')}</b><span class="grow">${th('banner_link_text')}</span></div>`)
   if (!o.enabled) out.push(`<div class="banner danger"><b>${th('banner_disabled_title')}</b><span class="grow">${th('banner_disabled_text')}</span></div>`)
-  if (o.history_silent?.length) out.push(`<div class="banner warn"><b>${th('banner_history_title')}</b><span class="grow">${th('banner_history_text', { numbers: esc(o.history_silent.map((n) => n.label).join(', ')) })}</span><a class="btn small" href="#/accounts">${th('banner_history_button')}</a></div>`)
   if (o.worker?.last_error) out.push(`<div class="banner danger"><span class="grow">${esc(o.worker.last_error)}</span></div>`)
   return out.join('')
 }
@@ -351,9 +355,10 @@ function accountCard(a) {
   const id = esc(a.id)
   return `<div class="card acc">
     <div class="acc-top"><span class="acc-flag" title="${esc(a.country_name || '')}">${esc(a.country || '··')}</span>
-      <div class="acc-id"><b class="acc-num">${esc(a.phone || a.label)}</b><span class="small muted">${esc(a.country_name || (a.phone ? '' : t('acc_country_unknown')))}</span></div>
+      <div class="acc-id"><b class="acc-num"><span class="nowrap">${esc(a.phone || a.label)}</span>${numberName(a) ? ` <span class="acc-label">- ${esc(numberName(a))}</span>` : ''}</b>
+        <span class="acc-sub small muted">${esc(a.country_name || (a.phone ? '' : t('acc_country_unknown')))}<button type="button" class="icon-btn acc-name-btn" data-acc="${id}" data-do="name" aria-label="${esc(t(numberName(a) ? 'acc_name_edit' : 'acc_name_add'))}" title="${esc(t(numberName(a) ? 'acc_name_edit' : 'acc_name_add'))}"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13.5 6.5 4 4"/></svg></button></span></div>
       ${accountPill(a)}</div>
-    ${linked ? `<div class="acc-have small muted">${th('acc_have', { chats: a.chats, messages: a.messages })}${a.chats && a.chats_loaded < a.chats ? ` · <span class="loading-note">${th('acc_loading_old', { done: a.chats_loaded, total: a.chats })}</span>` : ''}</div>` : ''}
+    ${linked ? `<div class="acc-have small muted">${th('acc_have', { chats: a.chats, messages: a.messages })}</div>` : ''}
     ${a.has_limit ? `<div class="acc-limits small"><span>${th('acc_lim_daily', { used: a.sent_24h, cap: a.cap_today })}</span>
       <span>${a.followup_today != null ? th('acc_lim_fu', { used: a.followup_sent_24h, cap: a.followup_today }) : th('acc_lim_fu_free', { used: a.followup_sent_24h })}</span></div>` : ''}
     <div class="acc-actions">
@@ -362,7 +367,6 @@ function accountCard(a) {
       ${red ? `<button class="btn primary small" data-acc="${id}" data-do="resume">${th('acc_checked_resume')}</button>` : ''}
       ${!a.has_limit && !red && !needsLink && !showCode ? `<button class="btn primary small" data-acc="${id}" data-do="settings">${th('acc_set_limit')}</button>` : ''}
       ${linked && !needsLink && a.conn_state === 'connected' ? `<button class="btn small" data-acc="${id}" data-do="sync" title="${esc(t('acc_sync_hint'))}">${th('acc_sync')}</button>` : ''}
-      ${a.history_silent && !needsLink ? `<button class="btn small" data-acc="${id}" data-do="link" title="${esc(t('acc_relink_history_hint'))}">${th('acc_relink_history')}</button>` : ''}
       ${!red && a.mode === 'active' && linked && !needsLink ? `<button class="btn small" data-acc="${id}" data-do="pause">${th('acc_pause')}</button>` : ''}
       ${!red && a.mode === 'paused' ? `<button class="btn small" data-acc="${id}" data-do="unpause">${th('btn_resume')}</button>` : ''}
       ${a.plan && !a.manual ? `<a class="btn small" href="#/accounts/${encodeURIComponent(a.id)}/warmup">${th('wu_btn')}</a>` : ''}
@@ -610,6 +614,22 @@ function showQr(id) {
 
 async function accountAction(btn, id, what) {
   const path = `/api/accounts/${encodeURIComponent(id)}`
+  if (what === 'name') {
+    const acc = (await api('GET', '/api/accounts')).accounts.find((a) => a.id === id)
+    if (!acc) return
+    modal(`<h2>${th('acc_name_title', { number: esc(acc.phone || acc.label) })}</h2><p class="muted">${th('acc_name_text')}</p>
+      <input type="text" id="n-name" value="${esc(numberName(acc))}" placeholder="${esc(t('acc_name_placeholder'))}" maxlength="40" aria-label="${esc(t('as_name'))}">
+      <div class="actions"><button class="btn" data-close>${th('btn_cancel')}</button><button class="btn primary" id="n-save">${th('btn_save')}</button></div>`,
+    (el, close) => {
+      const save = async (e) => {
+        const name = $('#n-name', el).value.trim()
+        if (await act(e.target, () => api('POST', path, { label: name || acc.phone || acc.label }), t('acc_name_saved'))) { close(); renderAccounts() }
+      }
+      $('#n-save', el).addEventListener('click', save)
+      $('#n-name', el).addEventListener('keydown', (e) => { if (e.key === 'Enter') save({ target: $('#n-save', el) }) })
+    })
+    return
+  }
   if (what === 'link') {
     const acc = (await api('GET', '/api/accounts')).accounts.find((a) => a.id === id)
     const fresh = Boolean(acc?.linked_at)
@@ -654,11 +674,11 @@ async function accountSettings(id) {
   const have = Array.isArray(a.plan) && a.plan.length
   const startNow = have ? a.planned_today || capAt(a.plan, ageNow) : null
   const maxNow = have ? Math.max(...a.plan.map((r) => r.cap)) : null
-  const title = a.phone || a.label
+  const title = numberText(a)
   modal(`<h2>${esc(title)}</h2>
     <div class="small muted" style="margin:-8px 0 12px">${esc(a.country_name || '')}${a.country_name ? ' · ' : ''}${accountPill(a)}</div>
     <div class="stack">
-      <label class="f">${th('as_name')}<input type="text" id="s-label" value="${esc(a.label)}"></label>
+      <label class="f">${th('as_name')}<input type="text" id="s-label" value="${esc(a.phone ? numberName(a) : a.label)}" placeholder="${esc(t('acc_name_placeholder'))}" maxlength="40"></label>
       <div><b>${th('lim_title')}</b>
         ${limitHtml({ pickAge: !linked, ageNote: linked ? th('lim_day_of', { n: ageNow }) : '', calendarId: a.id })}</div>
       <details class="adv"><summary>${th('as_advanced')}</summary><div class="stack">
@@ -685,7 +705,7 @@ async function accountSettings(id) {
     $('#s-off', el)?.addEventListener('input', () => lim.refresh())
     $('#lim-cal', el)?.addEventListener('click', close)
     $('#save', el).addEventListener('click', async (e) => {
-      const body = { label: $('#s-label', el).value, delay_min: $('#s-lo', el).value, delay_max: $('#s-hi', el).value, followup_cap: $('#lim-fu', el).value }
+      const body = { label: $('#s-label', el).value.trim() || a.phone || a.label, delay_min: $('#s-lo', el).value, delay_max: $('#s-hi', el).value, followup_cap: $('#lim-fu', el).value }
       if (linked) body.warmup_offset = $('#s-off', el).value
       else body.warmup_offset = AGE_OFFSET[choice()]
       if (lim.state.warm) {
@@ -741,7 +761,7 @@ async function renderWarmup(id) {
     view.innerHTML = `
       <a class="back" href="#/accounts">${th('wu_back')}</a>
       <div class="page-head"><div class="grow"><h1>${th('wu_title')}</h1>
-        <div class="small muted">${esc(a.phone || a.label)}${a.country_name ? ' · ' + esc(a.country_name) : ''} · ${today ? th('wu_day_of', { n: today }) : th('wu_not_linked')}</div></div>
+        <div class="small muted">${esc(numberText(a))}${a.country_name ? ' · ' + esc(a.country_name) : ''} · ${today ? th('wu_day_of', { n: today }) : th('wu_not_linked')}</div></div>
         <button class="btn primary" id="wu-save">${th('wu_save')}</button></div>
       <div class="card"><h2>${th('wu_quick')}</h2>
         <div class="wu-quick">
@@ -1090,22 +1110,28 @@ function campaignSettings(box, r) {
 
 // ---------- inbox ----------
 // A number in a list: "Label · +phone", or only the number when the label already is the number.
-function numberText(n) {
+// A number's own name ('' = none yet: a new number's name is its phone number)
+function numberName(n) {
   const digits = (x) => String(x || '').replace(/\D/g, '')
-  return n.phone && digits(n.label) !== digits(n.phone) ? `${n.label} · ${n.phone}` : (n.phone || n.label)
+  return n.phone && n.label && digits(n.label) !== digits(n.phone) ? n.label : ''
+}
+// How a number is shown everywhere: "+8801711000000 - Sales", or just the number before it has a name
+function numberText(n) {
+  return numberName(n) ? `${n.phone} - ${numberName(n)}` : (n.phone || n.label)
 }
 let inboxV = null   // last seen inbox version
 const drafts = new Map() // chat -> text typed but not sent: stays with its own chat, like WhatsApp
 let listScroll = 0       // scroll of the chat list, kept when another chat is picked
 let focusSearch = false   // the phone's Search icon: open the chat list and put the cursor in its search box
 let inflight = 0    // replies still being sent (their "sending…" bubble must not vanish)
+let chatAtEnd = true // the open chat shows its newest message; false once you scroll up yourself
 async function renderInbox(phone) {
-  const listEl = $('.inbox-list')
+  const listEl = $('.conv-scroll') // only the chats scroll; the title, search and filters stay on top
   if (listEl && listEl.offsetParent) listScroll = listEl.scrollTop
   const typing = document.activeElement?.id === 'reply'
   const searching = document.activeElement?.id === 'q'
   const prevTop = $('#msgs')?.scrollTop ?? 0
-  const scrolled = $('#msgs') ? $('#msgs').scrollHeight - $('#msgs').scrollTop - $('#msgs').clientHeight > 40 : false // reading older messages
+  const scrolled = Boolean($('#msgs')) && phone === inboxPhone && !chatAtEnd // reading older messages in this same chat
   const q = sessionStorage.getItem('inbox-q') || ''
   const filter = sessionStorage.getItem('inbox-filter') === 'archived' ? 'all' : sessionStorage.getItem('inbox-filter') || 'all' // 'archived' no longer exists
   const params = new URLSearchParams()
@@ -1132,14 +1158,14 @@ async function renderInbox(phone) {
         <input type="text" id="q" placeholder="${th('inbox_search')}" value="${esc(q)}">
         <div class="filter-chips">${chips.map(([k, name, color]) => `<button type="button" class="filter-chip${filter === k ? ' on' : ''}" data-filter="${esc(k)}">${color ? `<span class="dot-color" style="background:${esc(color)}"></span>` : ''}${esc(name)}</button>`).join('')}
           <button type="button" class="filter-chip add" id="new-list" title="${th('flt_new_list')}" aria-label="${th('flt_new_list')}">＋</button></div></div></div>
-        ${items.length ? items.map((i) => `<a class="conv ${i.phone === phone ? 'on' : ''}" href="#/inbox/${encodeURIComponent(i.phone)}">
+        <div class="conv-scroll">${items.length ? items.map((i) => `<a class="conv ${i.phone === phone ? 'on' : ''}" href="#/inbox/${encodeURIComponent(i.phone)}">
           ${avatarHtml(i.phone, i.name || i.phone, 46)}<div class="conv-body">
           <div class="conv-top"><b>${esc(i.name || i.phone)}</b><span class="small ${i.unread && !i.muted ? 'new' : 'muted'}">${esc(chatTime(i.last_at || i.last_in_at))}</span></div>
           <div class="conv-text">${i.opted_out ? `<span class="pill bad plain">${th('inbox_said_stop')}</span> ` : ''}${i.last_dir === 'out' && i.last_status ? `${ticksHtml(i.last_status)} ` : ''}${drafts.has(i.phone) && i.phone !== phone ? `<span class="draft">${th('inbox_draft')}</span> ${esc(drafts.get(i.phone))}` : esc(waPlain(i.last_text))}</div>
           <div class="small muted conv-meta">${esc(i.account || '')}${i.campaign ? ` · ${esc(i.campaign)}` : ''}${i.labels.map((l) => ` <span class="list-tag" style="--c:${esc(l.color)}">${esc(l.name)}</span>`).join('')}</div></div>
           <div class="conv-side">${i.pinned ? `<span title="${th('conv_pinned')}">📌</span>` : ''}${i.muted ? `<span title="${th('conv_muted')}">🔇</span>` : ''}${i.unread ? `<span class="badge${i.muted ? ' quiet' : ''}">${i.unread}</span>` : ''}</div>
           <button type="button" class="conv-menu-btn" data-conv-menu="${esc(i.phone)}" aria-label="${th('conv_menu')}"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="m7 10 5 5 5-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button></a>`).join('')
-          : `<div class="empty">${filter === 'all' && !q ? th('inbox_empty') : th('inbox_none_filter')}</div>`}
+          : `<div class="empty">${filter === 'all' && !q ? th('inbox_empty') : th('inbox_none_filter')}</div>`}</div>
       </div>
       <div class="thread" id="thread">${phone ? '<div class="empty"><div class="spinner" style="margin:auto"></div></div>' : `<div class="empty">${th('inbox_pick')}</div>`}</div>
     </div>`
@@ -1165,12 +1191,12 @@ async function renderInbox(phone) {
     const c = byPhone.get(button.dataset.convMenu)
     popMenu(button, chatEntries(c, false), (action) => runChatAction(c.phone, action, { name: c.name || c.phone, labels: c.labels }))
   })
-  $('.inbox-list').scrollTop = listScroll
+  $('.conv-scroll').scrollTop = listScroll
   if (phone) await renderThread(phone)
   if (focusSearch) { focusSearch = false; if (!phone) { window.scrollTo(0, 0); $('#q')?.focus() } }
   if (typing) $('#reply')?.focus()
   if (searching) { const q2 = $('#q'); q2.focus(); q2.setSelectionRange(q2.value.length, q2.value.length) }
-  if (scrolled && $('#msgs')) $('#msgs').scrollTop = prevTop
+  if (scrolled && $('#msgs')) { chatAtEnd = false; $('#msgs').scrollTop = prevTop }
   refreshFoot()
   // Live: ask every 1.5 s whether anything changed; redraw only then.
   const hash = location.hash
@@ -1179,9 +1205,9 @@ async function renderInbox(phone) {
     // never redraw while recording a voice message or with a file waiting to be sent
     const busy = $('#rec-bar') && !$('#rec-bar').hidden || $('#attach-preview') && !$('#attach-preview').hidden
     // never redraw while a message menu or chat menu is open: the redraw would close it before the click lands
-    if (location.hash !== hash || inflight || busy || document.querySelector('.modal-bg, .msg-menu:not([hidden]), .pop-menu')) return
+    if (location.hash !== hash || inflight || busy || document.querySelector('.modal-bg, .msg-menu:not([hidden]), .pop-menu, .msgs.selecting')) return
     const res = await api('GET', '/api/inbox/version').catch(() => null)
-    if (!res) return
+    if (!res || document.querySelector('.msgs.selecting')) return // you started selecting while it asked
     if (inboxV !== null && res.v !== inboxV) { inboxV = res.v; await renderInbox(phone).catch(() => {}) }
     inboxV = res.v
   }, 1500)
@@ -1378,7 +1404,7 @@ document.addEventListener('click', (e) => {
 })
 // Coming back to the dashboard reads the open chat (it was not read while you were elsewhere).
 const readOpenChat = () => {
-  if (document.visibilityState === 'visible' && document.hasFocus() && location.hash.startsWith('#/inbox/')) renderInbox(inboxPhone || undefined)
+  if (document.visibilityState === 'visible' && document.hasFocus() && location.hash.startsWith('#/inbox/') && !document.querySelector('.msgs.selecting')) renderInbox(inboxPhone || undefined)
 }
 document.addEventListener('visibilitychange', readOpenChat)
 window.addEventListener('focus', readOpenChat)
@@ -1547,13 +1573,15 @@ async function labelsModal(phone, current) {
   modal(`<h2>${th(phone ? 'lists_title' : 'flt_new_list')}</h2>
     ${phone ? `<div class="lists">${labels.length ? labels.map((l) => `<label class="list-row"><input type="checkbox" value="${l.id}" ${current.includes(l.id) ? 'checked' : ''}><span class="dot-color" style="background:${esc(l.color)}"></span><span class="grow">${esc(l.name)}</span>
       <button type="button" class="btn ghost small" data-del-list="${l.id}" data-name="${esc(l.name)}" title="${th('lists_delete')}" aria-label="${th('lists_delete')}">✕</button></label>`).join('') : `<p class="muted">${th('lists_none')}</p>`}</div>` : ''}
-    ${phone ? '' : `<div class="small muted" style="margin-top:10px">${th('lists_add_chats')}</div><div class="fw-list" id="list-chats">${chats.map((i) => `<label class="fw-row"><input type="checkbox" value="${esc(i.phone)}">${avatarHtml(i.phone, i.name || i.phone, 34)}<span class="grow">${esc(i.name || i.phone)}<span class="small muted"> ${esc(i.phone)}</span></span></label>`).join('')}</div>`}
-    <div class="row" style="gap:8px;margin-top:10px"><input type="text" id="new-list-name" placeholder="${th('lists_new')}" maxlength="30"><input type="color" id="new-list-color" value="#d69a1e"><button type="button" class="btn small" id="add-list">${th('lists_add')}</button></div>
-    <div class="actions"><button class="btn" data-close>${th('btn_cancel')}</button>${phone ? `<button class="btn primary" id="lists-save">${th('btn_save')}</button>` : ''}</div>`,
+    ${phone ? '' : `<div class="small muted" style="margin-top:10px">${th('lists_add_chats')}</div><div class="fw-list" id="list-chats">${chats.map((i) => `<label class="fw-row"><input type="checkbox" value="${esc(i.phone)}">${avatarHtml(i.phone, i.name || i.phone, 34)}<span class="grow">${i.name ? `${esc(i.name)}<span class="small muted"> ${esc(i.phone)}</span>` : esc(i.phone)}</span></label>`).join('')}</div>`}
+    ${phone ? `<div class="row" style="gap:8px;margin-top:10px"><input type="text" id="new-list-name" placeholder="${th('lists_new')}" maxlength="30"><button type="button" class="btn small" id="add-list">${th('lists_add')}</button></div>
+    <div class="actions"><button class="btn" data-close>${th('btn_cancel')}</button><button class="btn primary" id="lists-save">${th('btn_save')}</button></div>`
+    : `<input type="text" id="new-list-name" class="list-new-name" placeholder="${th('lists_new')}" maxlength="30" aria-label="${th('lists_new')}">
+    <div class="actions list-new-actions"><button class="btn" data-close>${th('btn_cancel')}</button><button type="button" class="btn primary" id="add-list">${th('lists_add')}</button></div>`}`,
   (el, close) => {
     const checked = () => $$('.lists input:checked', el).map((c) => Number(c.value))
     $('#add-list', el).addEventListener('click', async (e) => {
-      const made = await act(e.target, () => api('POST', '/api/labels', { name: $('#new-list-name', el).value, color: $('#new-list-color', el).value }))
+      const made = await act(e.target, () => api('POST', '/api/labels', { name: $('#new-list-name', el).value, color: '#d69a1e' }))
       if (!made) return
       const ids = phone ? [...checked(), made.id] : current
       if (!phone) {
@@ -1660,11 +1688,17 @@ async function renderThread(phone) {
         <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M3.4 20.4 21 12 3.4 3.6 3.4 10l12.6 2-12.6 2z"/></svg></button></div>
       <span class="small muted">${tx('th_reply_from', { account: esc(th.account || '—') })}</span></div>`
   const msgs = $('#msgs')
-  msgs.scrollTop = msgs.scrollHeight
-  // pictures and videos load a moment later and push the end down: stay at the end while that happens
-  $$('img, video', msgs).forEach((el) => el.addEventListener(el.tagName === 'IMG' ? 'load' : 'loadedmetadata', () => {
-    if (msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight < 600) msgs.scrollTop = msgs.scrollHeight
-  }, { once: true }))
+  // Pictures and videos get their height while they load and push the end down: stay at the end while that
+  // happens, unless you scrolled up yourself. Only your own scrolling changes chatAtEnd, not ours.
+  let pinnedTop = -1
+  const toEnd = () => { msgs.scrollTop = msgs.scrollHeight; pinnedTop = msgs.scrollTop }
+  chatAtEnd = true
+  toEnd()
+  msgs.addEventListener('scroll', () => {
+    if (msgs.scrollTop !== pinnedTop) chatAtEnd = msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight < 40
+  }, { passive: true })
+  const keepEnd = new ResizeObserver(() => { if (chatAtEnd) toEnd() })
+  $$('img, video', msgs).forEach((el) => keepEnd.observe(el))
   // typing / online / last seen under the name, checked every 3 seconds while this chat is open
   clearInterval(presenceTimer)
   const showPresence = async () => {
@@ -1991,20 +2025,7 @@ async function renderThread(phone) {
         if (await act(e.target, () => api('POST', `/api/messages/${m.id}/edit`, { text: $('#edit-text', el).value }))) { close(); refreshChat() }
       }))
     } else if (what === 'delete') {
-      const mine = m.direction === 'out' && m.wa_id && !m.deleted
-      const recent = Date.now() - new Date(m.at).getTime() <= 60 * 3600 * 1000 // WhatsApp allows it for about 2 days
-      const own = mine && canReply && recent
-      modal(`<h2>${tx('del_title')}</h2><p class="muted">${tx('del_text')}</p>
-        ${mine && !own ? `<p class="small muted">${tx(recent ? 'del_everyone_offline' : 'del_everyone_too_old')}</p>` : ''}
-        <div class="actions"><button class="btn" data-close>${tx('btn_cancel')}</button><button class="btn" id="del-me">${tx('del_me')}</button>
-        ${own ? `<button class="btn danger solid" id="del-all">${tx('del_everyone')}</button>` : ''}</div>`,
-      (el, close) => {
-        const go = (everyone) => async (e) => {
-          if (await act(e.target, () => api('POST', `/api/messages/${m.id}/delete`, { everyone }))) { close(); refreshChat() }
-        }
-        $('#del-me', el).addEventListener('click', go(false))
-        $('#del-all', el)?.addEventListener('click', go(true))
-      })
+      startSelect(m)
     } else if (what === 'forward') {
       const { items } = await api('GET', '/api/inbox')
       modal(`<h2>${tx('fw_title')}</h2><input type="text" id="fw-q" placeholder="${tx('fw_search')}" autocomplete="off">
@@ -2025,7 +2046,72 @@ async function renderThread(phone) {
       })
     }
   }
+  // ---- select messages, like WhatsApp: Delete in a message's menu ticks it; tick more, then delete them together ----
+  const picked = new Set()
+  const selectBar = document.createElement('div')
+  selectBar.className = 'select-bar'
+  selectBar.hidden = true
+  $('.compose', box).before(selectBar)
+  function showPicked() {
+    $$('.bubble[data-id]', msgs).forEach((b) => b.classList.toggle('picked', picked.has(b.dataset.id)))
+    selectBar.innerHTML = `<button type="button" class="icon-btn" id="sel-x" aria-label="${tx('sel_cancel')}" title="${tx('sel_cancel')}">✕</button>
+      <b class="grow">${tx('sel_count', { n: picked.size })}</b>
+      <button type="button" class="btn danger solid small" id="sel-del">${tx('btn_delete')}</button>`
+    $('#sel-x', selectBar).addEventListener('click', stopSelect)
+    $('#sel-del', selectBar).addEventListener('click', deletePicked)
+  }
+  function startSelect(m) {
+    picked.clear()
+    picked.add(String(m.id))
+    msgs.classList.add('selecting')
+    box.classList.add('selecting')
+    selectBar.hidden = false
+    showPicked()
+  }
+  function stopSelect() {
+    picked.clear()
+    msgs.classList.remove('selecting')
+    box.classList.remove('selecting')
+    selectBar.hidden = true
+    $$('.bubble.picked', msgs).forEach((b) => b.classList.remove('picked'))
+  }
+  function deletePicked() {
+    const list = [...picked].map((id) => byId.get(id)).filter(Boolean)
+    if (!list.length) return
+    const recent = (m) => Date.now() - new Date(m.at).getTime() <= 60 * 3600 * 1000 // WhatsApp allows it for about 2 days
+    const mine = list.every((m) => m.direction === 'out' && m.wa_id && !m.deleted) // "for everyone" only for your own messages
+    const own = mine && canReply && list.every(recent)
+    modal(`<h2>${list.length === 1 ? tx('del_title') : tx('del_title_many', { n: list.length })}</h2><p class="muted">${tx('del_text')}</p>
+      ${mine && !own ? `<p class="small muted">${tx(list.every(recent) ? 'del_everyone_offline' : 'del_everyone_too_old')}</p>` : ''}
+      <div class="actions"><button class="btn" data-close>${tx('btn_cancel')}</button><button class="btn" id="del-me">${tx('del_me')}</button>
+      ${own ? `<button class="btn danger solid" id="del-all">${tx('del_everyone')}</button>` : ''}</div>`,
+    (el, close) => {
+      const go = (everyone) => async (e) => {
+        $$('.actions .btn', el).forEach((b) => { b.disabled = true })
+        let failed = 0
+        let error = ''
+        for (const m of list) { // one by one, like WhatsApp: each one is its own request to the phone
+          try { await api('POST', `/api/messages/${m.id}/delete`, { everyone }) } catch (err) { failed += 1; error = err.message }
+        }
+        close()
+        stopSelect()
+        if (failed) toast(t('del_some_failed', { n: failed, error }), true)
+        refreshChat()
+      }
+      $('#del-me', el).addEventListener('click', go(false))
+      $('#del-all', el)?.addEventListener('click', go(true))
+    })
+  }
   msgs.addEventListener('click', (e) => {
+    if (msgs.classList.contains('selecting')) { // tap a message to tick / untick it (no link, photo or menu opens)
+      const b = e.target.closest('.bubble[data-id]')
+      if (!b || !b.dataset.id || !byId.has(b.dataset.id)) return
+      e.preventDefault()
+      e.stopPropagation()
+      if (picked.has(b.dataset.id)) picked.delete(b.dataset.id); else picked.add(b.dataset.id)
+      if (picked.size) showPicked(); else stopSelect()
+      return
+    }
     const num = e.target.closest('.wa-num')
     if (num) { e.preventDefault(); numberModal(num.dataset.num, phone); return }
     const button = e.target.closest('[data-menu]')
