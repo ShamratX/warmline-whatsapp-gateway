@@ -40,7 +40,7 @@ async function renderContacts(country) {
         <span class="contact-who">${avatarHtml(c.phone, c.name || c.phone, 38)}<span class="contact-name"><b>${esc(c.name || c.phone)}</b>${c.name ? `<span class="small muted mono">${esc(c.phone)}</span>` : ''}</span></span>
         <span><span class="ctry-code" title="${esc(c.country_name)}">${esc(c.country)}</span><span class="small muted hide-sm">${esc(c.country_name)}</span></span>
         <span><span class="pill ${CONTACT_PILL[c.status]}">${th(`contacts_s_${c.status}`)}</span></span>
-        <span class="small hide-sm">${c.campaign ? esc(c.campaign) : `<span class="muted">${th('inbox_not_lead')}</span>`}<div class="muted">${esc(c.account)}</div></span>
+        <span class="small hide-sm">${c.campaign ? esc(c.campaign) : ''}<div class="muted">${esc(c.account)}</div></span>
         <span class="num small hide-sm">${fmtN(c.inbound)} / ${fmtN(c.outbound)}</span>
         <span class="small"><span class="muted">${esc(c.last_at ? when(c.last_at) : '')}</span><div class="contact-text">${esc(waPlain(c.last_text))}</div></span></a>`).join('')}
     </div>

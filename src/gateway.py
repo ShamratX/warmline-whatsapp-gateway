@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import urllib.error
 import urllib.request
 
@@ -45,7 +46,7 @@ def _call(method: str, path: str, body: dict | None = None, timeout: float = 15)
     except (urllib.error.URLError, ConnectionError) as exc:
         reason = getattr(exc, "reason", exc)
         raise GatewayError(0, msg("gw_unreachable", reason=reason)) from None
-    except TimeoutError:
+    except (TimeoutError, socket.timeout):  # Python 3.9: socket.timeout is not TimeoutError yet
         # The request reached the gateway; a send may or may not have gone out.
         raise GatewayError(504, msg("gw_timeout")) from None
 
@@ -96,19 +97,19 @@ def send_poll(account_id: str, phone: str, question: str, options: list[str], mu
                  {"to": phone, "question": question, "options": options, "multiple": multiple, "quote": quote}, timeout=30)
 
 
-def react(account_id: str, phone: str, wa_id: str, from_me: bool, emoji: str) -> dict:
-    """React to a message; emoji "" takes the reaction back."""
+def react(account_id: str, phone: str, wa_id: str, from_me: bool, emoji: str, jid: str | None = None) -> dict:
+    """React to a message; emoji "" takes the reaction back. jid = the chat address the message lives in."""
     return _call("POST", f"/accounts/{account_id}/react",
-                 {"phone": phone, "wa_id": wa_id, "from_me": from_me, "emoji": emoji}, timeout=20)
+                 {"phone": phone, "wa_id": wa_id, "from_me": from_me, "emoji": emoji, "jid": jid}, timeout=20)
 
 
-def edit(account_id: str, phone: str, wa_id: str, text: str) -> dict:
-    return _call("POST", f"/accounts/{account_id}/edit", {"phone": phone, "wa_id": wa_id, "text": text}, timeout=20)
+def edit(account_id: str, phone: str, wa_id: str, text: str, jid: str | None = None) -> dict:
+    return _call("POST", f"/accounts/{account_id}/edit", {"phone": phone, "wa_id": wa_id, "text": text, "jid": jid}, timeout=20)
 
 
-def revoke(account_id: str, phone: str, wa_id: str) -> dict:
+def revoke(account_id: str, phone: str, wa_id: str, jid: str | None = None) -> dict:
     """Delete a message we sent, for everyone."""
-    return _call("POST", f"/accounts/{account_id}/delete", {"phone": phone, "wa_id": wa_id}, timeout=20)
+    return _call("POST", f"/accounts/{account_id}/delete", {"phone": phone, "wa_id": wa_id, "jid": jid}, timeout=20)
 
 
 def block(account_id: str, phone: str, on: bool) -> dict:
@@ -168,6 +169,11 @@ def load_older(account_id: str, phone: str, jid: str | None, oldest: dict, count
     """Ask the phone for the messages before `oldest` = {"id", "from_me", "ts"}. They arrive later as events."""
     return _call("POST", f"/accounts/{account_id}/load-older",
                  {"phone": phone, "jid": jid, "oldest": oldest, "count": count}, timeout=20)
+
+
+def resync(account_id: str) -> dict:
+    """Ask WhatsApp for what changed in the phone's lists (names, read chats, pins) since the last time."""
+    return _call("POST", f"/accounts/{account_id}/resync", {}, timeout=60)
 
 
 def pairing_code(account_id: str, phone: str) -> dict:

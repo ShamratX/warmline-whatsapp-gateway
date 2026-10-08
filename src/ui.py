@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import mimetypes
 import ipaddress
 import re
 import secrets
@@ -27,6 +28,7 @@ import health
 import risk
 import service
 import stats
+import storage
 from config import ROOT, Config
 from texts import msg
 
@@ -37,7 +39,29 @@ AGENT_ENDPOINTS = {"index", "static_file", "favicon", "login", "logout", "api_me
                    "api_presence", "api_number_check", "api_number_start", "api_avatar", "api_msg_react", "api_msg_edit", "api_msg_delete",
                    "api_msg_star", "api_forward", "api_chat_action", "api_contact", "api_labels", "api_label_create",
                    "api_label_delete", "api_chat_labels", "api_send_place", "api_send_contact", "api_send_poll",
-                   "api_quick_replies", "api_starred", "api_mark_all_read", "api_load_older"}
+                   "api_quick_replies", "api_starred", "api_mark_all_read", "api_chat_numbers", "api_chat_new"}
+MEDIA_PREFIX = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{8}-")
+SHOW_AS_TEXT = {".txt", ".csv", ".tsv", ".log", ".md", ".json"}   # shown as plain text (never as a page)
+SAFE_TO_SHOW = {"image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "application/pdf"}
+
+
+def media_delivery(name: str) -> tuple[str, bool]:
+    """(content type, may be shown in the browser). Everything else, pages and scripts included, only downloads."""
+    ext = "." + name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    if ext in SHOW_AS_TEXT:
+        return "text/plain; charset=utf-8", True
+    mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    if mime in SAFE_TO_SHOW or mime.startswith(("audio/", "video/")):
+        return mime, True
+    return "application/octet-stream", False
+
+
+def content_disposition(kind: str, filename: str) -> str:
+    from urllib.parse import quote
+    ascii_name = re.sub(r'[^A-Za-z0-9._ -]+', "_", filename) or "file"
+    return f"{kind}; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename)}"
+
+
 USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{2,32}$")  # older logins by name
 EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,120}\.[^@\s]{2,24}$")
 _DUMMY_HASH = generate_password_hash("not-a-real-password", method="pbkdf2:sha256:600000")
@@ -366,6 +390,10 @@ def create_app(cfg: Config) -> Flask:
         db.audit("link_started", msg("audit_new_qr") if fresh else msg("audit_start_session"), account_id=aid)
         return ok(result)
 
+    @app.post("/api/accounts/<aid>/sync")
+    def api_account_sync(aid: str):
+        return ok(engine.sync_account(aid))
+
     @app.post("/api/accounts/<aid>/pair")
     def api_account_pair(aid: str):
         if db.get_account(aid) is None:
@@ -512,10 +540,15 @@ def create_app(cfg: Config) -> Flask:
     @app.get("/api/inbox")
     def api_inbox():
         label = request.args.get("label")
+        numbers = engine.inbox_numbers()
+        account = request.args.get("account", "")
+        if account not in {n["id"] for n in numbers}:
+            account = ""  # a number that is gone shows all numbers
         return ok({"items": engine.conversations(
             request.args.get("unread") == "1", request.args.get("q", ""), request.args.get("leads") == "1",
             label_id=int(label) if label and label.isdigit() else None,
-            favourites=request.args.get("favourites") == "1")})
+            favourites=request.args.get("favourites") == "1", account_id=account),
+            "numbers": numbers, "account": account})
 
     @app.get("/api/inbox/version")
     def api_inbox_version():
@@ -654,10 +687,6 @@ def create_app(cfg: Config) -> Flask:
     def api_mark_all_read():
         return ok({"chats": engine.mark_all_read()})
 
-    @app.post("/api/inbox/<path:phone>/load-older")
-    def api_load_older(phone: str):
-        return ok(engine.load_older(phone))
-
     @app.get("/api/checker")
     def api_checker():
         return ok(checker.status())
@@ -696,6 +725,15 @@ def create_app(cfg: Config) -> Flask:
         data = body()
         return ok(engine.start_chat(str(data.get("from") or ""), str(data.get("number") or "")))
 
+    @app.get("/api/chat-numbers")
+    def api_chat_numbers():
+        return ok({"numbers": engine.chat_numbers()})
+
+    @app.post("/api/chats/new")
+    def api_chat_new():
+        data = body()
+        return ok(engine.start_new_chat(str(data.get("account") or ""), str(data.get("number") or ""), str(data.get("name") or "")))
+
     @app.get("/api/presence/<path:phone>")
     def api_presence(phone: str):
         return ok(engine.presence(phone))
@@ -712,7 +750,22 @@ def create_app(cfg: Config) -> Flask:
         safe = secure_filename(name)
         if not safe or safe != name:
             abort(404)
-        return send_from_directory(cfg.uploads_dir / "media", safe)
+        mime, inline = media_delivery(safe)
+        wanted_save = request.args.get("download") == "1"
+        shown = MEDIA_PREFIX.sub("", safe)  # the file name the sender gave it (no time stamp in front)
+        if (cfg.uploads_dir / "media" / safe).is_file():
+            response = send_from_directory(cfg.uploads_dir / "media", safe, mimetype=mime,
+                                           as_attachment=wanted_save or not inline, download_name=shown)
+        else:
+            remote = storage.open_remote(safe, request.headers.get("Range"))  # the local copy was cleaned: the bucket has it
+            if remote is None:
+                abort(404)
+            status, headers, chunks = remote
+            headers["Content-Type"] = mime
+            headers["Content-Disposition"] = content_disposition("attachment" if wanted_save or not inline else "inline", shown)
+            response = Response(chunks, status=status, headers=headers)
+        response.headers["X-Content-Type-Options"] = "nosniff"  # a file is never run as a page
+        return response
 
     # --- settings --------------------------------------------------------------
 
@@ -726,6 +779,7 @@ def create_app(cfg: Config) -> Flask:
             "opt_out_phrases": db.get_json("opt_out_phrases"),
             "negative_words": db.get_json("negative_words"),
             "alerts": alerts.settings_public(),
+            "storage": storage.settings_public(cfg.uploads_dir / "media"),
             "dry_run": cfg.dry_run, "enabled": cfg.enabled,
         })
 
@@ -755,6 +809,33 @@ def create_app(cfg: Config) -> Flask:
     def api_alerts_save():
         alerts.save_settings(body())
         return ok(alerts.settings_public())
+
+    @app.post("/api/settings/storage")
+    def api_storage_save():
+        data = body()
+        if data.get("disconnect"):
+            storage.disconnect()
+            return ok({**storage.settings_public(cfg.uploads_dir / "media"), "message": msg("storage_disconnected")})
+        connection = str(data.get("connection") or "").strip()
+        try:
+            if connection:
+                storage.connect(connection, bool(data.get("migrate", True)))
+                message = msg("storage_connected")  # the background loop starts copying within 30 seconds
+            else:
+                storage.set_migrate(bool(data.get("migrate", True)))
+                message = ""
+        except storage.StorageError as exc:
+            raise ValueError(str(exc)) from None
+        return ok({**storage.settings_public(cfg.uploads_dir / "media"), "message": message})
+
+    @app.post("/api/settings/storage/clean")
+    def api_storage_clean():
+        try:
+            result = storage.clean_local(cfg.uploads_dir / "media")
+        except storage.StorageError as exc:
+            raise ValueError(str(exc)) from None
+        size = f"{result['bytes'] / 1048576:.1f} MB" if result["bytes"] < 1073741824 else f"{result['bytes'] / 1073741824:.2f} GB"
+        return ok({**storage.settings_public(cfg.uploads_dir / "media"), "message": msg("storage_cleaned", size=size, files=result["files"])})
 
     @app.post("/api/settings/alerts/test")
     def api_alerts_test():

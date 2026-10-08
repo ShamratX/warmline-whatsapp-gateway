@@ -94,15 +94,30 @@ function waFormat(text) {
   let html = esc(text)
   const blocks = []
   html = html.replace(/```([\s\S]+?)```/g, (_, code) => { blocks.push(code); return `\u0000${blocks.length - 1}\u0000` })
+  // Links (https://…, www.…) are kept aside first, so *bold* or _italic_ marks never break them and phone numbers in
+  // them are not picked up; only http and https are ever made clickable.
+  const links = []
+  html = html.replace(/\b((?:https?:\/\/|www\.)[^\s<]+)/gi, (url) => {
+    const trail = url.match(/(?:[.,!?:;'")\]]|&quot;|&#39;)+$/)?.[0] || ''
+    const clean = trail ? url.slice(0, -trail.length) : url
+    if (!clean || /^www\.$/i.test(clean)) return url
+    links.push(clean)
+    return `\u0001${links.length - 1}\u0001${trail}`
+  })
   for (const [mark, tag] of WA_MARKS) {
     const re = new RegExp(`${WA_EDGE_BEFORE}${mark}(?!\\s)([^\\n]*?[^\\s])${mark}${WA_EDGE_AFTER}`, 'g')
     html = html.replace(re, `$1<${tag}>$2</${tag}>`)
   }
   html = html.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code class="wa-mono">${blocks[Number(i)]}</code>`)
   // Phone numbers become links: click checks whether the number is on WhatsApp.
-  return html.replace(/(^|[^\w/.#&;+])(\+?\d[\d ()-]{6,18}\d)(?![\w])/g, (all, pre, num) => {
+  html = html.replace(/(^|[^\w/.#&;+])(\+?\d[\d ()-]{6,18}\d)(?![\w])/g, (all, pre, num) => {
     const n = num.replace(/\D/g, '').length
     return n >= 8 && n <= 15 ? `${pre}<a href="#" class="wa-num" data-num="${num.trim()}">${num}</a>` : all
+  })
+  return html.replace(/\u0001(\d+)\u0001/g, (_, i) => {
+    const shown = links[Number(i)]
+    const href = /^www\./i.test(shown) ? `https://${shown}` : shown
+    return `<a href="${href}" class="wa-link" target="_blank" rel="noopener noreferrer nofollow">${shown}</a>`
   })
 }
 // Same text without the markers (chat list preview).
@@ -175,6 +190,7 @@ const CONN = {
 // ---------- router ----------
 let timer = null
 let current = ''
+let shownPage = ''
 const routes = {
   overview: renderOverview, accounts: renderAccounts, campaigns: renderCampaigns,
   inbox: renderInbox, contacts: renderContacts, checker: renderChecker, settings: renderSettings,
@@ -192,6 +208,12 @@ async function route() {
   let name = routes[parts[0]] ? parts[0] : home
   if (me.role !== 'admin' && name !== 'inbox') name = 'inbox' // team logins answer chats only
   current = location.hash
+  if (name !== shownPage) { // a new page fades in (CSS .page-in); chat to chat inside the inbox does not
+    shownPage = name
+    view.classList.remove('page-in')
+    void view.offsetWidth
+    view.classList.add('page-in')
+  }
   // The main menu is always there. Inbox pages add the WhatsApp-style icon rail next to it.
   const chatMode = CHAT_PAGES.includes(name)
   document.body.classList.toggle('chat-mode', chatMode)
@@ -258,12 +280,22 @@ $('#profile-btn').addEventListener('click', (e) => {
   const r = e.currentTarget.getBoundingClientRect()
   const w = menu.offsetWidth, h = menu.offsetHeight
   menu.style.left = `${Math.max(8, Math.min(window.innerWidth - w - 8, r.right + 6))}px`
-  menu.style.top = `${Math.max(8, Math.min(window.innerHeight - h - 8, r.bottom - h))}px`
+  const bar = window.innerWidth <= 860 // phone: the button is in the bottom bar, so the menu opens upward from it
+  menu.style.top = `${Math.max(8, Math.min(window.innerHeight - h - 8, bar ? r.top - h - 8 : r.bottom - h))}px`
   $$('a.msg-item', menu).forEach((a) => a.addEventListener('click', () => menu.remove()))
   $('#logout', menu)?.addEventListener('click', async () => {
     await api('POST', '/api/logout', {})
     location.href = '/login'
   })
+})
+$('#rail-search').addEventListener('click', (e) => {
+  focusSearch = true
+  if (location.hash === '#/inbox') { // already on the chat list: no page change, just the cursor
+    e.preventDefault()
+    focusSearch = false
+    window.scrollTo(0, 0)
+    $('#q')?.focus()
+  }
 })
 $$('.rail a').forEach((a) => { a.title = a.querySelector('.nav-label')?.textContent || '' }) // the name when you point at an icon
 
@@ -273,6 +305,7 @@ function banners(o) {
   if (o.kill_switch) out.push(`<div class="banner danger"><b>${th('banner_kill_title')}</b><span class="grow">${th('banner_kill_text', { reason: esc(o.kill_reason) })}</span><button class="btn primary" id="kill-resume">${th('ov_resume')}</button></div>`)
   if (!o.gateway.gateway_ok) out.push(`<div class="banner danger"><b>${th('banner_link_title')}</b><span class="grow">${th('banner_link_text')}</span></div>`)
   if (!o.enabled) out.push(`<div class="banner danger"><b>${th('banner_disabled_title')}</b><span class="grow">${th('banner_disabled_text')}</span></div>`)
+  if (o.history_silent?.length) out.push(`<div class="banner warn"><b>${th('banner_history_title')}</b><span class="grow">${th('banner_history_text', { numbers: esc(o.history_silent.map((n) => n.label).join(', ')) })}</span><a class="btn small" href="#/accounts">${th('banner_history_button')}</a></div>`)
   if (o.worker?.last_error) out.push(`<div class="banner danger"><span class="grow">${esc(o.worker.last_error)}</span></div>`)
   return out.join('')
 }
@@ -320,6 +353,7 @@ function accountCard(a) {
     <div class="acc-top"><span class="acc-flag" title="${esc(a.country_name || '')}">${esc(a.country || '··')}</span>
       <div class="acc-id"><b class="acc-num">${esc(a.phone || a.label)}</b><span class="small muted">${esc(a.country_name || (a.phone ? '' : t('acc_country_unknown')))}</span></div>
       ${accountPill(a)}</div>
+    ${linked ? `<div class="acc-have small muted">${th('acc_have', { chats: a.chats, messages: a.messages })}${a.chats && a.chats_loaded < a.chats ? ` · <span class="loading-note">${th('acc_loading_old', { done: a.chats_loaded, total: a.chats })}</span>` : ''}</div>` : ''}
     ${a.has_limit ? `<div class="acc-limits small"><span>${th('acc_lim_daily', { used: a.sent_24h, cap: a.cap_today })}</span>
       <span>${a.followup_today != null ? th('acc_lim_fu', { used: a.followup_sent_24h, cap: a.followup_today }) : th('acc_lim_fu_free', { used: a.followup_sent_24h })}</span></div>` : ''}
     <div class="acc-actions">
@@ -327,6 +361,8 @@ function accountCard(a) {
       ${showCode ? `<button class="btn primary small" data-acc="${id}" data-do="qr">${th('acc_show_code')}</button>` : ''}
       ${red ? `<button class="btn primary small" data-acc="${id}" data-do="resume">${th('acc_checked_resume')}</button>` : ''}
       ${!a.has_limit && !red && !needsLink && !showCode ? `<button class="btn primary small" data-acc="${id}" data-do="settings">${th('acc_set_limit')}</button>` : ''}
+      ${linked && !needsLink && a.conn_state === 'connected' ? `<button class="btn small" data-acc="${id}" data-do="sync" title="${esc(t('acc_sync_hint'))}">${th('acc_sync')}</button>` : ''}
+      ${a.history_silent && !needsLink ? `<button class="btn small" data-acc="${id}" data-do="link" title="${esc(t('acc_relink_history_hint'))}">${th('acc_relink_history')}</button>` : ''}
       ${!red && a.mode === 'active' && linked && !needsLink ? `<button class="btn small" data-acc="${id}" data-do="pause">${th('acc_pause')}</button>` : ''}
       ${!red && a.mode === 'paused' ? `<button class="btn small" data-acc="${id}" data-do="unpause">${th('btn_resume')}</button>` : ''}
       ${a.plan && !a.manual ? `<a class="btn small" href="#/accounts/${encodeURIComponent(a.id)}/warmup">${th('wu_btn')}</a>` : ''}
@@ -356,7 +392,7 @@ function limitChart(steps, age) {
   line += ` L${x(span)},${y(prev)}`
   const area = `${line} L${x(span)},${H - pad} L${x(0)},${H - pad} Z`
   return `<svg class="limit-chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="${esc(t('lim_chart_label', { now, top, days }))}">
-    <path d="${area}" fill="var(--dash-s1, #2a78d6)" opacity=".12"/><path d="${line}" fill="none" stroke="var(--dash-s1, #2a78d6)" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></svg>
+    <path d="${area}" fill="var(--dash-s1, #8a5b00)" opacity=".12"/><path d="${line}" fill="none" stroke="var(--dash-s1, #8a5b00)" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></svg>
     <div class="limit-chart-foot small"><span>${th('lim_today', { n: now })}</span><span class="muted">${days ? th('lim_reach', { n: prev, d: days }) : th('lim_top_now')}</span></div>`
 }
 
@@ -525,8 +561,9 @@ function showQr(id) {
   drawSteps()
   const done = (phoneNo) => {
     clearInterval(poll)
-    $('#c-right', m.el).innerHTML = '<div class="qr-box"><div style="text-align:center;color:#128c4a;font-size:56px">✓</div></div>'
+    $('#c-right', m.el).innerHTML = '<div class="qr-box"><div style="text-align:center;color:var(--ok);font-size:56px">✓</div></div>'
     $('#qr-state', m.el).innerHTML = th('qr_connected', { phone: esc(phoneNo || '') })
+    setTimeout(m.close, 1500) // the tick is shown briefly, then the window closes by itself
   }
   const tick = async () => {
     try {
@@ -580,6 +617,25 @@ async function accountAction(btn, id, what) {
     return linkFlow(id, fresh)
   }
   if (what === 'qr') return showQr(id)
+  if (what === 'sync') {
+    const before = (await api('GET', '/api/accounts')).accounts.find((x) => x.id === id) || {}
+    const res = await act(btn, () => api('POST', `${path}/sync`, {}))
+    if (!res) return
+    toast(res.note ? t('acc_sync_partial') : t('acc_sync_started', { n: res.chats }))
+    // The chats are asked one by one: watch until they are all loaded (or 3 minutes), then say what came in.
+    const watch = Date.now()
+    const poll = setInterval(async () => {
+      try {
+        const now = (await api('GET', '/api/accounts')).accounts.find((x) => x.id === id)
+        if (!now) return clearInterval(poll)
+        if (now.chats_loaded >= now.chats || Date.now() - watch > 180000) {
+          clearInterval(poll)
+          toast(t('acc_sync_done', { chats: now.chats, messages: now.messages, newChats: now.chats - (before.chats || 0), newMessages: now.messages - (before.messages || 0) }))
+        }
+      } catch { clearInterval(poll) }
+    }, 5000)
+    return
+  }
   if (what === 'resume') {
     if (!(await confirmBox(t('resume_title'), th('resume_text'), t('btn_resume')))) return
     await act(btn, () => api('POST', `${path}/mode`, { mode: 'active' }), t('resume_done'))
@@ -1033,10 +1089,19 @@ function campaignSettings(box, r) {
 }
 
 // ---------- inbox ----------
+// A number in a list: "Label · +phone", or only the number when the label already is the number.
+function numberText(n) {
+  const digits = (x) => String(x || '').replace(/\D/g, '')
+  return n.phone && digits(n.label) !== digits(n.phone) ? `${n.label} · ${n.phone}` : (n.phone || n.label)
+}
 let inboxV = null   // last seen inbox version
+const drafts = new Map() // chat -> text typed but not sent: stays with its own chat, like WhatsApp
+let listScroll = 0       // scroll of the chat list, kept when another chat is picked
+let focusSearch = false   // the phone's Search icon: open the chat list and put the cursor in its search box
 let inflight = 0    // replies still being sent (their "sending…" bubble must not vanish)
 async function renderInbox(phone) {
-  const draft = $('#reply')?.value || ''
+  const listEl = $('.inbox-list')
+  if (listEl && listEl.offsetParent) listScroll = listEl.scrollTop
   const typing = document.activeElement?.id === 'reply'
   const searching = document.activeElement?.id === 'q'
   const prevTop = $('#msgs')?.scrollTop ?? 0
@@ -1049,25 +1114,29 @@ async function renderInbox(phone) {
   if (filter === 'fav') params.set('favourites', '1')
   if (filter === 'leads') params.set('leads', '1')
   if (filter.startsWith('label:')) params.set('label', filter.slice(6))
-  const [{ items }, { labels }] = await Promise.all([api('GET', `/api/inbox?${params}`), api('GET', '/api/labels')])
+  const pickedNumber = sessionStorage.getItem('inbox-account') || ''
+  if (pickedNumber) params.set('account', pickedNumber)
+  const [{ items, numbers, account: shownNumber }, { labels }] = await Promise.all([api('GET', `/api/inbox?${params}`), api('GET', '/api/labels')])
   inboxPhone = phone || ''
   const chips = [['all', t('flt_all')], ['unread', t('flt_unread')], ['fav', t('flt_fav')], ['leads', t('flt_leads')],
     ...labels.map((l) => [`label:${l.id}`, l.name, l.color])]
   view.innerHTML = `
     <div class="card inbox ${phone ? 'has-thread' : ''}">
-      <div class="inbox-list"><div class="list-head">
+      <div class="inbox-list"><div class="inbox-top"><div class="list-head">
           <h2 class="grow">${th('list_title')}</h2>
               <button type="button" class="icon-btn" id="list-menu-btn" aria-label="${th('list_menu')}" title="${th('list_menu')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="12" cy="5" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="19" r="1.8" fill="currentColor"/></svg></button>
               <button type="button" class="round-btn" id="new-chat-btn" aria-label="${th('list_new_chat')}" title="${th('list_new_chat')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button>
         </div><div class="inbox-tools">
+        ${numbers.length ? `<select id="inbox-acc" aria-label="${esc(t('inbox_number_label'))}"><option value="">${th('inbox_all_numbers')}</option>
+          ${numbers.map((n) => `<option value="${esc(n.id)}"${n.id === shownNumber ? ' selected' : ''}>${esc(numberText(n))}</option>`).join('')}</select>` : ''}
         <input type="text" id="q" placeholder="${th('inbox_search')}" value="${esc(q)}">
         <div class="filter-chips">${chips.map(([k, name, color]) => `<button type="button" class="filter-chip${filter === k ? ' on' : ''}" data-filter="${esc(k)}">${color ? `<span class="dot-color" style="background:${esc(color)}"></span>` : ''}${esc(name)}</button>`).join('')}
-          <button type="button" class="filter-chip add" id="new-list" title="${th('flt_new_list')}" aria-label="${th('flt_new_list')}">＋</button></div></div>
+          <button type="button" class="filter-chip add" id="new-list" title="${th('flt_new_list')}" aria-label="${th('flt_new_list')}">＋</button></div></div></div>
         ${items.length ? items.map((i) => `<a class="conv ${i.phone === phone ? 'on' : ''}" href="#/inbox/${encodeURIComponent(i.phone)}">
           ${avatarHtml(i.phone, i.name || i.phone, 46)}<div class="conv-body">
           <div class="conv-top"><b>${esc(i.name || i.phone)}</b><span class="small ${i.unread && !i.muted ? 'new' : 'muted'}">${esc(chatTime(i.last_at || i.last_in_at))}</span></div>
-          <div class="conv-text">${i.opted_out ? `<span class="pill bad plain">${th('inbox_said_stop')}</span> ` : ''}${i.last_dir === 'out' && i.last_status ? `${ticksHtml(i.last_status)} ` : ''}${esc(waPlain(i.last_text))}</div>
-          <div class="small muted conv-meta">${esc(i.account || '')}${i.campaign ? ` · ${esc(i.campaign)}` : ` · <span class="pill plain">${th('inbox_not_lead')}</span>`}${i.labels.map((l) => ` <span class="list-tag" style="--c:${esc(l.color)}">${esc(l.name)}</span>`).join('')}</div></div>
+          <div class="conv-text">${i.opted_out ? `<span class="pill bad plain">${th('inbox_said_stop')}</span> ` : ''}${i.last_dir === 'out' && i.last_status ? `${ticksHtml(i.last_status)} ` : ''}${drafts.has(i.phone) && i.phone !== phone ? `<span class="draft">${th('inbox_draft')}</span> ${esc(drafts.get(i.phone))}` : esc(waPlain(i.last_text))}</div>
+          <div class="small muted conv-meta">${esc(i.account || '')}${i.campaign ? ` · ${esc(i.campaign)}` : ''}${i.labels.map((l) => ` <span class="list-tag" style="--c:${esc(l.color)}">${esc(l.name)}</span>`).join('')}</div></div>
           <div class="conv-side">${i.pinned ? `<span title="${th('conv_pinned')}">📌</span>` : ''}${i.muted ? `<span title="${th('conv_muted')}">🔇</span>` : ''}${i.unread ? `<span class="badge${i.muted ? ' quiet' : ''}">${i.unread}</span>` : ''}</div>
           <button type="button" class="conv-menu-btn" data-conv-menu="${esc(i.phone)}" aria-label="${th('conv_menu')}"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="m7 10 5 5 5-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button></a>`).join('')
           : `<div class="empty">${filter === 'all' && !q ? th('inbox_empty') : th('inbox_none_filter')}</div>`}
@@ -1075,8 +1144,9 @@ async function renderInbox(phone) {
       <div class="thread" id="thread">${phone ? '<div class="empty"><div class="spinner" style="margin:auto"></div></div>' : `<div class="empty">${th('inbox_pick')}</div>`}</div>
     </div>`
   let searchTimer = null
-  $('#q').addEventListener('input', (e) => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { sessionStorage.setItem('inbox-q', e.target.value); renderInbox(phone) }, 350) })
-  $$('[data-filter]').forEach((b) => b.addEventListener('click', () => { sessionStorage.setItem('inbox-filter', b.dataset.filter); renderInbox(phone) }))
+  $('#q').addEventListener('input', (e) => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { sessionStorage.setItem('inbox-q', e.target.value); listScroll = 0; renderInbox(phone) }, 350) })
+  $('#inbox-acc')?.addEventListener('change', (e) => { sessionStorage.setItem('inbox-account', e.target.value); listScroll = 0; renderInbox(phone) })
+  $$('[data-filter]').forEach((b) => b.addEventListener('click', () => { sessionStorage.setItem('inbox-filter', b.dataset.filter); listScroll = 0; renderInbox(phone) }))
   $('#new-list')?.addEventListener('click', () => labelsModal(null, []))
   $('#new-chat-btn')?.addEventListener('click', () => newChatModal(items))
   $('#list-menu-btn')?.addEventListener('click', (e) => {
@@ -1095,8 +1165,9 @@ async function renderInbox(phone) {
     const c = byPhone.get(button.dataset.convMenu)
     popMenu(button, chatEntries(c, false), (action) => runChatAction(c.phone, action, { name: c.name || c.phone, labels: c.labels }))
   })
+  $('.inbox-list').scrollTop = listScroll
   if (phone) await renderThread(phone)
-  if (draft && $('#reply')) { $('#reply').value = draft; $('#reply').dispatchEvent(new Event('input')) }
+  if (focusSearch) { focusSearch = false; if (!phone) { window.scrollTo(0, 0); $('#q')?.focus() } }
   if (typing) $('#reply')?.focus()
   if (searching) { const q2 = $('#q'); q2.focus(); q2.setSelectionRange(q2.value.length, q2.value.length) }
   if (scrolled && $('#msgs')) $('#msgs').scrollTop = prevTop
@@ -1107,7 +1178,8 @@ async function renderInbox(phone) {
   timer = setInterval(async () => {
     // never redraw while recording a voice message or with a file waiting to be sent
     const busy = $('#rec-bar') && !$('#rec-bar').hidden || $('#attach-preview') && !$('#attach-preview').hidden
-    if (location.hash !== hash || inflight || busy || document.querySelector('.modal-bg')) return
+    // never redraw while a message menu or chat menu is open: the redraw would close it before the click lands
+    if (location.hash !== hash || inflight || busy || document.querySelector('.modal-bg, .msg-menu:not([hidden]), .pop-menu')) return
     const res = await api('GET', '/api/inbox/version').catch(() => null)
     if (!res) return
     if (inboxV !== null && res.v !== inboxV) { inboxV = res.v; await renderInbox(phone).catch(() => {}) }
@@ -1120,23 +1192,164 @@ const EMOJI = ['😀', '😁', '😂', '🤣', '😊', '😇', '🙂', '😉', '
   '👏', '🙌', '💪', '👋', '👀', '❤️', '🧡', '💛', '💚', '💙', '💜', '🖤', '💯', '🔥', '✨', '⭐', '🎉', '🎁',
   '✅', '❌', '⚠️', '❓', '❗', '💬', '📞', '📍', '📅', '⏰', '💰', '💵', '🛒', '📦', '🚚', '🏠', '🍕', '☕']
 
+// A photo opens on top of the page, like WhatsApp: arrows or swipe keys go through the photos of that chat or list.
+document.addEventListener('click', (e) => {
+  const link = e.target.closest('a.lb')
+  if (!link || e.metaKey || e.ctrlKey || e.shiftKey) return
+  e.preventDefault()
+  const group = link.closest('#msgs, .media-grid') || document
+  const links = [...group.querySelectorAll('a.lb')]
+  let at = Math.max(0, links.indexOf(link))
+  const box = document.createElement('div')
+  box.className = 'viewer'
+  box.setAttribute('role', 'dialog')
+  box.setAttribute('aria-modal', 'true')
+  box.innerHTML = `<div class="viewer-bar"><span class="small" id="v-count"></span>
+      <a class="icon-btn" id="v-save" download aria-label="${th('viewer_save')}" title="${th('viewer_save')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 4v10m0 0-4-4m4 4 4-4M5 19h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></a>
+      <button type="button" class="icon-btn" id="v-close" aria-label="${th('btn_close')}" title="${th('btn_close')}">✕</button></div>
+    <button type="button" class="viewer-nav prev" id="v-prev" aria-label="${th('viewer_prev')}">‹</button>
+    <img class="viewer-img" id="v-img" alt="">
+    <button type="button" class="viewer-nav next" id="v-next" aria-label="${th('viewer_next')}">›</button>`
+  document.body.appendChild(box)
+  const show = () => {
+    const src = links[at].getAttribute('href')
+    $('#v-img', box).src = src
+    $('#v-save', box).href = src
+    $('#v-save', box).setAttribute('download', decodeURIComponent(src.split('/').pop()).replace(/^\d{8}-\d{6}-[0-9a-f]{8}-/, ''))
+    $('#v-count', box).textContent = links.length > 1 ? `${at + 1} / ${links.length}` : ''
+    $('#v-prev', box).hidden = at === 0
+    $('#v-next', box).hidden = at === links.length - 1
+  }
+  const step = (d) => { at = Math.min(links.length - 1, Math.max(0, at + d)); show() }
+  const close = () => { document.removeEventListener('keydown', onKey, true); box.remove() }
+  const onKey = (k) => {
+    if (k.key === 'Escape') { k.stopPropagation(); close() }
+    else if (k.key === 'ArrowLeft') step(-1)
+    else if (k.key === 'ArrowRight') step(1)
+  }
+  document.addEventListener('keydown', onKey, true)
+  $('#v-close', box).addEventListener('click', close)
+  $('#v-prev', box).addEventListener('click', (ev) => { ev.stopPropagation(); step(-1) })
+  $('#v-next', box).addEventListener('click', (ev) => { ev.stopPropagation(); step(1) })
+  box.addEventListener('click', (ev) => { if (ev.target === box) close() })
+  show()
+  $('#v-close', box).focus()
+})
+
+// What kind of file a document is, from its name: a coloured badge and a plain name for it.
+const DOC_KINDS = [
+  [['csv', 'tsv'], 'sheet', 'doc_t_csv'], [['xls', 'xlsx', 'xlsm', 'xlsb', 'ods', 'numbers'], 'sheet', 'doc_t_excel'],
+  [['doc', 'docx', 'odt', 'rtf', 'pages'], 'word', 'doc_t_word'], [['ppt', 'pptx', 'odp', 'key'], 'slides', 'doc_t_ppt'],
+  [['pdf'], 'pdf', 'doc_t_pdf'], [['txt', 'log', 'md'], 'text', 'doc_t_text'],
+  [['zip', 'rar', '7z', 'tar', 'gz'], 'zip', 'doc_t_zip'], [['json', 'xml', 'html', 'htm'], 'text', 'doc_t_code'],
+]
+const TEXT_PREVIEW = ['csv', 'tsv', 'txt', 'log', 'md', 'json']
+const docName = (name) => name.replace(/^\d{8}-\d{6}-[0-9a-f]{8}-/, '')
+const docExt = (name) => (docName(name).includes('.') ? docName(name).split('.').pop().toLowerCase() : '')
+function fmtBytes(n) {
+  if (n === null || n === undefined) return ''
+  if (n < 1024) return `${n} B`
+  if (n < 1048576) return `${Math.max(1, Math.round(n / 1024))} KB`
+  return n < 1073741824 ? `${(n / 1048576).toFixed(1)} MB` : `${(n / 1073741824).toFixed(2)} GB`
+}
+function docKind(name) {
+  const ext = docExt(name)
+  const hit = DOC_KINDS.find(([list]) => list.includes(ext))
+  return { ext, cls: hit ? hit[1] : 'file', label: hit ? t(hit[2]) : ext ? t('doc_t_file', { ext: ext.toUpperCase() }) : t('doc_t_unknown') }
+}
+// A document like in WhatsApp: type badge, name, "what kind of file · size", and two actions: Open and Save.
+function docHtml(name, size, sending = false) {
+  const k = docKind(name)
+  const info = [k.label, fmtBytes(size)].filter(Boolean).join(' · ')
+  return `<div class="doc-card"><span class="doc-badge dk-${k.cls}" aria-hidden="true">${esc((k.ext || 'file').slice(0, 4).toUpperCase())}</span>
+    <span class="doc-info"><b class="doc-name" title="${esc(docName(name))}">${esc(docName(name))}</b><span class="small muted">${esc(info)}</span></span>
+    ${sending ? '' : `<span class="doc-actions"><button type="button" class="btn small" data-doc-open="${esc(name)}">${th('doc_open')}</button>
+      <a class="btn small" href="/api/media/${encodeURIComponent(name)}?download=1" download="${esc(docName(name))}">${th('doc_save')}</a></span>`}</div>`
+}
+function parseCsv(text, delim) {
+  const rows = []
+  let row = [], cell = '', quoted = false
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]
+    if (quoted) {
+      if (c === '"' && text[i + 1] === '"') { cell += '"'; i++ } else if (c === '"') quoted = false
+      else cell += c
+    } else if (c === '"') quoted = true
+    else if (c === delim) { row.push(cell); cell = '' }
+    else if (c === '\n' || c === '\r') {
+      if (c === '\r' && text[i + 1] === '\n') i++
+      row.push(cell); cell = ''
+      if (row.length > 1 || row[0] !== '') rows.push(row)
+      row = []
+    } else cell += c
+  }
+  if (cell !== '' || row.length) { row.push(cell); rows.push(row) }
+  return rows
+}
+// "Open": CSV and text files and PDFs show right here; Excel, Word and the rest cannot be shown by a browser, so they
+// are saved and open in their own app.
+document.addEventListener('click', async (e) => {
+  const btn = e.target.closest('[data-doc-open]')
+  if (!btn) return
+  const name = btn.dataset.docOpen
+  const k = docKind(name)
+  const src = `/api/media/${encodeURIComponent(name)}`
+  const save = `<a class="btn" href="${src}?download=1" download="${esc(docName(name))}">${th('doc_save')}</a>`
+  if (k.ext === 'pdf') {
+    modal(`<h2 class="doc-title">${esc(docName(name))}</h2><iframe class="doc-frame" src="${src}" title="${esc(docName(name))}"></iframe>
+      <div class="actions">${save}<button class="btn" data-close>${th('btn_close')}</button></div>`).el.querySelector('.modal').classList.add('wide')
+    return
+  }
+  if (!TEXT_PREVIEW.includes(k.ext)) {
+    const a = document.createElement('a')
+    a.href = `${src}?download=1`
+    a.download = docName(name)
+    a.click()
+    toast(t('doc_saved_open_with'))
+    return
+  }
+  btn.disabled = true
+  try {
+    const res = await fetch(src)
+    if (!res.ok) throw new Error(t('doc_open_failed'))
+    const size = Number(res.headers.get('Content-Length')) || 0
+    if (size > 1500000) throw new Error(t('doc_too_big'))
+    const text = await res.text()
+    let body
+    if (k.ext === 'csv' || k.ext === 'tsv') {
+      const first = text.split(/\r?\n/, 1)[0]
+      const delim = k.ext === 'tsv' ? '\t' : [',', ';', '\t'].map((d) => [d, first.split(d).length]).sort((x, y) => y[1] - x[1])[0][0]
+      const rows = parseCsv(text, delim)
+      const cut = rows.length > 300
+      const cells = (r, tag) => r.map((c) => `<${tag}>${esc(c)}</${tag}>`).join('')
+      body = `<div class="tw doc-sheet-wrap"><table class="doc-table"><thead><tr>${cells(rows[0] || [], 'th')}</tr></thead>
+        <tbody>${rows.slice(1, 300).map((r) => `<tr>${cells(r, 'td')}</tr>`).join('')}</tbody></table></div>
+        ${cut ? `<p class="small muted">${th('doc_rows_cut', { n: 300 })}</p>` : ''}`
+    } else body = `<pre class="doc-text">${esc(text)}</pre>`
+    modal(`<h2 class="doc-title">${esc(docName(name))}</h2>${body}<div class="actions">${save}<button class="btn" data-close>${th('btn_close')}</button></div>`).el.querySelector('.modal').classList.add('wide')
+  } catch (err) {
+    toast(err.message, true)
+  } finally {
+    btn.disabled = false
+  }
+})
+
 // Photo / video / document inside a chat bubble (saved file, or a local file still sending).
-function mediaHtml(name, type, localFile) {
+function mediaHtml(name, type, localFile, size) {
   if (localFile) {
     const url = URL.createObjectURL(localFile)
     if (localFile.type.startsWith('image/')) return `<img class="bubble-media" src="${url}" alt="">`
     if (localFile.type.startsWith('video/')) return `<video class="bubble-media" src="${url}" controls></video>`
     if (localFile.type.startsWith('audio/')) return `<audio class="bubble-audio" src="${url}" controls></audio>`
-    return `<div class="bubble-doc">📄 ${esc(localFile.name)}</div>`
+    return docHtml(localFile.name, localFile.size, true)
   }
   if (!name) return ''
   const src = `/api/media/${encodeURIComponent(name)}`
   if (type === 'sticker') return `<img class="bubble-media sticker" src="${src}" alt="${th('media_photo_alt')}">`
-  if (type === 'image') return `<a href="${src}" target="_blank" rel="noopener"><img class="bubble-media" src="${src}" alt="${th('media_photo_alt')}"></a>`
+  if (type === 'image') return `<a class="lb" href="${src}"><img class="bubble-media" src="${src}" alt="${th('media_photo_alt')}"></a>`
   if (type === 'video') return `<video class="bubble-media" src="${src}" controls preload="metadata"></video>`
   if (type === 'voice' || type === 'audio') return `<audio class="bubble-audio" src="${src}" controls preload="metadata"></audio>`
-  const shown = name.replace(/^\d{8}-\d{6}-[0-9a-f]{8}-/, '')
-  return `<a class="bubble-doc" href="${src}" target="_blank" rel="noopener">📄 ${esc(shown)}</a>`
+  return docHtml(name, size)
 }
 
 // Ticks like WhatsApp: clock = sending, one grey tick = sent, two grey = delivered, two blue = read.
@@ -1179,7 +1392,7 @@ function bubbleHtml(m) {
   const reaction = m.reaction_them || m.reaction_me
   const body = m.deleted
     ? `<div class="text deleted">${esc(out ? t('th_deleted_you') : t('th_deleted_them'))}</div>`
-    : `${m.quote_text ? `<div class="quote">${esc(m.quote_text)}</div>` : ''}${mediaHtml(m.media, m.media_type)}${m.text ? `<div class="text">${waFormat(m.text)}</div>` : ''}`
+    : `${m.quote_text ? `<div class="quote">${esc(m.quote_text)}</div>` : ''}${mediaHtml(m.media, m.media_type, undefined, m.media_size)}${m.text ? `<div class="text">${waFormat(m.text)}</div>` : ''}`
   return `<div class="bubble ${out ? 'out' : ''}${reaction ? ' has-reaction' : ''}" data-id="${m.id ?? ''}">
     ${m.id ? `<button type="button" class="bubble-menu-btn" data-menu="${m.id}" aria-label="${esc(t('menu_open'))}"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="m7 10 5 5 5-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>` : ''}${body}
     <div class="meta">${m.starred ? '<span class="star" aria-hidden="true">★</span> ' : ''}${m.edited && !m.deleted ? `${esc(t('th_edited'))} · ` : ''}${esc(clock(m.at))}${out && !m.deleted ? ticksHtml(m.status) : ''}</div>
@@ -1240,20 +1453,56 @@ async function runChatAction(phone, action, ctx = {}) {
   else refresh()
 }
 
-// "+" next to Chats: pick a chat. (New people are messaged by campaigns; this dashboard answers people who wrote.)
-function newChatModal(items) {
-  modal(`<h2>${th('newchat_title')}</h2><p class="muted">${th('newchat_text')}</p>
-    <input type="text" id="nc-q" placeholder="${th('newchat_search')}" autocomplete="off">
-    <div class="fw-list">${items.map((i) => `<a class="fw-row" href="#/inbox/${encodeURIComponent(i.phone)}" data-key="${esc(`${i.name || ''} ${i.phone}`.toLowerCase())}">${avatarHtml(i.phone, i.name || i.phone, 34)}<span class="grow">${esc(i.name || i.phone)}<span class="small muted"> ${esc(i.phone)}</span></span></a>`).join('')}</div>
+// "+" next to Chats: search your chats, or type a full number to start a new chat from the number you pick.
+async function newChatModal(items) {
+  let numbers = []
+  try { numbers = (await api('GET', '/api/chat-numbers')).numbers } catch { /* the form then says no number is online */ }
+  let last = ''
+  try { last = localStorage.getItem('newchat-account') || '' } catch { /* private window */ }
+  const picked = numbers.find((n) => n.id === last) || numbers[0]
+  const digitsOf = (x) => String(x).replace(/\D/g, '')
+  modal(`<h2>${th('newchat_title')}</h2>
+    ${numbers.length ? `<label class="f">${th('newchat_from')}<select id="nc-acc">${numbers.map((n) => `<option value="${esc(n.id)}"${picked && n.id === picked.id ? ' selected' : ''}>${esc(numberText(n))}</option>`).join('')}</select></label>`
+    : ''}
+    <div class="search-field"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6"/><path d="m15 15 5 5"/></svg>
+      <input type="text" id="nc-q" placeholder="${esc(t('newchat_search'))}" aria-label="${esc(t('newchat_search'))}" autocomplete="off"></div>
+    <div class="fw-list">
+      <button type="button" class="fw-row" id="nc-new" hidden><span class="avatar-plain" aria-hidden="true">+</span><span class="grow"><b id="nc-new-text"></b><span class="small muted" id="nc-new-from"></span></span></button>
+      ${items.map((i) => `<a class="fw-row" href="#/inbox/${encodeURIComponent(i.phone)}" data-key="${esc(`${i.name || ''} ${i.phone} @${i.username || ''}`.toLowerCase())}" data-digits="${esc(digitsOf(i.phone))}">${avatarHtml(i.phone, i.name || i.phone, 34)}<span class="grow">${esc(i.name || i.phone)}<span class="small muted"> ${esc(i.phone)}${i.username ? ` · @${esc(i.username)}` : ''}</span></span></a>`).join('')}</div>
     <p class="muted" id="nc-none" hidden>${th('newchat_none')}</p>
+    <p class="small muted" id="nc-hint" hidden>${th('newchat_hint')}</p>
     <div class="actions"><button class="btn" data-close>${th('btn_close')}</button></div>`,
   (el, close) => {
-    $('#nc-q', el).addEventListener('input', (e) => {
-      const q = e.target.value.trim().toLowerCase()
-      $$('.fw-row', el).forEach((row) => { row.hidden = Boolean(q) && !row.dataset.key.includes(q) })
-      $('#nc-none', el).hidden = !q || $$('.fw-row', el).some((row) => !row.hidden)
+    const input = $('#nc-q', el)
+    const box = $('#nc-new', el)
+    const fromLabel = () => { const o = $('#nc-acc', el)?.selectedOptions[0]; return o ? o.textContent : '' }
+    const refresh = () => {
+      const q = input.value.trim().toLowerCase().replace(/^@/, '@')
+      $$('a.fw-row', el).forEach((row) => { row.hidden = Boolean(q) && !row.dataset.key.includes(q) })
+      const digits = digitsOf(q)
+      const isNumber = numbers.length > 0 && digits.length >= 7 && /^[+\d\s()-]+$/.test(q)
+      const matches = $$('a.fw-row', el).some((row) => !row.hidden) // a number that already matches a chat just lists that chat
+      box.hidden = !(isNumber && !matches)
+      $('#nc-hint', el).hidden = box.hidden
+      if (!box.hidden) {
+        $('#nc-new-text', el).textContent = t('newchat_message_number', { number: input.value.trim() })
+        $('#nc-new-from', el).textContent = ` ${t('newchat_message_from', { account: fromLabel() })}`
+      }
+      $('#nc-none', el).hidden = !q || box.hidden === false || $$('a.fw-row', el).some((row) => !row.hidden)
+    }
+    input.addEventListener('input', refresh)
+    $('#nc-acc', el)?.addEventListener('change', refresh)
+    box.addEventListener('click', async () => {
+      const account = $('#nc-acc', el).value
+      const res = await act(box, () => api('POST', '/api/chats/new', { account, number: input.value }))
+      if (!res) return
+      try { localStorage.setItem('newchat-account', account) } catch { /* private window */ }
+      if (res.message) toast(res.message)
+      close()
+      location.hash = `#/inbox/${encodeURIComponent(res.phone)}`
     })
-    $$('.fw-row', el).forEach((row) => row.addEventListener('click', close))
+    $$('a.fw-row', el).forEach((row) => row.addEventListener('click', close))
+    input.focus()
   })
 }
 
@@ -1299,7 +1548,7 @@ async function labelsModal(phone, current) {
     ${phone ? `<div class="lists">${labels.length ? labels.map((l) => `<label class="list-row"><input type="checkbox" value="${l.id}" ${current.includes(l.id) ? 'checked' : ''}><span class="dot-color" style="background:${esc(l.color)}"></span><span class="grow">${esc(l.name)}</span>
       <button type="button" class="btn ghost small" data-del-list="${l.id}" data-name="${esc(l.name)}" title="${th('lists_delete')}" aria-label="${th('lists_delete')}">✕</button></label>`).join('') : `<p class="muted">${th('lists_none')}</p>`}</div>` : ''}
     ${phone ? '' : `<div class="small muted" style="margin-top:10px">${th('lists_add_chats')}</div><div class="fw-list" id="list-chats">${chats.map((i) => `<label class="fw-row"><input type="checkbox" value="${esc(i.phone)}">${avatarHtml(i.phone, i.name || i.phone, 34)}<span class="grow">${esc(i.name || i.phone)}<span class="small muted"> ${esc(i.phone)}</span></span></label>`).join('')}</div>`}
-    <div class="row" style="gap:8px;margin-top:10px"><input type="text" id="new-list-name" placeholder="${th('lists_new')}" maxlength="30"><input type="color" id="new-list-color" value="#25d366"><button type="button" class="btn small" id="add-list">${th('lists_add')}</button></div>
+    <div class="row" style="gap:8px;margin-top:10px"><input type="text" id="new-list-name" placeholder="${th('lists_new')}" maxlength="30"><input type="color" id="new-list-color" value="#d69a1e"><button type="button" class="btn small" id="add-list">${th('lists_add')}</button></div>
     <div class="actions"><button class="btn" data-close>${th('btn_cancel')}</button>${phone ? `<button class="btn primary" id="lists-save">${th('btn_save')}</button>` : ''}</div>`,
   (el, close) => {
     const checked = () => $$('.lists input:checked', el).map((c) => Number(c.value))
@@ -1338,6 +1587,7 @@ async function infoModal(phone) {
   const c = await api('GET', `/api/contact/${encodeURIComponent(phone)}`)
   modal(`<div class="info-card">${avatarHtml(c.phone, c.name || c.phone, 84)}
     <h2>${esc(c.name || c.phone)}</h2><div class="muted">${esc(c.phone)}</div>
+    ${c.push_name && c.push_name !== c.name ? `<div class="small muted">~ ${esc(c.push_name)}</div>` : ''}
     <div class="small muted" style="margin-top:8px">${th('info_about')}</div>
     <p class="info-about">${c.about ? esc(c.about) : `<span class="muted">${th('info_about_none')}</span>`}</p></div>
     <div class="info-rows small">
@@ -1371,8 +1621,8 @@ async function renderThread(phone) {
   const defaultLine = tx('pres_default', { phone: esc(th.phone), account: esc(th.account || '—') })
   const canReply = !th.opted_out && !th.blocked && th.conn_state === 'connected'
   box.innerHTML = `
-    <div class="thread-head"><a class="btn ghost small back" href="#/inbox">←</a>${avatarHtml(th.phone, th.name || th.phone, 40)}
-      <div class="grow"><b>${esc(th.name || th.phone)}</b><div class="small muted" id="presence-line">${defaultLine}</div></div>
+    <div class="thread-head"><a class="btn ghost small back" href="#/inbox">←</a><button type="button" class="head-info" id="head-info" aria-label="${tx('chat_info')}" title="${tx('chat_info')}">${avatarHtml(th.phone, th.name || th.phone, 40)}</button>
+      <div class="grow head-info" id="head-info-text" role="button" tabindex="0" title="${tx('chat_info')}"><b>${esc(th.name || th.phone)}</b><div class="small muted" id="presence-line">${defaultLine}</div></div>
       ${th.opted_out ? `<span class="pill bad">${tx('th_said_stop')}</span>` : ''}
       <button type="button" class="list-btn" id="add-list-btn" aria-haspopup="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h14v17l-7-4-7 4z"/></svg><span>${tx('add_to_list')}</span><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="m7 10 5 5 5-5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
       <button type="button" class="icon-btn" id="chat-search-btn" aria-label="${tx('search_chat')}" title="${tx('search_chat')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6" fill="none" stroke="currentColor" stroke-width="2"/><path d="m15 15 5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
@@ -1380,7 +1630,7 @@ async function renderThread(phone) {
     <div class="chat-search" id="chat-search" hidden><input type="text" id="cs-input" placeholder="${tx('search_placeholder')}" autocomplete="off"><span class="small muted" id="cs-count"></span>
       <button type="button" class="icon-btn" id="cs-prev" aria-label="${tx('search_prev')}">↑</button><button type="button" class="icon-btn" id="cs-next" aria-label="${tx('search_next')}">↓</button>
       <button type="button" class="icon-btn" id="cs-close" aria-label="${tx('search_close')}">✕</button></div>
-    <div class="msgs" id="msgs"><div class="older-row"><button type="button" class="btn small" id="older-btn">${tx('older_button')}</button></div>${bubblesHtml(th.messages)}</div>
+    <div class="msgs" id="msgs">${bubblesHtml(th.messages)}</div>
     <div class="compose">${th.opted_out ? `<p class="small" style="color:var(--danger);margin:0">${tx('th_opted_out')}</p>`
       : th.blocked ? `<p class="small row" style="color:var(--warn);margin:0">${tx('th_blocked')} <button type="button" class="btn small" id="unblock-btn">${tx('th_unblock')}</button></p>`
       : th.conn_state !== 'connected' ? `<p class="small" style="color:var(--warn);margin:0">${tx('th_not_connected', { account: esc(th.account || t('th_the_account')) })}</p>` : ''}
@@ -1442,8 +1692,14 @@ async function renderThread(phone) {
     $('#send').hidden = !showSend
     $('#mic').hidden = showSend
   }
-  const grow = () => { input.style.height = 'auto'; input.style.height = `${Math.min(input.scrollHeight, 140)}px`; swap() }
+  const grow = () => {
+    input.style.height = 'auto'
+    input.style.height = `${Math.min(input.scrollHeight, 140)}px`
+    if (input.value) drafts.set(phone, input.value); else drafts.delete(phone)
+    swap()
+  }
   input.addEventListener('input', grow)
+  if (drafts.has(phone)) { input.value = drafts.get(phone); grow() }
   // Instant: the message shows right away as "sending…", goes out in the background,
   // and turns into a normal message (or "not sent") when the server answers.
   // + menu, emoji panel, chosen file
@@ -1575,7 +1831,11 @@ async function renderThread(phone) {
     }
     request
       .finally(() => { inflight -= 1 })
-      .then(() => { $('.ticks', bubble).outerHTML = ticksHtml('server_ack') })
+      .then(() => {
+        $('.ticks', bubble).outerHTML = ticksHtml('server_ack')
+        // the real message replaces this temporary bubble, so its menu (reply, delete ...) is there at once
+        setTimeout(() => { if (inboxPhone === phone && location.hash.startsWith('#/inbox/')) renderInbox(phone) }, 400)
+      })
       .catch((err) => {
         $('.meta', bubble).innerHTML = `<span style="color:var(--danger)">${tx('th_not_sent')}</span>${ticksHtml('error')}`
         toast(err.message, true)
@@ -1731,8 +1991,11 @@ async function renderThread(phone) {
         if (await act(e.target, () => api('POST', `/api/messages/${m.id}/edit`, { text: $('#edit-text', el).value }))) { close(); refreshChat() }
       }))
     } else if (what === 'delete') {
-      const own = m.direction === 'out' && m.wa_id && canReply && !m.deleted
+      const mine = m.direction === 'out' && m.wa_id && !m.deleted
+      const recent = Date.now() - new Date(m.at).getTime() <= 60 * 3600 * 1000 // WhatsApp allows it for about 2 days
+      const own = mine && canReply && recent
       modal(`<h2>${tx('del_title')}</h2><p class="muted">${tx('del_text')}</p>
+        ${mine && !own ? `<p class="small muted">${tx(recent ? 'del_everyone_offline' : 'del_everyone_too_old')}</p>` : ''}
         <div class="actions"><button class="btn" data-close>${tx('btn_cancel')}</button><button class="btn" id="del-me">${tx('del_me')}</button>
         ${own ? `<button class="btn danger solid" id="del-all">${tx('del_everyone')}</button>` : ''}</div>`,
       (el, close) => {
@@ -1803,14 +2066,10 @@ async function renderThread(phone) {
     }))
   })
   // "Add to list": tick or untick the lists of this chat right here
-  // Older messages: the phone sends them a few seconds later; the live refresh then shows them.
-  $('#older-btn').addEventListener('click', async (e) => {
-    const btn = e.currentTarget
-    btn.textContent = t('older_asking')
-    const done = await act(btn, () => api('POST', `/api/inbox/${encodeURIComponent(phone)}/load-older`, {}), t('older_sent'))
-    setTimeout(() => { btn.textContent = t('older_button'); btn.disabled = false }, done ? 15000 : 0)
-    if (done) btn.disabled = true
-  })
+  const openInfo = () => infoModal(phone)
+  $('#head-info').addEventListener('click', openInfo)
+  $('#head-info-text').addEventListener('click', openInfo)
+  $('#head-info-text').addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openInfo() } })
   $('#add-list-btn').addEventListener('click', async (e) => {
     e.stopPropagation()
     $$('.pop-menu').forEach((m) => m.remove())
@@ -1871,10 +2130,10 @@ async function renderMedia() {
     <div class="filter-chips" style="margin-bottom:12px">${tabs.map((k) => `<button type="button" class="filter-chip${kind === k ? ' on' : ''}" data-kind="${k}">${esc(t(`mtab_${k}`))}</button>`).join('')}</div>
     ${items.length ? `<div class="media-grid">${items.map((m) => {
     const src = `/api/media/${encodeURIComponent(m.media)}`
-    const shown = m.media_type === 'image' || m.media_type === 'sticker' ? `<a href="${src}" target="_blank" rel="noopener"><img src="${src}" alt="" loading="lazy"></a>`
+    const shown = m.media_type === 'image' || m.media_type === 'sticker' ? `<a class="lb" href="${src}"><img src="${src}" alt="" loading="lazy"></a>`
       : m.media_type === 'video' ? `<video src="${src}" controls preload="metadata"></video>`
         : m.media_type === 'voice' || m.media_type === 'audio' ? `<audio src="${src}" controls preload="none"></audio>`
-          : `<a class="bubble-doc" href="${src}" target="_blank" rel="noopener">📄 ${esc(m.media.replace(/^\d{8}-\d{6}-[0-9a-f]{8}-/, ''))}</a>`
+          : docHtml(m.media, m.media_size)
     return `<div class="media-card"><div class="media-view">${shown}</div>
         <div class="small muted">${esc(m.name || m.phone)} · ${esc(when(m.at))}</div>
         <a class="small" href="#/inbox/${encodeURIComponent(m.phone)}">${th('media_open_chat')}</a></div>`
@@ -1892,7 +2151,7 @@ async function renderTools() {
       ${labels.length ? labels.map((l) => `<div class="list-row"><span class="dot-color" style="background:${esc(l.color)}"></span><span class="grow">${esc(l.name)}</span>
         <span class="small muted">${th('tools_list_chats', { n: l.chats })}</span>
         <button type="button" class="btn small ghost" data-del-label="${l.id}" data-name="${esc(l.name)}">${th('btn_delete')}</button></div>`).join('') : `<p class="small muted">${th('tools_lists_none')}</p>`}
-      <div class="row" style="gap:8px;margin-top:10px"><input type="text" id="tl-name" placeholder="${th('tools_list_name')}" maxlength="30" style="max-width:260px"><input type="color" id="tl-color" value="#25d366"><button type="button" class="btn primary small" id="tl-add">${th('tools_list_add')}</button></div></div>
+      <div class="row" style="gap:8px;margin-top:10px"><input type="text" id="tl-name" placeholder="${th('tools_list_name')}" maxlength="30" style="max-width:260px"><input type="color" id="tl-color" value="#d69a1e"><button type="button" class="btn primary small" id="tl-add">${th('tools_list_add')}</button></div></div>
     <div class="card" id="qrep"></div>`
   $('#tl-add').addEventListener('click', async (e) => {
     if (await act(e.target, () => api('POST', '/api/labels', { name: $('#tl-name').value, color: $('#tl-color').value }))) renderTools()
@@ -1965,6 +2224,16 @@ async function renderSettings() {
         ${b.items.slice(0, 6).map((i) => `<div class="small row"><span class="mono grow">${esc(i.name)}</span><span class="muted">${i.size_kb} KB</span></div>`).join('') || `<p class="small muted">${th('set_no_backups')}</p>`}
         <div class="row"><button class="btn" id="backup">${th('set_backup_now')}</button></div></div>
     </div>
+    <div class="card" id="storage"><h2>${th('set_storage')}</h2>
+      <p class="small muted">${th('set_storage_text')}</p>
+      ${s.storage.connected ? `<p class="small"><span class="pill ok">${th('set_storage_on')}</span> ${th('set_storage_where', { bucket: esc(s.storage.bucket), host: esc(s.storage.host), key: esc(s.storage.key_hint) })}<br>
+        ${th('set_storage_count', { done: s.storage.uploaded, waiting: s.storage.waiting })}</p>
+        ${s.storage.last_error ? `<p class="small" style="color:var(--danger)">${th('set_storage_error', { error: esc(s.storage.last_error) })}</p>` : ''}` : ''}
+      <label class="f">${th('set_storage_conn')}<span class="hint">${s.storage.connected ? th('set_storage_conn_saved') : th('set_storage_conn_hint')}</span>
+        <input type="password" id="st-conn" autocomplete="off" placeholder="s3://KEY_ID:SECRET@s3.us-west-004.backblazeb2.com/my-bucket"></label>
+      <label class="check small" style="margin:10px 0"><input type="checkbox" id="st-migrate" ${s.storage.migrate ? 'checked' : ''}> ${th('set_storage_migrate')}</label>
+      <div class="row"><button class="btn primary" id="st-save">${th('set_storage_save')}</button>
+        ${s.storage.connected ? `<button class="btn" id="st-clean">${th('set_storage_clean')}</button><button class="btn danger" id="st-off">${th('set_storage_off')}</button>` : ''}</div></div>
     <div class="card" id="team"><h2>${th('team_title')}</h2><p class="small muted">${th('set_loading')}</p></div>
     <div class="card"><h2>${th('set_mode')}</h2><p class="small muted">${th('set_mode_now')} <b>${s.dry_run ? th('set_mode_test') : th('set_mode_live')}</b>${s.enabled ? '' : ` · <b>${th('set_mode_disabled')}</b>`}.
       ${th('set_mode_change')}</p></div>
@@ -1990,6 +2259,14 @@ async function renderSettings() {
     messages: $('#msg-alerts').checked,
   }), t('set_alerts_saved')))
   $('#test-alerts').addEventListener('click', (e) => act(e.target, () => api('POST', '/api/settings/alerts/test', {}), t('set_test_sent')))
+  const storageDone = (res) => { if (res) { if (res.message) toast(res.message); renderSettings() } }
+  $('#st-save').addEventListener('click', async (e) => storageDone(await act(e.target, () => api('POST', '/api/settings/storage', { connection: $('#st-conn').value, migrate: $('#st-migrate').checked }))))
+  $('#st-clean')?.addEventListener('click', async (e) => {
+    if (await confirmBox(t('set_storage_clean_title'), th('set_storage_clean_text'), t('set_storage_clean'))) storageDone(await act(e.target, () => api('POST', '/api/settings/storage/clean', {})))
+  })
+  $('#st-off')?.addEventListener('click', async (e) => {
+    if (await confirmBox(t('set_storage_off_title'), th('set_storage_off_text'), t('set_storage_off'), true)) storageDone(await act(e.target, () => api('POST', '/api/settings/storage', { disconnect: true })))
+  })
   $('#backup').addEventListener('click', async (e) => { if (await act(e.target, () => api('POST', '/api/backups', {}), t('set_backup_done'))) renderSettings() })
   renderTeam()
 }

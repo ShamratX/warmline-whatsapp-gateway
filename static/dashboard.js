@@ -272,6 +272,85 @@ function waitingCard(d) {
     <span class="small wait-time ${w.minutes >= 720 ? 'late' : 'muted'}">${esc(durText(w.minutes))}</span></a>`).join('')}</div>`
 }
 
+// The state of the whole system in one row: what a person selling with this app looks at first.
+function statusStrip(o) {
+  const online = o.accounts.filter((a) => a.mode !== 'retired')
+  const capNow = online.filter((a) => a.conn_state === 'connected').reduce((n, a) => n + (a.cap_today || 0), 0)
+  const cell = (label, value, extra = '') => `<div class="dstat"><span class="small muted">${esc(label)}</span><b>${value}</b>${extra}</div>`
+  const mode = o.dry_run
+    ? `<span class="pill warn" title="${esc(t('dash_st_test_why'))}">${th('dash_st_test')}</span>`
+    : `<span class="pill ok">${th('dash_st_live')}</span>`
+  const sending = o.kill_switch ? `<span class="pill bad">${th('acc_st_stopped')}</span>`
+    : o.worker?.running ? `<span class="pill ok">${th('dash_st_running')}</span>` : `<span class="pill plain">${th('dash_st_idle')}</span>`
+  return `<div class="dstatus" role="group" aria-label="${esc(t('ov_title'))}">
+    ${cell(t('dash_st_mode'), mode)}
+    ${cell(t('dash_st_sending'), sending)}
+    ${cell(t('dash_st_numbers'), `${fmtN(o.connected)} / ${fmtN(online.length)}`)}
+    ${cell(t('dash_st_today'), `${fmtN(o.sent_24h)}${capNow ? `<span class="muted small"> / ${fmtN(capNow)}</span>` : ''}`)}
+    ${cell(t('dash_st_replies'), fmtN(o.replies_24h))}
+    ${cell(t('dash_st_unread'), o.unread ? `<a href="#/inbox">${fmtN(o.unread)}</a>` : '0')}
+    ${o.history?.total && o.history.done < o.history.total ? cell(t('dash_st_history'), `${fmtN(o.history.done)} / ${fmtN(o.history.total)}`, `<span class="small muted">${th('dash_st_history_hint')}</span>`) : ''}
+    ${cell(t('dash_st_backup'), o.last_backup_at ? esc(ago(o.last_backup_at)) : `<span class="muted">${th('dash_st_backup_none')}</span>`)}
+  </div>`
+}
+
+function quickActions(o) {
+  return `<div class="dash-actions">
+    <a class="btn primary" href="#/campaigns">${th('dash_qa_campaign')}</a>
+    <a class="btn" href="#/accounts">${th('dash_qa_number')}</a>
+    <a class="btn" href="#/inbox">${th('dash_qa_inbox')}${o.unread ? ` <span class="count-badge">${fmtN(o.unread)}</span>` : ''}</a>
+    <a class="btn" href="#/contacts">${th('dash_qa_contacts')}</a>
+  </div>`
+}
+
+// Delivery and service quality for the chosen period, from numbers the dashboard already has.
+function qualityStrip(d) {
+  const f = d.funnel, k = d.kpi
+  const share = (n) => (f && f.contacted ? `${Math.round((100 * n) / f.contacted)}%` : '—')
+  const of = (n) => (f && f.contacted ? esc(t('dash_q_of', { x: fmtN(n), y: fmtN(f.contacted) })) : '')
+  const cell = (label, value, sub = '', hint = '') => `<div class="dstat"${hint ? ` title="${esc(hint)}"` : ''}><span class="small muted">${esc(label)}</span><b>${value}</b><span class="small muted">${sub}</span></div>`
+  return `<div class="dstatus quality">
+    ${cell(t('dash_q_delivered'), share(f?.delivered), of(f?.delivered))}
+    ${cell(t('dash_q_read'), share(f?.read), of(f?.read))}
+    ${cell(t('dash_q_reply_time'), esc(durText(k.our_reply_minutes)), '', t('dash_q_reply_time_hint'))}
+    ${cell(t('dash_q_optout'), k.contacted ? `${Math.round((100 * k.optouts) / Math.max(1, k.contacted))}%` : '—', k.contacted ? esc(t('dash_q_of', { x: fmtN(k.optouts), y: fmtN(k.contacted) })) : '')}
+  </div>`
+}
+
+// Each number: how it is doing, how much it sent in the last 24 h against its limit, and when it sends next.
+function numbersCard(o, d) {
+  const rows = o.accounts.filter((a) => a.mode !== 'retired')
+  if (!rows.length) return ''
+  const stat = Object.fromEntries((d.accounts || []).map((a) => [a.id, a]))
+  const body = `<div class="tw"><table class="dtable">
+    <thead><tr><th>${th('dash_nums_col_number')}</th><th>${th('dash_nums_col_state')}</th><th>${th('dash_nums_col_today')}</th>
+      <th class="num">${th('dash_nums_col_replies')}</th><th class="num">${th('dash_nums_col_sent')}</th><th>${th('dash_nums_col_next')}</th></tr></thead>
+    <tbody>${rows.map((a) => {
+    const cap = a.cap_today || 0, used = a.sent_24h || 0, pct = cap ? Math.min(100, Math.round((100 * used) / cap)) : 0
+    const s = stat[a.id] || {}
+    return `<tr><td data-label="${esc(t('dash_nums_col_number'))}"><a href="#/accounts"><b>${esc(a.phone || a.label)}</b></a><div class="small muted">${esc(a.label)}${a.country_name ? ` · ${esc(a.country_name)}` : ''}</div></td>
+      <td data-label="${esc(t('dash_nums_col_state'))}">${accountPill(a)}</td>
+      <td data-label="${esc(t('dash_nums_col_today'))}"><div class="bar${pct >= 90 ? ' warn' : ''}"><i style="width:${pct}%"></i></div><span class="small muted">${fmtN(used)} / ${fmtN(cap)}</span></td>
+      <td class="num" data-label="${esc(t('dash_nums_col_replies'))}">${fmtN(s.people)}</td><td class="num" data-label="${esc(t('dash_nums_col_sent'))}">${fmtN(s.sent)}</td>
+      <td class="small" data-label="${esc(t('dash_nums_col_next'))}">${a.next_at ? esc(clock(a.next_at)) : th('dash_nums_none_next')}</td></tr>`
+  }).join('')}</tbody></table></div>`
+  return `<div class="card dcard"><div class="dcard-head"><h2>${th('dash_nums_title')}</h2></div>${body}</div>`
+}
+
+function campaignsCard(d) {
+  const rows = d.campaigns || []
+  const body = rows.length ? `<div class="tw"><table class="dtable">
+    <thead><tr><th>${th('dash_camps_col_name')}</th><th>${th('dash_camps_col_state')}</th><th class="num">${th('dash_camps_col_leads')}</th>
+      <th class="num">${th('dash_camps_col_contacted')}</th><th class="num">${th('dash_camps_col_replied')}</th><th class="num">${th('dash_camps_col_rate')}</th></tr></thead>
+    <tbody>${rows.map((c) => `<tr><td data-label="${esc(t('dash_camps_col_name'))}"><a href="#/campaigns"><b>${esc(c.name)}</b></a></td>
+      <td data-label="${esc(t('dash_camps_col_state'))}"><span class="pill ${c.active ? 'ok' : 'plain'}">${th(c.active ? 'dash_camps_running' : 'dash_camps_stopped')}</span></td>
+      <td class="num" data-label="${esc(t('dash_camps_col_leads'))}">${fmtN(c.leads)}</td><td class="num" data-label="${esc(t('dash_camps_col_contacted'))}">${fmtN(c.contacted)}</td>
+      <td class="num" data-label="${esc(t('dash_camps_col_replied'))}">${fmtN(c.replied)}</td>
+      <td class="num" data-label="${esc(t('dash_camps_col_rate'))}">${c.reply_rate === null ? '—' : `${c.reply_rate}%`}</td></tr>`).join('')}</tbody></table></div>`
+    : `<p class="muted">${th('dash_camps_none')}</p>`
+  return `<div class="card dcard"><div class="dcard-head"><h2>${th('dash_camps_title')}</h2></div>${body}</div>`
+}
+
 function nextStepCard(o) {
   const linked = o.accounts.filter((a) => a.linked_at).length
   const running = o.campaigns.filter((c) => c.active)
@@ -319,12 +398,15 @@ async function renderOverview() {
         ${o.accounts.map((a) => `<option value="${esc(a.id)}"${dashAccount === a.id ? ' selected' : ''}>${esc(a.label)}</option>`).join('')}</select></label>` : ''}</div>
     ${banners(o)}
     ${nextStepCard(o)}
+    ${statusStrip(o)}
+    ${quickActions(o)}
     <div class="kpis">
       ${tile('people', t('dash_people_replied'), fmtN(k.people), deltaHtml(k.people, d.prev?.people, true, days), spark(d.series.map((p) => p.people)))}
       ${tile('rate', t('dash_reply_rate'), k.reply_rate === null ? '—' : `${k.reply_rate}%`, k.contacted ? deltaHtml(k.reply_rate, d.prev?.reply_rate ?? null, true, days) : '', '', k.contacted ? t('dash_x_of_y', { x: k.replied_of_contacted, y: k.contacted }) : t('dash_rate_hint'))}
       ${tile('sent', t('dash_msgs_sent'), fmtN(k.sent), deltaHtml(k.sent, d.prev?.sent, true, days), spark(d.series.map((p) => p.sent)))}
       ${tile('optout', t('dash_optouts'), fmtN(k.optouts), deltaHtml(k.optouts, d.prev?.optouts, false, days))}
     </div>
+    ${qualityStrip(d)}
     ${empty ? `<div class="card empty"><h2>${th('dash_empty_title')}</h2></div>` : `
     <div class="dash-cols">
       <div class="dash-col">
@@ -340,6 +422,8 @@ async function renderOverview() {
         ${card(th('dash_heat_title'), heatCard(d), heatScale())}
       </div>
     </div>`}
+    ${numbersCard(o, d)}
+    ${campaignsCard(d)}
     </div>`
 
   dashDraw = []

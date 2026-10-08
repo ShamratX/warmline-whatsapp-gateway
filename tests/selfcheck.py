@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 import alerts  # noqa: E402
+import backfill  # noqa: E402
 import backup  # noqa: E402
 import db  # noqa: E402
 import engine  # noqa: E402
@@ -23,6 +24,7 @@ import gateway  # noqa: E402
 import health  # noqa: E402
 import risk  # noqa: E402
 import service  # noqa: E402
+import storage  # noqa: E402
 import zones  # noqa: E402
 from config import Config  # noqa: E402
 from texts import msg as texts_msg  # noqa: E402
@@ -331,16 +333,15 @@ def check_engine(tmp: Path) -> None:
     assert conn.execute("SELECT delivery FROM sends WHERE wa_id='W1'").fetchone()[0] == "read"
     conn.close()
 
-    # Inbox: reply only to people who wrote; same account; outside caps.
+    # Inbox: any chat with a conversation can be answered (like WhatsApp); same account; outside caps.
     gw = {"conn_state": "connected"}
     db.update_account(A1, gw)
     assert engine.reply(cfg, "+12025550101", "Here is the link: https://example.com")["ok"]
     assert sent_log[-1][0] == A1
-    try:
+    try:  # a person wrote to them on the phone: allowed; it may only fail because that number is offline
         engine.reply(cfg, second, "hello")
-        raise AssertionError("reply to someone who never wrote must fail")
-    except ValueError:
-        pass
+    except ValueError as exc:
+        assert "campaign" not in str(exc) and "no chat" not in str(exc).lower(), exc
     th = engine.thread("+12025550101")
     assert [m["kind"] for m in th["messages"]] == ["bot", "incoming", "dashboard"], th
     assert engine.conversations()[0]["phone"] == "+12025550101"
@@ -1218,9 +1219,10 @@ def check_message_actions(tmp: Path) -> None:
     log = []
     gateway.send = lambda aid, ph, text, typing_ms=None, priority=False, quote=None: log.append(("send", aid, ph, text, quote)) or {"wa_id": f"S{len(log)}"}
     gateway.send_media = lambda aid, ph, file, kind, mime, name, caption="", quote=None, view_once=False: log.append(("media", aid, ph, file, kind, name, caption)) or {"wa_id": f"S{len(log)}"}
-    gateway.react = lambda aid, ph, wa, me, emoji: log.append(("react", aid, ph, wa, me, emoji)) or {"ok": True}
-    gateway.edit = lambda aid, ph, wa, text: log.append(("edit", aid, ph, wa, text)) or {"ok": True}
-    gateway.revoke = lambda aid, ph, wa: log.append(("revoke", aid, ph, wa)) or {"ok": True}
+    jids = []
+    gateway.react = lambda aid, ph, wa, me, emoji, jid=None: log.append(("react", aid, ph, wa, me, emoji)) or jids.append(jid) or {"ok": True}
+    gateway.edit = lambda aid, ph, wa, text, jid=None: log.append(("edit", aid, ph, wa, text)) or jids.append(jid) or {"ok": True}
+    gateway.revoke = lambda aid, ph, wa, jid=None: log.append(("revoke", aid, ph, wa)) or jids.append(jid) or {"ok": True}
     s1, s2 = engine.create_account("SIM 1"), engine.create_account("SIM 2")
     for acc, ph in ((s1, "+15550000501"), (s2, "+15550000502")):
         events.process([{"type": "connection", "account": acc["id"], "state": "connected", "phone": ph}])
@@ -1537,12 +1539,10 @@ def check_chat_read_elsewhere(tmp: Path) -> None:
 
 
 def check_load_older(tmp: Path) -> None:
-    """Load older messages: asked through the owner number; the answer is saved quietly."""
+    """Older messages from the phone's history are saved quietly into an existing chat."""
     cfg = make_cfg(tmp)
     engine.setup(cfg)
     db.utcnow = lambda: ISO
-    asked = []
-    gateway.load_older = lambda aid, phone, jid, oldest, count=50: asked.append((aid, phone, oldest, count)) or {"ok": True}
     acc = engine.create_account("SIM 1")
     other = engine.create_account("SIM 2")
     for a, ph in ((acc, "+15550000101"), (other, "+15550000102")):
@@ -1551,13 +1551,6 @@ def check_load_older(tmp: Path) -> None:
     t = lambda m: (NOW + timedelta(minutes=m)).isoformat(timespec="seconds")
     events.process([{"type": "message", "account": acc["id"], "phone": P, "text": "first we have", "wa_id": "lo1", "at": t(10)},
                     {"type": "message", "account": other["id"], "phone": P, "text": "later", "wa_id": "lo2", "at": t(20)}])
-    engine.load_older(P)
-    assert asked == [(acc["id"], P, {"id": "lo1", "from_me": False, "ts": int((NOW + timedelta(minutes=10)).timestamp())}, 50)], asked
-    try:
-        engine.load_older(P)
-        raise AssertionError("asked twice in a row")
-    except ValueError as exc:
-        assert "wait" in str(exc)
     # the answer: quiet import into the existing chat only
     unread_before = {c["phone"]: c["unread"] for c in engine.conversations()}[P]
     old = {"type": "history_message", "account": acc["id"], "phone": P, "from_me": False}
@@ -1765,6 +1758,632 @@ def check_new_countries(tmp: Path) -> None:
     result = engine.import_csv(cid, path)
     assert result["added"] == 8 and result["invalid_phone"] == 1, result
     assert result["by_country"] == {"NL": 2, "IE": 1, "DK": 1, "SE": 1, "BE": 1, "FI": 1, "SG": 1}, result["by_country"]
+
+
+def check_history_batch(tmp: Path) -> None:
+    """The history sent when a number is first linked creates its chats quietly; another number's chat is left alone."""
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    db.utcnow = lambda: ISO
+    one, two = engine.create_account("One"), engine.create_account("Two")
+    for acc, ph in ((one, "+8801792911253"), (two, "+13322539828")):
+        events.process([{"type": "connection", "account": acc["id"], "state": "connected", "phone": ph}])
+    batch = {"type": "history_batch", "account": one["id"], "phone": "+12025559941", "name": "Rafi", "jid": "12025559941@s.whatsapp.net",
+             "messages": [{"wa_id": "hb1", "from_me": False, "text": "hello", "at": "2026-01-01T10:00:00.000Z"},
+                          {"wa_id": "hb2", "from_me": True, "text": "hi Rafi", "at": "2026-01-01T10:05:00.000Z", "status": "read"}]}
+    events.process([{**batch, "event_id": "hb-a"}])
+    conn = db.connect()
+    chat = conn.execute("SELECT account_id, unread, contact_name, last_text, last_in_at, last_out_at FROM conversations WHERE phone='+12025559941'").fetchone()
+    assert chat["account_id"] == one["id"] and chat["unread"] == 0 and chat["contact_name"] == "Rafi", dict(chat)
+    assert chat["last_text"] == "hi Rafi" and chat["last_in_at"].startswith("2026-01-01T10:00") and chat["last_out_at"].startswith("2026-01-01T10:05"), dict(chat)
+    assert conn.execute("SELECT COUNT(*) FROM messages WHERE phone='+12025559941'").fetchone()[0] == 2
+    events.process([{**batch, "event_id": "hb-b"}])                                           # the same history again: nothing doubles
+    assert db.connect().execute("SELECT COUNT(*) FROM messages WHERE phone='+12025559941'").fetchone()[0] == 2
+    events.process([{**batch, "account": two["id"], "event_id": "hb-c"}])                    # the other number: chat stays with the first
+    assert db.connect().execute("SELECT account_id FROM conversations WHERE phone='+12025559941'").fetchone()[0] == one["id"]
+    skipped = db.connect().execute("SELECT detail FROM audit WHERE action='history_skipped' AND account_id=?", (two["id"],)).fetchone()
+    assert skipped and "belongs to another number" in skipped[0], skipped                  # nothing is dropped without a trace
+    # Unread on the phone: the newest incoming messages stay unread here until the chat is opened (then blue ticks go out).
+    U = "+12025559950"
+    ub = {"type": "history_batch", "account": one["id"], "phone": U, "name": "Unseen", "jid": "12025559950@s.whatsapp.net", "unread": 2,
+          "messages": [{"wa_id": f"u{i}", "from_me": False, "text": f"m{i}", "at": f"2026-01-02T10:0{i}:00.000Z"} for i in range(4)]
+                      + [{"wa_id": "uo", "from_me": True, "text": "mine", "at": "2026-01-02T10:09:00.000Z"}]}
+    events.process([{**ub, "event_id": "hb-u"}])
+    conn = db.connect()
+    assert conn.execute("SELECT unread FROM conversations WHERE phone=?", (U,)).fetchone()[0] == 2
+    flags = {r["wa_id"]: r["receipt_ok"] for r in conn.execute("SELECT wa_id, receipt_ok FROM messages WHERE phone=?", (U,))}
+    assert flags == {"u0": 1, "u1": 1, "u2": 0, "u3": 0, "uo": 1}, flags
+    assert [c for c in engine.conversations() if c["phone"] == U][0]["unread"] == 2
+    th = engine.thread(U)                                                                   # opening it: unread gone, receipts due for u2, u3
+    assert db.connect().execute("SELECT unread FROM conversations WHERE phone=?", (U,)).fetchone()[0] == 0
+    # a chat with no unread, or one already opened/synced here, is not touched
+    events.process([{**batch, "phone": "+12025559951", "unread": 0, "event_id": "hb-v"}])
+    assert db.connect().execute("SELECT unread FROM conversations WHERE phone='+12025559951'").fetchone()[0] == 0
+    # A chat the phone lists with nothing to show yet (only a call / a note): it is in the chat list, and old messages
+    # are asked from the note the phone named.
+    E = "+12025559955"
+    events.process([{"type": "history_batch", "account": one["id"], "phone": E, "name": "Only a call", "jid": "12025559955@s.whatsapp.net",
+                     "messages": [], "last_at": "2026-01-03T09:00:00.000Z", "anchor": {"id": "call1", "from_me": False, "at": "2026-01-03T09:00:00.000Z"}}])
+    listed = [c for c in engine.conversations() if c["phone"] == E]
+    assert listed and listed[0]["name"] == "Only a call" and listed[0]["account_id"] == one["id"], listed
+    asked = []
+    gateway.load_older = lambda aid, phone, jid, oldest, count=50: asked.append((phone, oldest["id"])) or {"ok": True}
+    while backfill.step(datetime(2026, 9, 1, tzinfo=timezone.utc)) not in (E, None):
+        pass
+    assert (E, "call1") in asked, asked
+    events.process([{"type": "history_anchor", "account": one["id"], "phone": E, "anchor": {"id": "note0", "from_me": False, "at": "2026-01-01T00:00:00.000Z"}}])
+    events.process([{"type": "history_anchor", "account": one["id"], "phone": E, "anchor": {"id": "newer", "from_me": False, "at": "2026-02-01T00:00:00.000Z"}}])
+    assert db.connect().execute("SELECT anchor_wa_id FROM conversations WHERE phone=?", (E,)).fetchone()[0] == "note0"   # only ever older
+    # An old document: its name shows at once; when the file arrives, the message shows the file.
+    doc = {"wa_id": "hb3", "from_me": False, "text": "", "at": "2026-01-01T10:10:00.000Z", "media_type": "document", "file_name": "prices.csv"}
+    events.process([{**batch, "messages": [doc], "event_id": "hb-d"}])
+    row = db.connect().execute("SELECT text, media FROM messages WHERE wa_id='hb3'").fetchone()
+    assert row["media"] is None and row["text"].endswith("prices.csv"), dict(row)
+    events.process([{"type": "history_media", "account": one["id"], "phone": "+12025559941", "wa_id": "hb3", "media": "20260101-prices.csv",
+                     "media_type": "document", "text": "", "event_id": "hb-e"}])
+    row = db.connect().execute("SELECT text, media, media_type FROM messages WHERE wa_id='hb3'").fetchone()
+    assert (row["text"], row["media"], row["media_type"]) == ("", "20260101-prices.csv", "document"), dict(row)
+
+
+def check_contact_names(tmp: Path) -> None:
+    """The name saved in the phone wins over the profile name, in any order, and shows in the contact info."""
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    db.utcnow = lambda: ISO
+    acc = engine.create_account("SIM")
+    events.process([{"type": "connection", "account": acc["id"], "state": "connected", "phone": "+15550000001"}])
+    A, B = "+12025559961", "+12025559962"
+    # a chat exists first, the names come later
+    events.process([{"type": "message", "account": acc["id"], "phone": A, "text": "hi", "wa_id": "cn1", "at": ISO, "name": "Profile A"}])
+    assert engine.contact_info(A)["name"] == "Profile A"
+    events.process([{"type": "contact_names", "account": acc["id"], "items": [{"phone": A, "name": "Rafi (shop)", "notify": "Profile A"}]}])
+    info = engine.contact_info(A)
+    assert info["name"] == "Rafi (shop)" and info["push_name"] == "Profile A", info
+    # a new profile name from a later message does not replace the saved name, but is remembered
+    events.process([{"type": "message", "account": acc["id"], "phone": A, "text": "again", "wa_id": "cn2", "at": ISO, "name": "Profile A2"}])
+    info = engine.contact_info(A)
+    assert info["name"] == "Rafi (shop)" and info["push_name"] == "Profile A2", info
+    assert [c for c in engine.conversations() if c["phone"] == A][0]["name"] == "Rafi (shop)"
+    # names first, the chat later (history import)
+    events.process([{"type": "contact_names", "account": acc["id"], "items": [{"phone": B, "name": "Karim Bhai", "notify": "karim"}]}])
+    events.process([{"type": "history_batch", "account": acc["id"], "phone": B, "name": "", "jid": "12025559962@s.whatsapp.net",
+                     "messages": [{"wa_id": "cn3", "from_me": False, "text": "salam", "at": "2026-01-01T10:00:00.000Z"}]}])
+    info = engine.contact_info(B)
+    assert info["name"] == "Karim Bhai" and info["push_name"] == "karim", info
+    # the @username from WhatsApp: kept, shown, and found by the chat search (with or without the @)
+    events.process([{"type": "contact_names", "account": acc["id"], "items": [{"phone": B, "username": "@karim_bd"}]}])
+    assert engine.contact_info(B)["username"] == "karim_bd"
+    assert [c["phone"] for c in engine.conversations(search="@karim_bd")] == [B] and [c["phone"] for c in engine.conversations(search="karim_b")] == [B]
+    assert [c for c in engine.conversations() if c["phone"] == B][0]["username"] == "karim_bd"
+    # only a profile name known: it is the name, no saved flag
+    C = "+12025559963"
+    events.process([{"type": "contact_names", "account": acc["id"], "items": [{"phone": C, "notify": "Only Profile"}]}])
+    events.process([{"type": "message", "account": acc["id"], "phone": C, "text": "yo", "wa_id": "cn4", "at": ISO}])
+    assert engine.contact_info(C)["name"] == "Only Profile"
+
+
+def check_storage(tmp: Path) -> None:
+    """Media storage: connection string, request signing (AWS example), upload / serve / clean against a fake bucket."""
+    import hashlib
+    import http.server
+    import os
+    import threading
+
+    # the signature example from the AWS documentation (GET with a Range header)
+    headers = storage.sign_request("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "us-east-1", "GET",
+                                   "examplebucket.s3.amazonaws.com", "/test.txt", {}, {"range": "bytes=0-9"}, storage.EMPTY_SHA,
+                                   datetime(2013, 5, 24, tzinfo=timezone.utc))
+    assert headers["authorization"].endswith("Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"), headers["authorization"]
+
+    # connection strings
+    good = storage.parse_connection("s3://KEYID:se%2Fcret@s3.us-west-004.backblazeb2.com/my-bucket/folder")
+    assert (good["key"], good["secret"], good["bucket"], good["prefix"], good["region"], good["https"]) == \
+        ("KEYID", "se/cret", "my-bucket", "folder/", "us-west-004", True), good
+    for bad in ("", "https://a:b@host.com/b", "s3://a:b@host.com", "s3://host.com/bucket", "s3://a:b@localhost/b",
+                "s3://a:b@127.0.0.1/b", "s3://a:b@10.0.0.5/b", "s3://a:b@intranet/b"):
+        try:
+            storage.parse_connection(bad)
+            raise AssertionError(f"accepted: {bad}")
+        except storage.StorageError:
+            pass
+
+    # a fake bucket that checks every signature and payload hash
+    objects: dict[str, bytes] = {}
+    seen = {"deny": False, "requests": 0}
+    SECRET = "topsecret"
+
+    class Bucket(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _auth(self, body: bytes) -> bool:
+            seen["requests"] += 1
+            if seen["deny"]:
+                return False
+            claimed = self.headers.get("x-amz-content-sha256")
+            if claimed != hashlib.sha256(body).hexdigest():
+                return False
+            extra = {"range": self.headers["Range"]} if self.headers.get("Range") else {}
+            when = datetime.strptime(self.headers["x-amz-date"], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+            want = storage.sign_request("KEYID", SECRET, "us-east-1", self.command, self.headers["Host"], self.path, {}, extra, claimed, when)
+            return want["authorization"] == self.headers.get("Authorization")
+
+        def _reply(self, code, body=b"", extra=None):
+            self.send_response(code)
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_PUT(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            if not self._auth(body):
+                return self._reply(403, b"<Error>denied</Error>")
+            objects[self.path] = body
+            self._reply(200)
+
+        def do_DELETE(self):
+            if not self._auth(b""):
+                return self._reply(403, b"<Error>denied</Error>")
+            objects.pop(self.path, None)
+            self._reply(204)
+
+        def do_GET(self):
+            if not self._auth(b""):
+                return self._reply(403, b"<Error>denied</Error>")
+            data = objects.get(self.path)
+            if data is None:
+                return self._reply(404, b"<Error>nope</Error>")
+            rng = self.headers.get("Range")
+            if rng:
+                a, b = rng.split("=")[1].split("-")
+                start, end = int(a or 0), int(b) if b else len(data) - 1
+                return self._reply(206, data[start:end + 1], {"Content-Range": f"bytes {start}-{end}/{len(data)}", "Content-Type": "video/mp4"})
+            self._reply(200, data, {"Content-Type": "video/mp4"})
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Bucket)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    storage.ALLOW_INSECURE = True
+    old_settle, old_clean = storage.SETTLE_SECONDS, storage.CLEAN_AFTER_DAYS
+    storage.SETTLE_SECONDS, storage.CLEAN_AFTER_DAYS = 0, 0
+    try:
+        cfg = make_cfg(tmp)
+        engine.setup(cfg)
+        media = cfg.uploads_dir / "media"
+        media.mkdir(parents=True, exist_ok=True)
+        url = f"s3://KEYID:{SECRET}@127.0.0.1:{server.server_port}/media-bucket"
+        (media / "old-photo.jpg").write_bytes(b"old photo")
+        old = time.time() - 3600
+        os.utime(media / "old-photo.jpg", (old, old))
+        assert not storage.settings_public(media)["connected"]
+
+        # wrong secret: nothing is saved
+        try:
+            storage.connect(url.replace(SECRET, "wrong"), True)
+            raise AssertionError("wrong secret accepted")
+        except storage.StorageError as exc:
+            assert "refused" in str(exc), exc
+        assert not storage.active()
+
+        storage.connect(url, True)   # tests with a small file and removes it again
+        assert storage.active() and not any("_warmline-test" in k for k in objects), objects
+        (media / "clip.mp4").write_bytes(b"0123456789" * 1000)
+        (media / "half.mp4.part").write_bytes(b"still downloading")
+        (media / "avatar-1.jpg").write_bytes(b"face")
+        conn = db.connect()
+        conn.execute("INSERT INTO conversations (phone, avatar) VALUES ('+15550001111', 'avatar-1.jpg')")
+        conn.close()
+        assert storage.sync_once(media) == 2
+        assert sorted(k.split("/")[-1] for k in objects) == ["clip.mp4", "old-photo.jpg"], list(objects)   # no .part, no avatar
+        assert storage.sync_once(media) == 0
+        pub = storage.settings_public(media)
+        assert pub["uploaded"] == 2 and pub["waiting"] == 0 and pub["bucket"] == "media-bucket" and "secret" not in json.dumps(pub), pub
+
+        # served from the bucket once the local copy is gone; Range works (video seeking)
+        assert storage.clean_local(media) == {"files": 2, "bytes": 9 + 10000}
+        assert not (media / "clip.mp4").exists() and (media / "avatar-1.jpg").exists()
+        status, headers, chunks = storage.open_remote("clip.mp4", "bytes=10-19")
+        assert status == 206 and b"".join(chunks) == b"0123456789" and headers["Content-Range"].startswith("bytes 10-19/"), (status, headers)
+        status, _, chunks = storage.open_remote("clip.mp4")
+        assert status == 200 and len(b"".join(chunks)) == 10000
+        assert storage.open_remote("never-uploaded.mp4") is None and storage.open_remote("../x") is None
+
+        # a deleted file goes from the bucket too
+        storage.forget("clip.mp4")
+        for _ in range(50):
+            if not any(k.endswith("/clip.mp4") for k in objects):
+                break
+            time.sleep(0.05)
+        assert not any(k.endswith("/clip.mp4") for k in objects)
+
+        # trouble: the error is kept, nothing is marked uploaded, the next round retries
+        (media / "next.pdf").write_bytes(b"pdf")
+        seen["deny"] = True
+        assert storage.sync_once(media) == 0
+        assert "refused" in storage.settings_public(media)["last_error"]
+        seen["deny"] = False
+        assert storage.sync_once(media) == 1 and storage.settings_public(media)["last_error"] == ""
+
+        # only files made after connecting, when the old ones are not wanted
+        storage.disconnect()
+        assert not storage.active() and "secret" not in json.dumps(storage.settings_public(media))
+        (media / "older.png").write_bytes(b"older")
+        os.utime(media / "older.png", (old, old))
+        storage.connect(url, False)
+        (media / "fresh.png").write_bytes(b"fresh")
+        storage.sync_once(media)
+        assert any(k.endswith("/fresh.png") for k in objects) and not any(k.endswith("/older.png") for k in objects)
+    finally:
+        storage.ALLOW_INSECURE = False
+        storage.SETTLE_SECONDS, storage.CLEAN_AFTER_DAYS = old_settle, old_clean
+        server.shutdown()
+
+
+def check_new_chat_number(tmp: Path) -> None:
+    """New chat from the number you pick: owned by it, existing chats never change hands, offline / unknown numbers refused."""
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    db.utcnow = lambda: ISO
+    one, two, off = engine.create_account("Sales"), engine.create_account("Support"), engine.create_account("Offline")
+    for acc, ph in ((one, "+8801792911253"), (two, "+13322539828")):
+        events.process([{"type": "connection", "account": acc["id"], "state": "connected", "phone": ph}])
+    events.process([{"type": "connection", "account": off["id"], "state": "stopped", "phone": "+8801700000000"}])
+    asked = []
+    known = {"+8801712345678": True, "+14155550100": True, "+14155550199": False}
+    gateway.exists = lambda aid, phone: asked.append((aid, phone)) or {"exists": known.get(phone, False)}
+    assert {n["id"] for n in engine.chat_numbers()} == {one["id"], two["id"]}                # only online numbers can be picked
+    r = engine.start_new_chat(two["id"], "+14155550100", "  Tom  ")
+    assert r["existing"] is False and r["phone"] == "+14155550100", r
+    chat = [c for c in engine.conversations() if c["phone"] == "+14155550100"][0]
+    assert chat["account_id"] == two["id"] and chat["name"] == "Tom", chat                   # owned by the number you picked, listed in the inbox
+    assert asked == [(two["id"], "+14155550100")]
+    # a national number takes the country of the number you write from
+    r = engine.start_new_chat(one["id"], "01712 345678")
+    assert r["phone"] == "+8801712345678" and engine.contact_info("+8801712345678")["account"] == "Sales", r
+    # the same person again, from the other number: opened, never moved
+    r = engine.start_new_chat(one["id"], "+14155550100")
+    assert r["existing"] is True and r["same"] is False and r["owner"] == "Support" and "Support" in r["message"], r
+    assert [c for c in engine.conversations() if c["phone"] == "+14155550100"][0]["account_id"] == two["id"]
+    assert len(asked) == 2                                                                  # WhatsApp was not asked again
+    for args, word in (((off["id"], "+14155550100"), "offline"), (("nope", "+14155550100"), "Pick"), ((one["id"], "12"), "full phone"),
+                       ((one["id"], "+14155550199"), "not on WhatsApp")):
+        try:
+            engine.start_new_chat(*args)
+            raise AssertionError(f"accepted: {args}")
+        except ValueError as exc:
+            assert word in str(exc), (args, str(exc))
+    assert "+14155550199" not in {c["phone"] for c in engine.conversations()}
+
+
+def check_documents(tmp: Path) -> None:
+    """Files open or save safely: pictures/PDF/text show in the browser, pages and scripts only download, names and sizes are right."""
+    from ui import create_app
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    db.utcnow = lambda: ISO
+    media = cfg.uploads_dir / "media"
+    media.mkdir(parents=True, exist_ok=True)
+    files = {"20260101-100000-aaaaaaaa-prices.csv": b"a,b\n1,2\n", "20260101-100001-bbbbbbbb-report.pdf": b"%PDF-1.4 test",
+             "20260101-100002-cccccccc-page.html": b"<script>alert(1)</script>", "20260101-100003-dddddddd-logo.svg": b"<svg onload=alert(1)/>",
+             "20260101-100004-eeeeeeee-sheet.xlsx": b"PK", "20260101-100005-ffffffff-photo.png": b"\x89PNG"}
+    for name, data in files.items():
+        (media / name).write_bytes(data)
+    c = create_app(cfg).test_client()
+
+    def get(name, query=""):
+        return c.get(f"/api/media/{name}{query}")
+    r = get("20260101-100000-aaaaaaaa-prices.csv")
+    assert r.status_code == 200 and r.headers["Content-Type"].startswith("text/plain") and "attachment" not in r.headers.get("Content-Disposition", ""), r.headers
+    assert r.headers["X-Content-Type-Options"] == "nosniff"
+    r = get("20260101-100000-aaaaaaaa-prices.csv", "?download=1")
+    assert "attachment" in r.headers["Content-Disposition"] and "prices.csv" in r.headers["Content-Disposition"], r.headers["Content-Disposition"]
+    assert get("20260101-100001-bbbbbbbb-report.pdf").headers["Content-Type"] == "application/pdf"
+    assert "attachment" not in get("20260101-100001-bbbbbbbb-report.pdf").headers.get("Content-Disposition", "")
+    for risky in ("20260101-100002-cccccccc-page.html", "20260101-100003-dddddddd-logo.svg", "20260101-100004-eeeeeeee-sheet.xlsx"):
+        r = get(risky)
+        assert "attachment" in r.headers["Content-Disposition"] and r.headers["Content-Type"] == "application/octet-stream", (risky, r.headers)
+    assert get("20260101-100005-ffffffff-photo.png").headers["Content-Type"] == "image/png"
+    assert get("nothing.pdf").status_code == 404 and get("..%2Fwa.db").status_code in (404, 308)
+    # the size shows in the chat
+    events.process([{"type": "connection", "account": engine.create_account("S")["id"], "state": "connected", "phone": "+15550000001"}])
+    acc = db.list_accounts()[0]["id"]
+    events.process([{"type": "message", "account": acc, "phone": "+12025559971", "text": "", "wa_id": "dc1", "at": ISO,
+                     "media": "20260101-100000-aaaaaaaa-prices.csv", "media_type": "document"}])
+    msgs = engine.thread("+12025559971", seen=False)["messages"]
+    assert msgs[0]["media_size"] == len(files["20260101-100000-aaaaaaaa-prices.csv"]), msgs[0]
+    assert engine.media_size("nothing.bin") is None
+
+
+def check_old_messages_backfill(tmp: Path) -> None:
+    """Old messages load by themselves: asked again while the phone brings more, complete after two empty answers,
+    never finished (and never flooded) while the phone does not answer."""
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    db.utcnow = lambda: ISO
+    acc = engine.create_account("One")
+    events.process([{"type": "connection", "account": acc["id"], "state": "connected", "phone": "+15550000001"}])
+    P, Q = "+12025559981", "+12025559982"
+    base = datetime(2026, 9, 1, 12, tzinfo=timezone.utc)
+    def at(n): return (base + timedelta(minutes=n)).isoformat(timespec="seconds")
+    for phone, text in ((P, "newest we have"), (Q, "short chat")):
+        events.process([{"type": "message", "account": acc["id"], "phone": phone, "text": text, "wa_id": f"w-{phone}", "at": at(100)}])
+    asked = []
+    older = {P: 3, Q: 0}                      # P: three more batches exist on the phone, Q: nothing older
+    phone_online = {"on": False}
+    def fake_load_older(aid, phone, jid, oldest, count=50):
+        asked.append((phone, oldest["id"]))
+        if not phone_online["on"]:
+            return {"ok": True}               # sent, but nobody answers
+        if older.get(phone, 0) > 0:
+            older[phone] -= 1
+            n = len([a for a in asked if a[0] == phone])
+            events.process([{"type": "history_message", "account": aid, "phone": phone, "wa_id": f"old-{phone}-{n}",
+                             "from_me": False, "text": f"older {n}", "at": at(100 - n * 10)}])
+        events.process([{"type": "history_answered", "account": aid, "phones": [phone]}])
+        return {"ok": True}
+    gateway.load_older = fake_load_older
+    now = datetime(2026, 9, 2, tzinfo=timezone.utc)
+    clock = {"t": now}
+    def tick(seconds):
+        clock["t"] += timedelta(seconds=seconds)
+        return backfill.step(clock["t"])
+
+    # 1. the phone is off: asked a few times, then on hold, nothing is finished
+    for _ in range(30):
+        tick(backfill.ANSWER_WAIT + 1)
+    first_round = len(asked)
+    assert first_round <= 2 * backfill.PAUSE_AFTER, first_round
+    conn = db.connect()
+    assert conn.execute("SELECT COALESCE(SUM(older_done), 0) FROM conversations").fetchone()[0] == 0
+    conn.close()
+    tick(5)
+    assert len(asked) == first_round                                       # on hold: not asked every few seconds
+    # 2. the phone comes back: a probe after the pause is answered, then everything loads
+    phone_online["on"] = True
+    seen = []
+    for _ in range(60):
+        seen.append(tick(backfill.PAUSE_FOR + 5 if not seen else backfill.ANSWER_WAIT + 1))
+        if seen[-1] is None and len(seen) > 8:
+            break
+    conn = db.connect()
+    assert conn.execute("SELECT COUNT(*) FROM messages WHERE wa_id LIKE 'old-%'").fetchone()[0] == 3
+    assert [r[0] for r in conn.execute("SELECT older_done FROM conversations ORDER BY phone")] == [1, 1]
+    conn.close()
+    assert backfill.progress() == {"total": 2, "done": 2}
+    assert tick(86400) is None                                             # complete chats are not asked again
+    # 3. an offline number is not asked; a chat without messages is just marked done
+    events.process([{"type": "connection", "account": acc["id"], "state": "reconnecting"}])
+    conn = db.connect()
+    conn.execute("INSERT INTO conversations (phone, account_id, started_at) VALUES ('+12025559983', ?, ?)", (acc["id"], at(1)))
+    conn.close()
+    before = len(asked)
+    assert tick(86400) is None and len(asked) == before
+    events.process([{"type": "connection", "account": acc["id"], "state": "connected", "phone": "+15550000001"}])
+    assert tick(86400) is None and len(asked) == before
+    assert db.connect().execute("SELECT older_done FROM conversations WHERE phone='+12025559983'").fetchone()[0] == 1
+
+
+def check_silent_phone_notice(tmp: Path) -> None:
+    """A phone that never answers the old-message asks is named on the dashboard, and the notice goes when it answers."""
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    db.utcnow = lambda: ISO
+    acc = engine.create_account("Quiet SIM")
+    events.process([{"type": "connection", "account": acc["id"], "state": "connected", "phone": "+15550000001"}])
+    for i in range(12):
+        events.process([{"type": "message", "account": acc["id"], "phone": f"+1202555{9900 + i}", "text": "hi", "wa_id": f"q{i}",
+                         "at": "2026-09-01T12:00:00+00:00"}])
+    answering = {"on": False}
+    def fake(aid, phone, jid, oldest, count=50):
+        if answering["on"]:
+            events.process([{"type": "history_answered", "account": aid, "phones": [phone]}])
+        return {"ok": True}
+    gateway.load_older = fake
+    t = datetime(2026, 9, 2, tzinfo=timezone.utc)
+    assert backfill.silent_numbers(t) == []
+    for _ in range(120):                                            # about 40 minutes with the phone off
+        backfill.step(t)
+        t += timedelta(seconds=20)
+    assert [n["label"] for n in backfill.silent_numbers(t)] == ["Quiet SIM"], backfill.silent_numbers(t)
+    assert isinstance(engine.overview()["history_silent"], list)                    # shown on the dashboard
+    answering["on"] = True                                          # the phone is back: the next probe is answered
+    for _ in range(40):
+        t += timedelta(seconds=backfill.PAUSE_FOR // 2)
+        backfill.step(t)
+    assert backfill.silent_numbers(t) == []
+
+
+def check_number_filter(tmp: Path) -> None:
+    """The inbox can be filtered by number."""
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    db.utcnow = lambda: ISO
+    one, two = engine.create_account("Sales"), engine.create_account("Support")
+    for acc, ph in ((one, "+8801792911253"), (two, "+13322539828")):
+        events.process([{"type": "connection", "account": acc["id"], "state": "connected", "phone": ph}])
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    old = "2026-01-01T10:00:00+00:00"
+    events.process([
+        {"type": "message", "account": one["id"], "phone": "+12025550001", "text": "a", "wa_id": "c1", "at": old},
+        {"type": "message", "account": one["id"], "phone": "+12025550001", "text": "b", "wa_id": "c2", "at": now},
+        {"type": "message", "account": one["id"], "phone": "+12025550002", "text": "c", "wa_id": "c3", "at": old},
+        {"type": "outgoing_manual", "account": one["id"], "phone": "+12025550001", "text": "reply", "wa_id": "c4", "at": now},
+        {"type": "outgoing_manual", "account": one["id"], "phone": "+12025550002", "text": "reply2", "wa_id": "c5", "at": old},
+        {"type": "message", "account": two["id"], "phone": "+12025550003", "text": "d", "wa_id": "c6", "at": old}])
+    assert {c["phone"] for c in engine.conversations(account_id=one["id"])} == {"+12025550001", "+12025550002"}
+    assert [c["phone"] for c in engine.conversations(account_id=two["id"])] == ["+12025550003"]
+    assert len(engine.conversations()) == 3
+    assert {n["id"] for n in engine.inbox_numbers()} == {one["id"], two["id"]}
+
+
+def check_sync_button(tmp: Path) -> None:
+    """Sync on a number card: lists fetched, every chat asked again for old messages, offline number refused."""
+    from ui import create_app
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    db.utcnow = lambda: ISO
+    acc, off = engine.create_account("One"), engine.create_account("Off")
+    events.process([{"type": "connection", "account": acc["id"], "state": "connected", "phone": "+15550000001"}])
+    for i in range(3):
+        events.process([{"type": "message", "account": acc["id"], "phone": f"+1202555997{i}", "text": "hi", "wa_id": f"sy{i}", "at": ISO}])
+    conn = db.connect()
+    conn.execute("UPDATE conversations SET older_done=1, older_asked_at=?, older_tries=2, older_silent=3", (ISO,))
+    conn.close()
+    view = [v for v in engine.accounts_view() if v["id"] == acc["id"]][0]
+    assert (view["chats"], view["messages"], view["chats_loaded"]) == (3, 3, 1 * 3), view   # what this number has brought in
+    calls = []
+    service.sync_gateway = lambda: calls.append("state")
+    gateway.resync = lambda aid: calls.append(("lists", aid)) or {"ok": True}
+    r = engine.sync_account(acc["id"])
+    assert r == {"chats": 3, "note": ""} and calls == ["state", ("lists", acc["id"])], (r, calls)
+    row = db.connect().execute("SELECT SUM(older_done), COUNT(older_asked_at), SUM(older_tries), SUM(older_silent) FROM conversations").fetchone()
+    assert tuple(row) == (0, 0, 0, 0), tuple(row)                              # every chat is asked again from the start
+    assert backfill.progress() == {"total": 3, "done": 0}
+    # the phone cannot give its lists now: old messages are still asked, the answer says so
+    def broken(aid):
+        raise gateway.GatewayError(504, "the phone did not answer in time")
+    gateway.resync = broken
+    r = engine.sync_account(acc["id"])
+    assert r["chats"] == 3 and "did not answer" in r["note"], r
+    try:
+        engine.sync_account(off["id"])
+        raise AssertionError("offline number synced")
+    except ValueError as exc:
+        assert "offline" in str(exc)
+    try:
+        engine.sync_account("nope")
+        raise AssertionError("unknown number synced")
+    except ValueError:
+        pass
+    c = create_app(cfg).test_client()
+    assert c.post(f"/api/accounts/{acc['id']}/sync", json={}, headers={"X-Requested-With": "wa"}).get_json()["chats"] == 3
+
+
+def check_seen_on_phone(tmp: Path) -> None:
+    """Seen on the phone = seen here: answering on the phone clears what came before; a read named only by address works."""
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    db.utcnow = lambda: ISO
+    acc = engine.create_account("SIM")
+    events.process([{"type": "connection", "account": acc["id"], "state": "connected", "phone": "+15550000101"}])
+    P, J = "+12025559931", "12025559931@s.whatsapp.net"
+    t = lambda m: (NOW + timedelta(minutes=m)).isoformat(timespec="seconds")
+    events.process([{"type": "message", "account": acc["id"], "phone": P, "text": "hi", "wa_id": "s1", "at": t(1), "jid": J},
+                    {"type": "message", "account": acc["id"], "phone": P, "text": "price?", "wa_id": "s2", "at": t(2), "jid": J}])
+    unread = lambda: {c["phone"]: c["unread"] for c in engine.conversations()}[P]
+    assert unread() == 2
+    # you answer on the phone: both are seen
+    events.process([{"type": "outgoing_manual", "account": acc["id"], "phone": P, "text": "It is 20", "wa_id": "s3", "at": t(3)}])
+    assert unread() == 0
+    assert db.connect().execute("SELECT COUNT(*) FROM messages WHERE phone=? AND direction='in' AND receipt_ok=0", (P,)).fetchone()[0] == 0
+    # they write again after your answer: only that one is unread
+    events.process([{"type": "message", "account": acc["id"], "phone": P, "text": "ok thanks", "wa_id": "s4", "at": t(4), "jid": J}])
+    assert unread() == 1
+    # an answer that arrives late (written before their last message) leaves the newer one unread
+    events.process([{"type": "outgoing_manual", "account": acc["id"], "phone": P, "text": "late", "wa_id": "s5", "at": t(3.5)}])
+    assert unread() == 1
+    # read on the phone, WhatsApp names only the chat address: found by it
+    events.process([{"type": "chat_read", "account": acc["id"], "jid": J}])
+    assert unread() == 0
+    events.process([{"type": "chat_read", "account": acc["id"], "jid": "nobody@lid"}])   # unknown address: nothing breaks
+
+
+def check_backfill_two_numbers(tmp: Path) -> None:
+    """A number whose phone is silent (many chats on hold) never blocks the old messages of another number; a small
+    silent number is named too."""
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    db.utcnow = lambda: ISO
+    quiet, live, small = engine.create_account("Quiet"), engine.create_account("Live"), engine.create_account("Small")
+    for acc, ph in ((quiet, "+15550000001"), (live, "+15550000002"), (small, "+15550000003")):
+        events.process([{"type": "connection", "account": acc["id"], "state": "connected", "phone": ph}])
+    def chat(acc, phone, at):
+        events.process([{"type": "message", "account": acc["id"], "phone": phone, "text": "hi", "wa_id": f"w{phone}", "at": at}])
+    for i in range(80):
+        chat(quiet, f"+1202555{7000 + i}", "2026-09-05T12:00:00+00:00")     # newer: asked first
+    for i in range(2):
+        chat(live, f"+1202555{8000 + i}", "2026-09-01T12:00:00+00:00")
+    for i in range(4):
+        chat(small, f"+1202555{9000 + i}", "2026-09-01T11:00:00+00:00")
+    def fake(aid, phone, jid, oldest, count=50):
+        if aid == live["id"]:
+            events.process([{"type": "history_answered", "account": aid, "phones": [phone]}])
+        return {"ok": True}
+    gateway.load_older = fake
+    t = datetime(2026, 9, 10, tzinfo=timezone.utc)
+    for _ in range(400):
+        backfill.step(t)
+        t += timedelta(seconds=3)
+    conn = db.connect()
+    done_live = conn.execute("SELECT SUM(older_done) FROM conversations WHERE account_id=?", (live["id"],)).fetchone()[0]
+    conn.close()
+    assert done_live == 2, done_live                                              # finished despite the 80 silent chats
+    named = {n["label"] for n in backfill.silent_numbers(t)}
+    assert {"Quiet", "Small"} <= named and "Live" not in named, named
+
+
+def check_reply_any_chat(tmp: Path) -> None:
+    """Like WhatsApp: a chat where only you wrote so far can be answered too (from the number that owns it);
+    a person with no chat at all cannot."""
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    db.utcnow = lambda: ISO
+    acc = engine.create_account("SIM")
+    events.process([{"type": "connection", "account": acc["id"], "state": "connected", "phone": "+15550000101"}])
+    P = "+12025559941"
+    events.process([{"type": "outgoing_manual", "account": acc["id"], "phone": P, "text": "Hello from the phone", "wa_id": "o1", "at": ISO}])
+    # a chat from the phone's history where only you wrote (imported, no "typed here" mark) counts too
+    H = "+12025559942"
+    events.process([{"type": "history_batch", "account": acc["id"], "phone": H, "name": "", "jid": "12025559942@s.whatsapp.net",
+                     "messages": [{"wa_id": "h1", "from_me": True, "text": "old note from me", "at": "2026-01-01T10:00:00.000Z"}]}])
+    sent = []
+    gateway.send = lambda aid, phone, text, **kw: sent.append((aid, phone, text)) or {"wa_id": "r1"}
+    engine.reply(cfg, P, "Following up")
+    assert sent == [(acc["id"], P, "Following up")], sent
+    engine.reply(cfg, H, "Still interested?")
+    assert sent[-1] == (acc["id"], H, "Still interested?"), sent
+    try:
+        engine.reply(cfg, "+12025550000", "hi")
+        raise AssertionError("no chat, still sent")
+    except ValueError as exc:
+        assert "no chat" in str(exc).lower()
+    # a lead who only got campaign messages and never answered stays with the campaign (its daily limits)
+    conn = db.connect()
+    conn.execute("INSERT INTO conversations (phone, account_id, last_out_at) VALUES ('+12025550001', ?, ?)", (acc["id"], ISO))
+    conn.close()
+    try:
+        engine.reply(cfg, "+12025550001", "hi")
+        raise AssertionError("campaign-only lead answered by hand")
+    except ValueError as exc:
+        assert "campaign" in str(exc), exc
+
+
+def check_delete_right_address(tmp: Path) -> None:
+    """Delete / edit / react go to the chat address the message lives in: the LID chat for a message written on the
+    phone, the plain number for one sent from here. Otherwise WhatsApp ignores them and it stays on their phone."""
+    cfg = make_cfg(tmp)
+    engine.setup(cfg)
+    db.utcnow = lambda: ISO
+    acc = engine.create_account("SIM")
+    events.process([{"type": "connection", "account": acc["id"], "state": "connected", "phone": "+15550000101"}])
+    P, L = "+12025559951", "998877665544@lid"
+    events.process([{"type": "message", "account": acc["id"], "phone": P, "text": "hi", "wa_id": "d-in", "at": ISO, "jid": L}])
+    events.process([{"type": "outgoing_manual", "account": acc["id"], "phone": P, "text": "from my phone", "wa_id": "d-phone", "at": ISO}])
+    calls = []
+    gateway.revoke = lambda aid, ph, wa, jid=None: calls.append((wa, jid)) or {"ok": True}
+    gateway.send = lambda aid, phone, text, **kw: {"wa_id": "d-dash"}
+    engine.reply(cfg, P, "from the dashboard")
+    rows = {r["wa_id"]: r["id"] for r in db.connect().execute("SELECT id, wa_id FROM messages WHERE phone=?", (P,))}
+    engine.delete_message(rows["d-phone"], True)
+    engine.delete_message(rows["d-dash"], True)
+    assert calls == [("d-phone", L), ("d-dash", None)], calls
+    try:
+        engine.delete_message(rows["d-in"], True)            # their message: only for me
+        raise AssertionError("deleted their message for everyone")
+    except ValueError:
+        pass
+    assert engine.delete_message(rows["d-in"], False)["ok"]
 
 
 def check_readd_number(tmp: Path) -> None:
@@ -2007,7 +2626,7 @@ def main() -> None:
     check_rules()
     for fn in (check_engine, check_dry_run, check_worker, check_api, check_zones, check_hold,
                check_proxy, check_team, check_migration, check_message_alerts,
-               check_reply_same_number, check_start_chat, check_media, check_reactions, check_inbox_basics, check_message_actions, check_chat_list, check_extras, check_pages_data, check_chat_read_elsewhere, check_load_older, check_dashboard, check_contacts, check_ticks_catch_up, check_new_countries, check_readd_number, check_daily_limit, check_number_checker):
+               check_reply_same_number, check_start_chat, check_media, check_reactions, check_inbox_basics, check_message_actions, check_chat_list, check_extras, check_pages_data, check_chat_read_elsewhere, check_load_older, check_dashboard, check_contacts, check_ticks_catch_up, check_new_countries, check_readd_number, check_delete_right_address, check_reply_any_chat, check_backfill_two_numbers, check_seen_on_phone, check_sync_button, check_old_messages_backfill, check_silent_phone_notice, check_documents, check_new_chat_number, check_storage, check_contact_names, check_history_batch, check_daily_limit, check_number_checker):
         with tempfile.TemporaryDirectory() as tmp:
             fn(Path(tmp))
         print(f"  ok  {fn.__name__}")

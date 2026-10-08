@@ -74,7 +74,7 @@ def review_resume(account_id: str) -> None:
 
 def check_global(now: datetime | None = None) -> bool:
     """Kill switch when delivery collapses across several accounts."""
-    now = now or datetime.now(timezone.utc)
+    now = now or db.parse_utc(db.utcnow())  # the clock the audit rows are stamped with
     limit = int(db.risk()["global_red_accounts"])
     conn = db.connect()
     try:

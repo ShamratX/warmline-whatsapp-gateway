@@ -12,6 +12,8 @@ import engine
 import events
 import gateway
 import health
+import backfill
+import storage
 
 _state = {"gateway_ok": False, "gateway_error": "not checked yet", "gateway_version": None}
 _lock = threading.Lock()
@@ -106,6 +108,8 @@ def start(cfg, interval: float = 60.0) -> None:
         return
     _started = True
     mark_reconnecting()
+    storage.start(cfg)
+    backfill.start()
 
     def loop() -> None:
         last_prune = 0.0

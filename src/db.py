@@ -106,6 +106,21 @@ CREATE TABLE IF NOT EXISTS sends (
   UNIQUE (lead_id, step)
 );
 
+-- Media files that are also in the cloud bucket (Settings -> Media storage).
+CREATE TABLE IF NOT EXISTS media_cloud (
+  name        TEXT PRIMARY KEY,
+  size        INTEGER NOT NULL DEFAULT 0,
+  uploaded_at TEXT NOT NULL
+);
+
+-- Names the phone knows, kept even before the chat exists here (they arrive in any order).
+CREATE TABLE IF NOT EXISTS contact_names (
+  phone       TEXT PRIMARY KEY,
+  saved_name  TEXT,
+  push_name   TEXT,
+  username    TEXT
+);
+
 -- One row per phone ever messaged: who owns the chat and what the person did.
 CREATE TABLE IF NOT EXISTS conversations (
   phone          TEXT PRIMARY KEY,
@@ -119,6 +134,18 @@ CREATE TABLE IF NOT EXISTS conversations (
   negative       INTEGER NOT NULL DEFAULT 0,
   unread         INTEGER NOT NULL DEFAULT 0,
   contact_name   TEXT,                 -- their WhatsApp profile name
+  push_name      TEXT,                 -- the name they set themselves (contact_name is the name you saved, when there is one)
+  username       TEXT,                 -- their WhatsApp @username, when WhatsApp tells us
+  name_saved     INTEGER NOT NULL DEFAULT 0,  -- 1 = contact_name is a name saved in your phone: profile names do not replace it
+  older_done      INTEGER NOT NULL DEFAULT 0,   -- 1 = every old message of this chat was asked from the phone (backfill.py)
+  older_asked_at  TEXT,
+  older_oldest    TEXT,
+  older_tries     INTEGER NOT NULL DEFAULT 0,
+  older_answered_at TEXT,                      -- the last time the phone answered an ask for this chat
+  older_silent    INTEGER NOT NULL DEFAULT 0,   -- asks in a row the phone did not answer (offline phone: try again later, never give up)
+  anchor_wa_id    TEXT,                       -- the oldest message the phone named for this chat (any kind: a call, a note)
+  anchor_from_me  INTEGER,
+  anchor_at       TEXT,
   avatar         TEXT,                 -- profile picture file in uploads/media
   avatar_at      TEXT,
   avatar_tried_at TEXT,
@@ -332,6 +359,19 @@ ADDED_COLUMNS = [
     ("leads", "tz", "TEXT NOT NULL DEFAULT ''"),
     ("audit", "actor", "TEXT"),
     ("conversations", "contact_name", "TEXT"),
+    ("conversations", "push_name", "TEXT"),
+    ("conversations", "older_done", "INTEGER NOT NULL DEFAULT 0"),
+    ("conversations", "older_asked_at", "TEXT"),
+    ("conversations", "older_oldest", "TEXT"),
+    ("conversations", "older_tries", "INTEGER NOT NULL DEFAULT 0"),
+    ("conversations", "older_answered_at", "TEXT"),
+    ("conversations", "anchor_wa_id", "TEXT"),
+    ("conversations", "anchor_from_me", "INTEGER"),
+    ("conversations", "anchor_at", "TEXT"),
+    ("conversations", "older_silent", "INTEGER NOT NULL DEFAULT 0"),
+    ("conversations", "name_saved", "INTEGER NOT NULL DEFAULT 0"),
+    ("conversations", "username", "TEXT"),
+    ("contact_names", "username", "TEXT"),
     ("messages", "media", "TEXT"),
     ("messages", "media_type", "TEXT"),
     ("messages", "reaction_them", "TEXT"),

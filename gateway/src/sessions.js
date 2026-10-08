@@ -5,7 +5,9 @@
 import fs from 'node:fs'
 import https from 'node:https'
 import path from 'node:path'
+import { pipeline } from 'node:stream/promises'
 import makeWASocket, {
+  ALL_WA_PATCH_NAMES,
   Browsers,
   downloadMediaMessage,
   WAMessageStubType,
@@ -42,7 +44,8 @@ import {
 const SENT_MEMORY = 2000 // ids of our own sends kept to tell bot sends from hand-typed ones
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const PROXY_FILE = 'proxy.json'
-const MAX_DOWNLOAD = 40 * 1024 * 1024 // bigger incoming files are shown as text only
+const MAX_DOWNLOAD = 2 * 1024 ** 3 // WhatsApp's own limit for a file; saved to disk as it arrives, never held in memory
+const HISTORY_WORKERS = 3 // old files downloaded at the same time
 const MAX_AVATAR = 2 * 1024 * 1024
 const run = promisify(execFile)
 
@@ -202,11 +205,14 @@ class Session {
       userDevicesCache: this.devices,
       auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, logger) },
       logger,
-      browser: Browsers.macOS('Desktop'),
+      // Linked like WhatsApp Web (Chrome). Measured on real numbers (2026-10-08): the phone answers "send me older
+      // messages" only for a web-type link; links of the desktop type (Mac OS / Ubuntu 'Desktop') got no answer at
+      // all, and their full-history part came empty. Mac OS or Windows 'Desktop' with full sync is refused (428).
+      browser: Browsers.macOS('Chrome'),
       markOnlineOnConnect: false,
-      syncFullHistory: false,
-      // Old chats are never pulled by themselves: only the answer to "Load older messages" is accepted.
-      shouldSyncHistoryMessage: ({ syncType }) => syncType === proto.HistorySync.HistorySyncType.ON_DEMAND,
+      // The phone sends all its chat history once, when the number is first linked. Every part is accepted.
+      syncFullHistory: true,
+      shouldSyncHistoryMessage: () => true,
       getMessage: async (key) => this.sent.get(key.id)?.message || undefined,
     })
     this.sock = sock
@@ -218,6 +224,8 @@ class Session {
     sock.ev.on('messages.update', (updates) => this.onUpdates(updates))
     sock.ev.on('chats.update', (updates) => this.onChatsUpdate(sock, updates).catch(() => {}))
     sock.ev.on('messaging-history.set', (h) => this.onHistory(sock, h).catch((e) => this.manager.log.error(`[${this.id}] history: ${e.message}`)))
+    sock.ev.on('contacts.upsert', (list) => this.onContacts(sock, list).catch((e) => this.manager.log.error(`[${this.id}] contacts: ${e.message}`)))
+    sock.ev.on('contacts.update', (list) => this.onContacts(sock, list).catch((e) => this.manager.log.error(`[${this.id}] contacts: ${e.message}`)))
     sock.ev.on('presence.update', (u) => this.onPresence(sock, u).catch(() => {}))
     sock.ev.on('call', (calls) => this.onCalls(sock, calls).catch((e) => this.manager.log.error(`[${this.id}] call: ${e.message}`)))
   }
@@ -355,11 +363,19 @@ class Session {
   async saveMedia(sock, msg, media) {
     const dir = this.manager.mediaDir
     if (!dir || (media.size && media.size > MAX_DOWNLOAD)) return null
-    const data = await downloadMediaMessage(msg, 'buffer', {}, { logger: this.manager.baileysLogger, reuploadRequest: sock.updateMediaMessage })
-    if (!data?.length || data.length > MAX_DOWNLOAD) return null
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
     const name = safeMediaName(media.kind, media.fileName, media.mimetype)
-    fs.writeFileSync(path.join(dir, name), data, { mode: 0o600 })
+    const file = path.join(dir, name)
+    const part = `${file}.part` // the dashboard and the cloud copy only ever see finished files
+    try {
+      const stream = await (this.manager.downloadMedia || downloadMediaMessage)(msg, 'stream', {}, { logger: this.manager.baileysLogger, reuploadRequest: sock.updateMediaMessage })
+      await pipeline(stream, fs.createWriteStream(part, { mode: 0o600 }))
+      if (!fs.statSync(part).size) throw new Error('empty file')
+      fs.renameSync(part, file)
+    } catch (err) {
+      fs.rmSync(part, { force: true }) // never leave half a file
+      throw err
+    }
     return name
   }
 
@@ -394,32 +410,142 @@ class Session {
     if (!chat) throw httpError(400, 'invalid phone')
     if (!oldest || typeof oldest.id !== 'string' || !(Number(oldest.ts) > 0)) throw httpError(400, 'no message to start from')
     const n = Math.max(1, Math.min(50, Number(count) || 50))
-    await sock.fetchMessageHistory(n, { remoteJid: chat, id: oldest.id, fromMe: Boolean(oldest.from_me) }, Number(oldest.ts) * 1000)
+    // The phone keeps many chats under their new "LID" address and does not answer for the plain phone address.
+    let target = chat
+    if (/@s\.whatsapp\.net$/.test(chat)) {
+      const lid = await sock.signalRepository?.lidMapping?.getLIDForPN?.(chat).catch(() => null)
+      if (lid) target = lid.replace(/:\d+@/, '@')
+    }
+    await sock.fetchMessageHistory(n, { remoteJid: target, id: oldest.id, fromMe: Boolean(oldest.from_me) }, Number(oldest.ts) * 1000)
     return { ok: true, count: n }
   }
 
-  // Older messages the phone sent after "Load older messages". Saved quietly: no alerts, no unread.
-  async onHistory(sock, { messages, syncType }) {
-    if (syncType !== proto.HistorySync.HistorySyncType.ON_DEMAND) return
+  // Older messages from the phone: the answer to "Load older messages" (ON_DEMAND), or the whole history it
+  // sends once when the number is first linked. Saved quietly: no alerts, no unread.
+  async onHistory(sock, { messages, chats, contacts, syncType, lidPnMappings }) {
+    if (contacts?.length) await this.onContacts(sock, contacts)
+    const onDemand = syncType === proto.HistorySync.HistorySyncType.ON_DEMAND
+    const names = new Map((chats || []).map((c) => [c.id, c.name || c.displayName || '']))
+    const unread = new Map((chats || []).map((c) => [c.id, Math.max(0, Number(c.unreadCount) || 0)])) // what the phone has not read yet
+    const pnOfLid = new Map((lidPnMappings || []).map((m) => [m.lid, m.pn]))
+    for (const c of chats || []) if (c.pnJid && /@lid$/.test(c.id)) pnOfLid.set(c.id, c.pnJid)
+    const seen = { messages: (messages || []).length, chats: (chats || []).length, saved: 0, noText: 0, noNumber: 0, ignored: 0 } // for the log: what the phone sent, what we kept
+    if (onDemand) {
+      // The phone answered for these chats (even when the answer holds no text): the dashboard knows it can stop waiting.
+      const ids = new Set([...(chats || []).map((c) => c.id), ...(messages || []).map((m) => m.key?.remoteJid)].filter(Boolean))
+      const phones = new Set()
+      for (const jid of ids) { if (!isIgnoredJid(jid)) { const phone = await this.phoneOf(sock, { remoteJid: jid }); if (phone) phones.add(phone) } }
+      if (phones.size) this.manager.emit({ type: 'history_answered', account: this.id, phones: [...phones] })
+    }
+    const byChat = new Map()
+    const files = [] // old photos, videos and documents: their files are fetched after the texts are saved
+    // The oldest message of each chat, of any kind (a "missed call" or "messages are encrypted" note included): where the
+    // next ask for older messages starts, even for a chat with no text at all yet.
+    const anchors = new Map()
+    const resolve = (key) => this.phoneOf(sock, key.remoteJidAlt || !pnOfLid.has(key.remoteJid) ? key : { ...key, remoteJidAlt: pnOfLid.get(key.remoteJid) })
+    const entry = (phone, jid) => {
+      if (!byChat.has(phone)) byChat.set(phone, { jid, name: names.get(jid) || '', unread: unread.get(jid) || 0, messages: [] })
+      return byChat.get(phone)
+    }
     for (const msg of messages || []) {
       const key = msg.key || {}
-      if (!key.id || isIgnoredJid(key.remoteJid)) continue
-      const text = messageText(msg.message)
-      if (text === null || reactionOf(msg.message)) continue
-      const phone = await this.phoneOf(sock, key)
-      if (!phone) continue
+      if (!key.id || isIgnoredJid(key.remoteJid)) { seen.ignored += 1; continue }
       const ts = Number(msg.messageTimestamp) || 0
+      if (ts && key.remoteJid) {
+        const known = anchors.get(key.remoteJid)
+        if (!known || ts < known.ts) anchors.set(key.remoteJid, { id: key.id, from_me: Boolean(key.fromMe), ts, alt: key.remoteJidAlt })
+      }
+      const text = messageText(msg.message)
+      if (text === null || reactionOf(msg.message)) { seen.noText += 1; continue }
+      const phone = await resolve(key)
+      if (!phone) { seen.noNumber += 1; continue }
       if (!ts) continue
+      seen.saved += 1
       const media = mediaOf(msg.message)
       const quoted = quotedOf(msg.message)
-      this.manager.emit({
+      const event = {
         type: 'history_message', account: this.id, phone, wa_id: key.id, from_me: Boolean(key.fromMe),
         text: media ? media.caption || '' : text, at: new Date(ts * 1000).toISOString(),
         ...(key.fromMe && statusWord(msg.status) ? { status: statusWord(msg.status) } : {}), // the phone's tick for it
         ...(media ? { media_type: media.kind } : {}),
+        ...(media?.fileName ? { file_name: media.fileName.slice(0, 120) } : {}),
         ...(quoted ? { quote_id: quoted.id, quote_text: quoted.text } : {}),
-      })
+      }
+      if (media) files.push({ msg, media, phone, wa_id: key.id, ts })
+      if (onDemand) { this.manager.emit(event); continue }
+      entry(phone, key.remoteJid).messages.push(event)
     }
+    // Every chat the phone listed, also the ones with nothing to show yet (only a call or a note in this part, or no
+    // message at all): the chat list then matches the phone, and old messages can still be asked for each one.
+    const stamps = new Map((chats || []).map((c) => [c.id, Number(c.conversationTimestamp) || 0]))
+    const anchorOf = (a) => (a ? { id: a.id, from_me: a.from_me, at: new Date(a.ts * 1000).toISOString() } : undefined)
+    for (const jid of new Set([...stamps.keys(), ...anchors.keys()])) {
+      if (isIgnoredJid(jid)) continue
+      const phone = await resolve({ remoteJid: jid, remoteJidAlt: anchors.get(jid)?.alt })
+      if (!phone) continue
+      const anchor = anchors.get(jid)
+      if (onDemand) {
+        if (anchor) this.manager.emit({ type: 'history_anchor', account: this.id, phone, anchor: anchorOf(anchor) })
+        continue
+      }
+      const chat = entry(phone, jid)
+      if (anchor && (!chat.anchor || anchor.ts < chat.anchor.ts)) chat.anchor = anchor
+      const stamp = stamps.get(jid) || 0
+      if (stamp > (chat.stamp || 0)) chat.stamp = stamp
+    }
+    // The first-link history can be tens of thousands of messages: sent as a few big events, not one each.
+    for (const [phone, chat] of byChat) {
+      const extra = {
+        ...(chat.unread ? { unread: chat.unread } : {}),
+        ...(chat.anchor ? { anchor: anchorOf(chat.anchor) } : {}),
+        ...(chat.stamp ? { last_at: new Date(chat.stamp * 1000).toISOString() } : {}),
+      }
+      for (let i = 0; i < Math.max(1, chat.messages.length); i += 200) {
+        this.manager.emit({
+          type: 'history_batch', account: this.id, phone, jid: chat.jid, name: chat.name, ...extra,
+          messages: chat.messages.slice(i, i + 200).map(({ type, account, phone: _p, ...rest }) => rest),
+        })
+      }
+    }
+    this.manager.log.info(`[${this.id}] history ${proto.HistorySync.HistorySyncType[syncType] ?? syncType}: ${seen.chats} chats, ${seen.messages} messages sent by the phone, ${seen.saved} kept, ${seen.noText} not text (system notes), ${seen.noNumber} without a phone number, ${seen.ignored} groups/broadcasts`)
+    this.queueHistoryFiles(sock, files)
+  }
+
+  // The files of old messages, every one, newest first, a few at a time in the background (the texts are already
+  // saved). A file WhatsApp no longer has is skipped after two tries: that message keeps its label.
+  queueHistoryFiles(sock, files) {
+    this.fileQueue = [...(this.fileQueue || []), ...files].sort((a, b) => b.ts - a.ts)
+    this.fileWorkers ||= 0
+    while (this.fileWorkers < HISTORY_WORKERS && this.fileQueue.length) {
+      this.fileWorkers += 1
+      this.runFileWorker(sock).catch((e) => this.manager.log.warn(`[${this.id}] history files: ${e.message}`)).finally(() => { this.fileWorkers -= 1 })
+    }
+  }
+
+  async runFileWorker(sock) {
+    for (let f = this.fileQueue.shift(); f; f = this.fileQueue.shift()) {
+      if (sock !== this.sock) { this.fileQueue = []; return } // the number reconnected: the next history sync fills it again
+      let name = null
+      for (let attempt = 0; attempt < 2 && !name; attempt += 1) name = await this.saveMedia(sock, f.msg, f.media).catch(() => null)
+      if (name) this.manager.emit({ type: 'history_media', account: this.id, phone: f.phone, wa_id: f.wa_id, media: name, media_type: f.media.kind, text: f.media.caption || '' })
+    }
+  }
+
+  // Names from the phone's address book (the name you saved) and the name they set themselves, like the contact
+  // card in WhatsApp. The dashboard keeps them for chats that exist now or are imported later.
+  async onContacts(sock, list) {
+    const items = []
+    for (const c of list || []) {
+      const jid = c.phoneNumber || c.id
+      if (!jid || isIgnoredJid(jid)) continue
+      const saved = String(c.name || '').trim().slice(0, 120)
+      const own = String(c.notify || c.verifiedName || '').trim().slice(0, 120)
+      const user = String(c.username || '').trim().replace(/^@/, '').slice(0, 60)
+      if (!saved && !own && !user) continue
+      const phone = await this.phoneOf(sock, { remoteJid: jid, remoteJidAlt: c.phoneNumber })
+      if (phone) items.push({ phone, ...(saved ? { name: saved } : {}), ...(own ? { notify: own } : {}), ...(user ? { username: user } : {}) })
+    }
+    for (let i = 0; i < items.length; i += 200) this.manager.emit({ type: 'contact_names', account: this.id, items: items.slice(i, i + 200) })
   }
 
   // A chat read on another device (phone, WhatsApp Web, desktop): WhatsApp tells every linked device.
@@ -427,7 +553,7 @@ class Session {
     for (const u of updates || []) {
       if (u?.unreadCount !== 0 || !u.id || isIgnoredJid(u.id)) continue
       const phone = await this.phoneOf(sock, { remoteJid: u.id })
-      if (phone) this.manager.emit({ type: 'chat_read', account: this.id, phone })
+      this.manager.emit({ type: 'chat_read', account: this.id, jid: u.id, ...(phone ? { phone } : {}) }) // the dashboard finds it by address too
     }
   }
 
@@ -458,6 +584,17 @@ class Session {
   needLive() {
     if (this.state !== 'connected' || !this.sock) throw httpError(409, `account is ${this.state}`)
     return this.sock
+  }
+
+  // "Sync": ask WhatsApp for what changed in the phone's lists since the last time (saved names, chats read, pinned,
+  // muted). The answers arrive as the usual events. Old messages are asked separately by the dashboard.
+  async resync() {
+    const sock = this.needLive()
+    await Promise.race([
+      sock.resyncAppState(ALL_WA_PATCH_NAMES, false),
+      new Promise((_, reject) => setTimeout(() => reject(httpError(504, 'the phone did not answer in time')), 45000)),
+    ])
+    return { ok: true }
   }
 
   async subscribePresence(phone) {
@@ -596,29 +733,42 @@ class Session {
   }
 
   // React to a message with an emoji ('' takes the reaction back).
-  async react(phone, waId, fromMe, emoji) {
+  // The address of the chat a message lives in: the one the dashboard knows (often the new "LID" address), else
+  // the plain phone address. A delete / edit / reaction with the wrong address is ignored by WhatsApp.
+  chatJid(phone, jid) {
+    return typeof jid === 'string' && /@(s\.whatsapp\.net|lid)$/.test(jid) ? jid : phoneToJid(phone)
+  }
+
+  async react(phone, waId, fromMe, emoji, jid) {
     const sock = this.needLive()
-    const jid = phoneToJid(phone)
-    if (!jid || typeof waId !== 'string' || !waId) throw httpError(400, 'invalid request')
-    await sock.sendMessage(jid, { react: { text: String(emoji || '').slice(0, 16), key: { remoteJid: jid, fromMe: Boolean(fromMe), id: waId } } })
+    const chat = this.chatJid(phone, jid)
+    if (!chat || typeof waId !== 'string' || !waId) throw httpError(400, 'invalid request')
+    await sock.sendMessage(chat, { react: { text: String(emoji || '').slice(0, 16), key: { remoteJid: chat, fromMe: Boolean(fromMe), id: waId } } })
     return { ok: true }
   }
 
-  // Change the text of a message we sent (WhatsApp allows it for 15 minutes).
-  async edit(phone, waId, text) {
+  async edit(phone, waId, text, jid) {
     const sock = this.needLive()
-    const jid = phoneToJid(phone)
-    if (!jid || typeof waId !== 'string' || !waId || typeof text !== 'string' || !text.trim()) throw httpError(400, 'invalid request')
-    await sock.sendMessage(jid, { text, edit: { remoteJid: jid, fromMe: true, id: waId } })
+    const chat = this.chatJid(phone, jid)
+    if (!chat || typeof waId !== 'string' || !waId || typeof text !== 'string' || !text.trim()) throw httpError(400, 'invalid request')
+    await sock.sendMessage(chat, { text, edit: { remoteJid: chat, fromMe: true, id: waId } })
     return { ok: true }
   }
 
-  // Delete a message we sent, for everyone in the chat.
-  async revoke(phone, waId) {
+  async revoke(phone, waId, jid) {
     const sock = this.needLive()
-    const jid = phoneToJid(phone)
-    if (!jid || typeof waId !== 'string' || !waId) throw httpError(400, 'invalid request')
-    await sock.sendMessage(jid, { delete: { remoteJid: jid, fromMe: true, id: waId } })
+    const chat = this.chatJid(phone, jid)
+    if (!chat || typeof waId !== 'string' || !waId) throw httpError(400, 'invalid request')
+    try {
+      await sock.sendMessage(chat, { delete: { remoteJid: chat, fromMe: true, id: waId } })
+    } catch (err) {
+      this.manager.log.warn(`[${this.id}] delete for everyone ${waId} via ${chat} failed: ${err.message}`)
+      throw err
+    }
+    // The same chat under its other address: WhatsApp ignores the copy that does not match the message.
+    const plain = phoneToJid(phone)
+    if (plain && plain !== chat) await sock.sendMessage(plain, { delete: { remoteJid: plain, fromMe: true, id: waId } }).catch(() => {})
+    this.manager.log.info(`[${this.id}] delete for everyone ${waId} sent via ${chat}${plain && plain !== chat ? ` and ${plain}` : ''}`)
     return { ok: true }
   }
 

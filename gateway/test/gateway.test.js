@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import { Readable } from 'node:stream'
 import os from 'node:os'
 import path from 'node:path'
 import { EventEmitter } from 'node:events'
@@ -336,7 +337,7 @@ test('chat read on another device: only a read (unread 0) is passed on, groups a
     { id: '15557654321@s.whatsapp.net', unreadCount: 3 },
     { id: '120363000000000000@g.us', unreadCount: 0 },
   ])
-  assert.deepEqual(emitted, [{ type: 'chat_read', account: 'acc1', phone: '+15551234567' }])
+  assert.deepEqual(emitted, [{ type: 'chat_read', account: 'acc1', jid: '15551234567@s.whatsapp.net', phone: '+15551234567' }])
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
@@ -400,17 +401,45 @@ test('load older messages: the phone is asked, its answer is passed on quietly',
   await assert.rejects(s.loadOlder('+15551234567', null, null, 50), (e) => e.status === 400)
   await s.loadOlder('+15551234567', '15551234567@s.whatsapp.net', { id: 'OLD1', from_me: false, ts: 1790000000 }, 500)
   assert.deepEqual(asked, [[50, { remoteJid: '15551234567@s.whatsapp.net', id: 'OLD1', fromMe: false }, 1790000000000]])
+  // The phone keeps the chat under its LID: the ask goes to that address.
+  asked.length = 0
+  sock.signalRepository.lidMapping.getLIDForPN = async () => '9988776655:12@lid'
+  await s.loadOlder('+15551234567', '15551234567@s.whatsapp.net', { id: 'OLD1', from_me: false, ts: 1790000000 }, 50)
+  assert.equal(asked[0][1].remoteJid, '9988776655@lid')
+  delete sock.signalRepository.lidMapping.getLIDForPN
   const key = { remoteJid: '15551234567@s.whatsapp.net', fromMe: false }
   await s.onHistory(sock, { syncType: 6, messages: [
     { key: { ...key, id: 'H1' }, message: { conversation: 'older text' }, messageTimestamp: 1789990000 },
     { key: { ...key, id: 'H2', fromMe: true }, message: { conversation: 'my older text' }, messageTimestamp: 1789990100 },
     { key: { ...key, id: 'H3' }, message: { reactionMessage: { key: { id: 'H1' }, text: '\u{1F44D}' } }, messageTimestamp: 1789990200 },
   ] })
-  await s.onHistory(sock, { syncType: 1, messages: [{ key: { ...key, id: 'X' }, message: { conversation: 'not asked for' }, messageTimestamp: 1789990300 }] })
-  assert.deepEqual(emitted.map((e) => [e.type, e.wa_id, e.from_me, e.at]), [
+  assert.deepEqual(emitted.filter((e) => e.type === 'history_answered').map((e) => e.phones), [['+15551234567']]) // the phone answered
+  assert.deepEqual(emitted.filter((e) => e.type === 'history_message').map((e) => [e.type, e.wa_id, e.from_me, e.at]), [
     ['history_message', 'H1', false, new Date(1789990000 * 1000).toISOString()],
     ['history_message', 'H2', true, new Date(1789990100 * 1000).toISOString()],
   ])
+  // The history the phone sends when the number is first linked arrives as one batch per chat.
+  emitted.length = 0
+  await s.onHistory(sock, { syncType: 1, chats: [{ id: key.remoteJid, name: 'Rafi' }], messages: [{ key: { ...key, id: 'X' }, message: { conversation: 'from the first sync' }, messageTimestamp: 1789990300 }] })
+  assert.equal(emitted.length, 1)
+  assert.equal(emitted[0].type, 'history_batch')
+  assert.equal(emitted[0].name, 'Rafi')
+  assert.deepEqual(emitted[0].messages.map((m) => [m.wa_id, m.text]), [['X', 'from the first sync']])
+  assert.equal(emitted[0].unread, undefined) // nothing unread on the phone: no field
+  // A chat with unread messages on the phone says how many.
+  emitted.length = 0
+  await s.onHistory(sock, { syncType: 1, chats: [{ id: key.remoteJid, name: 'Rafi', unreadCount: 3 }], messages: [{ key: { ...key, id: 'U1' }, message: { conversation: 'unread one' }, messageTimestamp: 1789990350 }] })
+  assert.equal(emitted[0].unread, 3)
+  // An old document: the batch carries its name; its file follows as a history_media event.
+  emitted.length = 0
+  s.saveMedia = async () => '20260101-prices.csv'
+  await s.onHistory(sock, { syncType: 1, messages: [{ key: { ...key, id: 'D1' }, messageTimestamp: 1789990400,
+    message: { documentMessage: { fileName: 'prices.csv', mimetype: 'text/csv', fileLength: 10 } } }] })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(emitted[0].type, 'history_batch')
+  assert.equal(emitted[0].messages[0].file_name, 'prices.csv')
+  const filed = emitted.find((e) => e.type === 'history_media')
+  assert.deepEqual([filed.wa_id, filed.media, filed.media_type], ['D1', '20260101-prices.csv', 'document'])
 })
 
 test('mark read: receipts go to the exact chat address and the whole chat is marked read', async () => {
@@ -553,4 +582,111 @@ test('checker routes need the token and a checker', async () => {
   await new Promise((r) => bare.listen(0, '127.0.0.1', r))
   assert.equal((await fetch(`http://127.0.0.1:${bare.address().port}/checker`, { headers: auth })).status, 503)
   bare.close()
+})
+
+test('old files: every one is saved to disk as a stream, a failed one is tried twice, no half files stay', async () => {
+  const media = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-media-'))
+  const manager = new SessionManager({ sessionsDir: fs.mkdtempSync(path.join(os.tmpdir(), 'gw-hf-')), outbox: null, mediaDir: media, log: { info() {}, warn() {}, error() {} } })
+  const s = manager.get('acc1', true)
+  const emitted = []
+  manager.emit = (e) => emitted.push(e)
+  const sock = {}
+  s.sock = sock
+  const tries = new Map()
+  manager.downloadMedia = async (msg) => {
+    tries.set(msg.id, (tries.get(msg.id) || 0) + 1)
+    if (msg.id === 'bad') return Readable.from((async function* () { yield Buffer.from('part'); throw new Error('expired') })())
+    if (msg.id === 'flaky' && tries.get('flaky') === 1) throw new Error('first try fails')
+    return Readable.from([Buffer.from(`data of ${msg.id}`)])
+  }
+  const mk = (id, ts, kind = 'video') => ({ msg: { id }, media: { kind, mimetype: 'video/mp4', fileName: `${id}.mp4`, caption: '', size: 100 }, phone: '+15551234567', wa_id: id, ts })
+  const many = Array.from({ length: 350 }, (_, i) => mk(`v${i}`, 1000 + i))
+  s.queueHistoryFiles(sock, [...many, mk('bad', 5), mk('flaky', 6)])
+  for (let i = 0; i < 100 && s.fileWorkers; i += 1) await new Promise((r) => setTimeout(r, 50))
+  const saved = emitted.filter((e) => e.type === 'history_media')
+  assert.equal(saved.length, 351) // all 350 and the flaky one (second try); the one that always fails is skipped
+  assert.equal(tries.get('bad'), 2)
+  assert.equal(tries.get('flaky'), 2)
+  assert.equal(fs.readdirSync(media).length, 351) // no partial file of the failed one
+  assert.equal(fs.readFileSync(path.join(media, saved.find((e) => e.wa_id === 'v7').media), 'utf8'), 'data of v7')
+})
+
+test('contact names: the saved name and the name they set go to the dashboard', async () => {
+  const manager = new SessionManager({ sessionsDir: fs.mkdtempSync(path.join(os.tmpdir(), 'gw-cn-')), outbox: null, log: { info() {}, warn() {}, error() {} } })
+  const s = manager.get('acc1', true)
+  const emitted = []
+  manager.emit = (e) => emitted.push(e)
+  const sock = { signalRepository: { lidMapping: { getPNForLID: async () => null } } }
+  await s.onContacts(sock, [
+    { id: '8801712345678@s.whatsapp.net', name: 'Rafi (shop)', notify: 'Rafi A' },
+    { id: '8801712345679@s.whatsapp.net', notify: 'Only profile' },
+    { id: '123@lid', phoneNumber: '8801712345680@s.whatsapp.net', name: 'By number' },
+    { id: '8801712345682@s.whatsapp.net', username: '@rafi_bd' },
+    { id: '8801712345681@s.whatsapp.net' },          // no name at all: skipped
+    { id: '1203630@g.us', name: 'A group' },          // groups are not imported
+  ])
+  assert.equal(emitted.length, 1)
+  assert.equal(emitted[0].type, 'contact_names')
+  assert.deepEqual(emitted[0].items, [
+    { phone: '+8801712345678', name: 'Rafi (shop)', notify: 'Rafi A' },
+    { phone: '+8801712345679', notify: 'Only profile' },
+    { phone: '+8801712345680', name: 'By number' },
+    { phone: '+8801712345682', username: 'rafi_bd' },
+  ])
+})
+
+test('sync: the phone lists are fetched (names, read chats), refused while the number is offline', async () => {
+  const manager = new SessionManager({ sessionsDir: fs.mkdtempSync(path.join(os.tmpdir(), 'gw-rs-')), outbox: null, log: { info() {}, warn() {}, error() {} } })
+  const s = manager.get('acc1', true)
+  await assert.rejects(s.resync(), (e) => e.status === 409)
+  const calls = []
+  s.sock = { resyncAppState: async (names, initial) => { calls.push([names, initial]) } }
+  s.state = 'connected'
+  assert.deepEqual(await s.resync(), { ok: true })
+  assert.deepEqual(calls[0][0], ['critical_block', 'critical_unblock_low', 'regular_high', 'regular_low', 'regular'])
+  assert.equal(calls[0][1], false) // only what changed since last time
+})
+
+test('first sync: every chat the phone lists is passed on, also one with only a call or no message yet', async () => {
+  const manager = new SessionManager({ sessionsDir: fs.mkdtempSync(path.join(os.tmpdir(), 'gw-hc-')), outbox: null, log: { info() {}, warn() {}, error() {} } })
+  const s = manager.get('acc1', true)
+  const emitted = []
+  manager.emit = (e) => emitted.push(e)
+  const sock = { signalRepository: { lidMapping: { getPNForLID: async () => null } } }
+  s.sock = sock
+  const A = '15550000001@s.whatsapp.net', B = '15550000002@s.whatsapp.net', C = '15550000003@s.whatsapp.net', G = '1203630@g.us'
+  await s.onHistory(sock, { syncType: 0,
+    chats: [{ id: A, name: 'Text chat', conversationTimestamp: 1790000300 }, { id: B, name: 'Only a call', conversationTimestamp: 1790000200 },
+      { id: C, name: 'Nothing yet', conversationTimestamp: 1790000100 }, { id: G, name: 'A group', conversationTimestamp: 1790000000 }],
+    messages: [
+      { key: { remoteJid: A, id: 'A0', fromMe: false }, message: { protocolMessage: {} }, messageTimestamp: 1790000000 },   // a note, older
+      { key: { remoteJid: A, id: 'A1', fromMe: false }, message: { conversation: 'hello' }, messageTimestamp: 1790000300 },
+      { key: { remoteJid: B, id: 'B1', fromMe: true }, messageStubType: 40, messageTimestamp: 1790000200 },                // missed call note
+    ] })
+  const batches = Object.fromEntries(emitted.filter((e) => e.type === 'history_batch').map((e) => [e.phone, e]))
+  assert.deepEqual(Object.keys(batches).sort(), ['+15550000001', '+15550000002', '+15550000003'])   // no group
+  assert.deepEqual(batches['+15550000001'].messages.map((m) => m.wa_id), ['A1'])
+  assert.deepEqual(batches['+15550000001'].anchor, { id: 'A0', from_me: false, at: new Date(1790000000 * 1000).toISOString() })
+  assert.deepEqual(batches['+15550000002'].messages, [])
+  assert.equal(batches['+15550000002'].anchor.id, 'B1')
+  assert.equal(batches['+15550000003'].last_at, new Date(1790000100 * 1000).toISOString())
+  assert.equal(batches['+15550000003'].anchor, undefined)
+  // an answer to an old-message ask that names an older note moves the starting point back
+  emitted.length = 0
+  await s.onHistory(sock, { syncType: 6, chats: [], messages: [{ key: { remoteJid: A, id: 'A-1', fromMe: false }, message: { protocolMessage: {} }, messageTimestamp: 1789990000 }] })
+  const moved = emitted.find((e) => e.type === 'history_anchor')
+  assert.deepEqual([moved.phone, moved.anchor.id], ['+15550000001', 'A-1'])
+})
+
+test('delete for everyone: sent to the chat address the message lives in, and to the plain number too', async () => {
+  const manager = new SessionManager({ sessionsDir: fs.mkdtempSync(path.join(os.tmpdir(), 'gw-rv-')), outbox: null, log: { info() {}, warn() {}, error() {} } })
+  const s = manager.get('acc1', true)
+  const sent = []
+  s.sock = { sendMessage: async (jid, content) => { sent.push([jid, content.delete?.remoteJid, content.delete?.id]) } }
+  s.state = 'connected'
+  await s.revoke('+15551234567', 'M1', '998877@lid')
+  assert.deepEqual(sent, [['998877@lid', '998877@lid', 'M1'], ['15551234567@s.whatsapp.net', '15551234567@s.whatsapp.net', 'M1']])
+  sent.length = 0
+  await s.revoke('+15551234567', 'M2')             // no address known: the plain number only
+  assert.deepEqual(sent, [['15551234567@s.whatsapp.net', '15551234567@s.whatsapp.net', 'M2']])
 })

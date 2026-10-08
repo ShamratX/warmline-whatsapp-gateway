@@ -242,10 +242,9 @@ def dashboard(range_key: str = "all", account_id: str = "", now: datetime | None
         mine = {p for p in cur["_contacted"] if lead_of.get(p, (0,))[0] == camp["id"]}
         sent = sum(1 for s in sends if s.get("t") and start <= s["t"] <= now and s["campaign_id"] == camp["id"])
         replied = sum(1 for p in mine if p in cur["_replied_c"])
-        if sent or mine or camp["active"]:
-            per_campaign.append({"id": camp["id"], "name": camp["name"], "active": bool(camp["active"]),
-                                 "leads": leads_per_campaign.get(camp["id"], 0), "contacted": len(mine), "sent": sent,
-                                 "replied": replied, "reply_rate": _pct(replied, len(mine))})
+        per_campaign.append({"id": camp["id"], "name": camp["name"], "active": bool(camp["active"]),
+                             "leads": leads_per_campaign.get(camp["id"], 0), "contacted": len(mine), "sent": sent,
+                             "replied": replied, "reply_rate": _pct(replied, len(mine))})
     per_campaign.sort(key=lambda c: (-c["sent"], c["name"]))
 
     def public(w: dict | None) -> dict | None:
