@@ -585,11 +585,9 @@ details.adv[open] > summary { margin-bottom: 10px; }
 .nums-card .nums-scroll .dtable { height: auto; }
 .nums-card #nums-more { align-self: flex-start; margin-top: 6px; }
 @media (min-width: 1101px) {
-  /* side by side: Countries and Numbers keep one fixed height; "Show all" scrolls inside, the cards never grow */
-  .dash-cols { grid-template-rows: auto 384px; }
+  /* side by side: Countries and Numbers share one height, the taller list's (no fixed size); "Show all" scrolls inside (max 330px) */
   .ctry-card, .nums-card { display: flex; flex-direction: column; min-height: 0; }
-  .ctry-card .clist, .nums-card .tw { flex: 0 1 auto; min-height: 0; overflow-y: auto; } /* own height, "Show all" right below; at its end the page scrolls on */
-  .ctry-card .clist.scroll, .nums-card .tw.nums-scroll { flex: 1; max-height: none; }
+  .ctry-card .clist, .nums-card .tw { flex: 0 1 auto; min-height: 0; overflow-y: auto; } /* at its end the page scrolls on */
   .ctry-card #ctry-more, .nums-card #nums-more { align-self: flex-start; flex: none; }
 }
 .dash-cols .card { margin-bottom: 0; }
