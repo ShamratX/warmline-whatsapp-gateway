@@ -247,6 +247,15 @@ CREATE TABLE IF NOT EXISTS seen_events (
   at       TEXT NOT NULL
 );
 
+-- A tick (delivered / read) that came before its message was saved: a message typed on the phone can reach
+-- this app minutes after the person read it, and a send is saved only after WhatsApp took it. Applied by the
+-- triggers below the moment the message (or campaign send) gets that WhatsApp id. Old rows are pruned.
+CREATE TABLE IF NOT EXISTS early_receipts (
+  wa_id  TEXT PRIMARY KEY,
+  status TEXT NOT NULL,
+  at     TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_sends_account ON sends (account_id, sent_at);
 CREATE INDEX IF NOT EXISTS idx_sends_phone_day ON sends (phone, day);
 CREATE INDEX IF NOT EXISTS idx_sends_campaign ON sends (campaign_id, day);
@@ -411,6 +420,50 @@ def parse_utc(value: str) -> datetime:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
+# Same order as risk.DELIVERY_ORDER; "error" always wins, and is never replaced (risk.better_delivery).
+def _rank(expr: str) -> str:
+    return f"CASE {expr} WHEN 'pending' THEN 0 WHEN 'server_ack' THEN 1 WHEN 'delivered' THEN 2 WHEN 'read' THEN 3 ELSE -1 END"
+
+
+_EARLY = "(SELECT status FROM early_receipts WHERE wa_id = NEW.wa_id)"
+
+
+def _better(old_column: str) -> str:
+    """SQL: the waiting tick moves this row forward (risk.better_delivery)."""
+    old = f"COALESCE({old_column}, '')"
+    return (f"(({_EARLY} = 'error' AND {old} != 'error') OR "
+            f"({old} != 'error' AND {_EARLY} != 'error' AND {_rank(_EARLY)} > {_rank(old)}))")
+
+
+_EARLY_TO_MESSAGE = f"""
+  UPDATE messages SET status = {_EARLY} WHERE id = NEW.id AND {_better('status')};
+  -- like a live tick: read (or delivered) means the earlier ones in that chat were too
+  UPDATE messages SET status = 'read' WHERE {_EARLY} = 'read' AND phone = NEW.phone AND direction = 'out'
+    AND wa_id IS NOT NULL AND at <= NEW.at AND status IN ('pending', 'server_ack', 'delivered');
+  UPDATE messages SET status = 'delivered' WHERE {_EARLY} = 'delivered' AND phone = NEW.phone AND direction = 'out'
+    AND wa_id IS NOT NULL AND at <= NEW.at AND status IN ('pending', 'server_ack');"""
+# Made again at every start, so a changed trigger reaches existing databases too.
+EARLY_RECEIPT_TRIGGERS = f"""
+DROP TRIGGER IF EXISTS early_receipt_new_message;
+CREATE TRIGGER early_receipt_new_message AFTER INSERT ON messages
+WHEN NEW.direction = 'out' AND NEW.wa_id IS NOT NULL AND {_EARLY} IS NOT NULL
+BEGIN{_EARLY_TO_MESSAGE}
+END;
+DROP TRIGGER IF EXISTS early_receipt_message_id;
+CREATE TRIGGER early_receipt_message_id AFTER UPDATE OF wa_id ON messages
+WHEN NEW.direction = 'out' AND NEW.wa_id IS NOT NULL AND {_EARLY} IS NOT NULL
+BEGIN{_EARLY_TO_MESSAGE}
+END;
+DROP TRIGGER IF EXISTS early_receipt_send_id;
+CREATE TRIGGER early_receipt_send_id AFTER UPDATE OF wa_id ON sends
+WHEN NEW.wa_id IS NOT NULL AND {_EARLY} IS NOT NULL
+BEGIN
+  UPDATE sends SET delivery = {_EARLY}, delivery_at = (SELECT at FROM early_receipts WHERE wa_id = NEW.wa_id)
+    WHERE id = NEW.id AND {_better('delivery')};
+END;
+"""
+
+
 def init(path: Path) -> None:
     global _DB_PATH
     _DB_PATH = Path(path)
@@ -431,6 +484,7 @@ def init(path: Path) -> None:
                         zone = zones.lead_zone(row["country"], row["phone"], json.loads(row["data"] or "{}"))
                         if zone:
                             conn.execute("UPDATE leads SET tz=? WHERE id=?", (zone, row["id"]))
+        conn.executescript(EARLY_RECEIPT_TRIGGERS)
         conn.execute("UPDATE messages SET status='server_ack' WHERE direction='out' AND kind='phone' AND (status IS NULL OR status='')")
         # A message the server accepted is one tick, never a clock (older rows were left on "pending").
         conn.execute("UPDATE messages SET status='server_ack' WHERE direction='out' AND status='pending' AND wa_id IS NOT NULL")

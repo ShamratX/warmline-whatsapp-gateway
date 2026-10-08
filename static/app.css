@@ -560,7 +560,7 @@ details.adv[open] > summary { margin-bottom: 10px; }
 .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12.5px; color: var(--fg-2); align-items: center; }
 .legend i { display: inline-block; width: 14px; height: 3px; border-radius: 2px; margin-right: 6px; vertical-align: middle; }
 .chart { min-height: 220px; }
-#series-table { height: 220px; overflow-y: auto; overscroll-behavior: contain; }
+#series-table { height: 220px; overflow-y: auto; }
 #series-table .tw { overflow: visible; }
 #series-table thead th { position: sticky; top: 0; z-index: 1; background: var(--surface); }
 .chart svg { display: block; max-width: 100%; touch-action: pan-y; }
@@ -579,16 +579,16 @@ details.adv[open] > summary { margin-bottom: 10px; }
 .dash-cols { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 14px; align-items: stretch; } /* cards on one row: same height */
 .camps-empty { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 12px 18px; }
 .nums-card { display: flex; flex-direction: column; }
-.nums-card .tw { flex: 1; display: flex; }
-.nums-card .dtable { height: 100%; } /* rows share the stretched height evenly */
-.nums-card .tw.nums-scroll { flex: none; display: block; max-height: 330px; overflow-y: auto; overscroll-behavior: contain; padding-right: 4px; }
+.nums-card .tw { flex: 1; display: block; }
+.nums-card .dtable { height: auto; } /* rows keep their own height; spare room stays below the list */
+.nums-card .tw.nums-scroll { flex: none; display: block; max-height: 330px; overflow-y: auto; padding-right: 4px; }
 .nums-card .nums-scroll .dtable { height: auto; }
 .nums-card #nums-more { align-self: flex-start; margin-top: 6px; }
 @media (min-width: 1101px) {
   /* side by side: Countries and Numbers keep one fixed height; "Show all" scrolls inside, the cards never grow */
   .dash-cols { grid-template-rows: auto 384px; }
   .ctry-card, .nums-card { display: flex; flex-direction: column; min-height: 0; }
-  .ctry-card .clist, .nums-card .tw { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+  .ctry-card .clist, .nums-card .tw { flex: 0 1 auto; min-height: 0; overflow-y: auto; } /* own height, "Show all" right below; at its end the page scrolls on */
   .ctry-card .clist.scroll, .nums-card .tw.nums-scroll { flex: 1; max-height: none; }
   .ctry-card #ctry-more, .nums-card #nums-more { align-self: flex-start; flex: none; }
 }
@@ -596,12 +596,13 @@ details.adv[open] > summary { margin-bottom: 10px; }
 .dash-cols .dash-wide { grid-column: 1 / -1; }
 .dash-cols { margin-bottom: 16px; }
 .ctry-code { display: inline-block; min-width: 30px; text-align: center; font-size: 11px; font-weight: 700; letter-spacing: .03em; color: var(--fg-2); background: var(--surface-2); border-radius: 6px; padding: 2px 6px; }
-.clist { display: grid; gap: 2px; margin-bottom: 6px; }
+.clist { display: grid; gap: 2px; margin-bottom: 6px; align-content: start; } /* rows never spread out to fill the card */
+.ctry-card .crow { padding-block: 6px; } /* dashboard: as tight as the Numbers rows */
 .crow { display: grid; grid-template-columns: 38px minmax(0, 1fr) minmax(70px, 1.3fr) 34px 52px; gap: 10px; align-items: center; padding: 9px 8px; border-radius: var(--radius); color: var(--fg); text-decoration: none; }
 .crow:hover { background: var(--surface-2); }
 .crow.head { padding-top: 0; padding-bottom: 4px; font-size: 12px; font-weight: 600; color: var(--fg-3); }
 .crow.head:hover { background: none; }
-.clist.scroll { max-height: 330px; overflow-y: auto; overscroll-behavior: contain; padding-right: 4px; }
+.clist.scroll { max-height: 330px; overflow-y: auto; padding-right: 4px; }
 .clist.scroll .crow.head { position: sticky; top: 0; z-index: 1; background: var(--surface); }
 .crow.head span:nth-child(n+4) { text-align: right; }
 .crow-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -722,7 +723,7 @@ details.adv[open] > summary { margin-bottom: 10px; }
 table.rows tr.click { cursor: pointer; }
 table.rows tr.click:hover td { background: var(--surface-2); }
 .res-meta { margin: -4px 0 14px; }
-.scroll-box { max-height: 280px; overflow: auto; overscroll-behavior: contain; }
+.scroll-box { max-height: 280px; overflow: auto; }
 .scroll-box thead th { position: sticky; top: 0; z-index: 1; background: var(--surface); }
 .trows { display: grid; gap: 2px; }
 .trow { display: grid; grid-template-columns: 38px minmax(0, 1fr) auto auto; gap: 12px; align-items: center; padding: 8px 4px; border-bottom: 1px solid var(--border); }

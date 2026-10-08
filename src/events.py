@@ -580,9 +580,18 @@ def _receipt(conn, account_id: str, event: dict) -> None:
         conn.execute("UPDATE sends SET delivery=?, delivery_at=? WHERE id=?",
                      (status, event.get("at") or db.utcnow(), row["id"]))
     msg = conn.execute("SELECT id, status, phone, at FROM messages WHERE wa_id=?", (wa_id,)).fetchone()
-    if msg and risk.better_delivery(msg["status"], status):
+    if msg is None:
+        # The tick came before its message: typed on the phone and not here yet, or a send still being saved.
+        # Kept until that message arrives (db.EARLY_RECEIPT_TRIGGERS apply it then), so no tick is lost.
+        early = conn.execute("SELECT status FROM early_receipts WHERE wa_id=?", (wa_id,)).fetchone()
+        if early is None or risk.better_delivery(early["status"], status):
+            conn.execute("INSERT INTO early_receipts (wa_id, status, at) VALUES (?, ?, ?) "
+                         "ON CONFLICT(wa_id) DO UPDATE SET status=excluded.status, at=excluded.at",
+                         (wa_id, status, event.get("at") or db.utcnow()))
+        return
+    if risk.better_delivery(msg["status"], status):
         conn.execute("UPDATE messages SET status=? WHERE id=?", (status, msg["id"]))
-    if msg and status in ("delivered", "read"):
+    if status in ("delivered", "read"):
         # Like WhatsApp: a message read (or delivered) means the earlier ones in that chat were too.
         lower = ("pending", "server_ack") if status == "delivered" else ("pending", "server_ack", "delivered")
         conn.execute(f"UPDATE messages SET status=? WHERE phone=? AND direction='out' AND at<=? AND wa_id IS NOT NULL "
@@ -617,5 +626,6 @@ def prune(days: int = 7) -> None:
     conn = db.connect()
     try:
         conn.execute("DELETE FROM seen_events WHERE at < ?", (cutoff,))
+        conn.execute("DELETE FROM early_receipts WHERE at < ?", (cutoff,))  # a message that never came
     finally:
         conn.close()

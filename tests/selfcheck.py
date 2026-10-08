@@ -1733,6 +1733,30 @@ def check_ticks_catch_up(tmp: Path) -> None:
                     {"type": "history_message", "account": acc["id"], "phone": P, "wa_id": "t0", "from_me": True, "text": "older",
                      "at": old(0), "status": "delivered"}])
     assert ticks()["t4"] == "read" and ticks()["t0"] == "read" and ticks()["t1"] == "read", ticks()  # earlier than a read one = read
+    # A tick that comes before its message (typed on the phone, reached the app minutes later): kept, then applied.
+    Q = "+12025559921"
+    events.process([out("q1", 10, Q),
+                    {"type": "receipt", "account": acc["id"], "wa_id": "q2", "status": "delivered"},
+                    {"type": "receipt", "account": acc["id"], "wa_id": "q2", "status": "read"},
+                    {"type": "receipt", "account": acc["id"], "wa_id": "q2", "status": "delivered"}])  # late "delivered" never undoes "read"
+    assert "q2" not in ticks() and ticks()["q1"] == "server_ack", ticks()
+    events.process([out("q2", 11, Q)])
+    assert ticks()["q2"] == "read" and ticks()["q1"] == "read", ticks()                 # it, and the earlier one in that chat
+    # A campaign send that gets its WhatsApp id after the tick came: the send's delivery moves too.
+    conn = db.connect()
+    try:
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute("INSERT INTO sends (campaign_id, lead_id, phone, account_id, step, country, day, state, created_at) "
+                     "VALUES (1, 1, ?, ?, 0, 'US', '2026-01-01', 'reserved', ?)", (Q, acc["id"], old(12)))
+        events.process([{"type": "receipt", "account": acc["id"], "wa_id": "c1", "status": "delivered"}])
+        conn.execute("UPDATE sends SET wa_id='c1', delivery='server_ack' WHERE phone=? AND wa_id IS NULL", (Q,))
+        assert conn.execute("SELECT delivery FROM sends WHERE wa_id='c1'").fetchone()[0] == "delivered"
+        # a tick for a message that never comes is dropped after a week, nothing else is touched
+        conn.execute("INSERT INTO early_receipts (wa_id, status, at) VALUES ('gone', 'read', '2025-01-01T00:00:00+00:00')")
+    finally:
+        conn.close()
+    events.prune()
+    assert db.connect().execute("SELECT COUNT(*) FROM early_receipts WHERE wa_id='gone'").fetchone()[0] == 0
     # opening a chat with a stuck tick asks the phone once (then waits)
     asked = []
     gateway.load_older = lambda aid, phone, jid, oldest, count=50: asked.append((aid, phone, oldest["id"])) or {"ok": True}
