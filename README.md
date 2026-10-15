@@ -42,8 +42,8 @@ Every direct chat your numbers receive, leads and others. You answer from the nu
 Needs **git**, **Python 3.9+** and **Node.js 20+**. Set the computer to never sleep.
 
 ```bash
-git clone https://github.com/ShamratX/wa-messenger.git
-cd wa-messenger
+git clone https://github.com/ShamratX/warmline-whatsapp-gateway.git
+cd warmline-whatsapp-gateway
 python3 -m venv .venv
 .venv/bin/python3 -m pip install -r requirements.txt
 .venv/bin/python3 wa.py setup
@@ -58,8 +58,8 @@ It starts in **dry run**: nothing is sent.
 this README says `.venv/bin/python3`:
 
 ```powershell
-git clone https://github.com/ShamratX/wa-messenger.git
-cd wa-messenger
+git clone https://github.com/ShamratX/warmline-whatsapp-gateway.git
+cd warmline-whatsapp-gateway
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe wa.py setup

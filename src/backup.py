@@ -38,7 +38,7 @@ def encrypt(data: bytes, passphrase: str) -> bytes:
 
 def decrypt(blob: bytes, passphrase: str) -> bytes:
     if not blob.startswith(MAGIC):
-        raise ValueError("Not a WA Messenger backup file")
+        raise ValueError("Not a Warmline backup file")
     salt, nonce, body = blob[6:22], blob[22:34], blob[34:]
     return AESGCM(_key(passphrase, salt)).decrypt(nonce, body, MAGIC)
 

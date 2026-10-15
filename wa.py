@@ -168,7 +168,7 @@ def cmd_start(args) -> None:
     service.start(cfg)
 
     app = create_app(cfg)
-    server = create_server(app, host=cfg.host, port=cfg.port, threads=8, ident="wa-messenger")
+    server = create_server(app, host=cfg.host, port=cfg.port, threads=8, ident="warmline-whatsapp-gateway")
     url = f"http://{'127.0.0.1' if cfg.host in ('0.0.0.0', '::') else cfg.host}:{cfg.port}"
 
     def shutdown(*_):

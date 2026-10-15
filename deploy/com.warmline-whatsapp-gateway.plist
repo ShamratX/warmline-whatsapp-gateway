@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- macOS (launchd): runs Warmline WhatsApp Gateway at login and restarts it if it stops.
+     1. Replace YOUR_USER below.
+     2. cp deploy/com.warmline-whatsapp-gateway.plist ~/Library/LaunchAgents/
+     3. launchctl load ~/Library/LaunchAgents/com.warmline-whatsapp-gateway.plist
+     Stop: launchctl unload ~/Library/LaunchAgents/com.warmline-whatsapp-gateway.plist -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.warmline-whatsapp-gateway</string>
+  <key>WorkingDirectory</key><string>/Users/YOUR_USER/Desktop/warmline-whatsapp-gateway</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/YOUR_USER/Desktop/warmline-whatsapp-gateway/.venv/bin/python3</string>
+    <string>wa.py</string>
+    <string>start</string>
+    <string>--no-browser</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/Users/YOUR_USER/Desktop/warmline-whatsapp-gateway/data/service.log</string>
+  <key>StandardErrorPath</key><string>/Users/YOUR_USER/Desktop/warmline-whatsapp-gateway/data/service.log</string>
+</dict>
+</plist>
