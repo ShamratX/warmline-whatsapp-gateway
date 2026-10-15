@@ -45,8 +45,6 @@ MESSAGES = {
     "tpl_followup": "Follow-up {n}",
     "tpl_version": "{step}, version {n}",
     "tpl_link": "{label} has a link. Send links only after the person replies (from the Inbox).",
-    "tpl_long": "{label} is long ({n} characters). Short messages get more replies.",
-    "tpl_question": "{label} does not end with a question. Questions get more replies.",
     "tpl_no_name": "{label} has no {{name}}. Using the person's name makes it feel personal.",
 
     # ---------- why a number stopped or slowed (health.py) ----------
@@ -151,6 +149,12 @@ MESSAGES = {
     "newchat_exists_same": "You already have a chat with this person on this number. Opening it.",
     "newchat_exists_other": "You already have a chat with this person. It belongs to {owner}, so it stays there. Opening it.",
     "sync_offline": "This number is offline. Connect it first, then press Sync.",
+    "older_offline": "This number is offline. Connect it first to get older messages.",
+    "msg_other_number": "This message went through another of your numbers. Do this from that number's phone.",
+    "group_name": "Give the group a name (up to 100 characters).",
+    "group_none": "Pick at least one person for the group.",
+    "group_offline": "This number is offline. Connect it first to create a group.",
+    "group_strangers": "A group can only have people who already chat with this number.",
     "number_no_account": "The number that owns this chat is offline, so WhatsApp cannot be asked",
     "reply_empty": "Type a message first",
     "reply_too_long": "Message too long",

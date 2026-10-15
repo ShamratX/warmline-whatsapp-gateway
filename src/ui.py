@@ -17,6 +17,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
 
 import alerts
+import backfill
 import backup
 import checker
 import contacts
@@ -39,7 +40,8 @@ AGENT_ENDPOINTS = {"index", "static_file", "favicon", "login", "logout", "api_me
                    "api_presence", "api_number_check", "api_number_start", "api_avatar", "api_msg_react", "api_msg_edit", "api_msg_delete",
                    "api_msg_star", "api_forward", "api_chat_action", "api_contact", "api_labels", "api_label_create",
                    "api_label_delete", "api_chat_labels", "api_send_place", "api_send_contact", "api_send_poll",
-                   "api_quick_replies", "api_starred", "api_mark_all_read", "api_chat_numbers", "api_chat_new"}
+                   "api_quick_replies", "api_starred", "api_mark_all_read", "api_chat_numbers", "api_chat_new",
+                   "api_older", "api_older_state", "api_msg_report", "api_typing", "api_thread_older"}
 MEDIA_PREFIX = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{8}-")
 SHOW_AS_TEXT = {".txt", ".csv", ".tsv", ".log", ".md", ".json"}   # shown as plain text (never as a page)
 SAFE_TO_SHOW = {"image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "application/pdf"}
@@ -146,8 +148,8 @@ def create_app(cfg: Config) -> Flask:
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["Referrer-Policy"] = "no-referrer"
         resp.headers["Content-Security-Policy"] = (
-            "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; "
-            "script-src 'self'; connect-src 'self'; frame-ancestors 'none'"
+            "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+            "font-src 'self' https://fonts.gstatic.com; script-src 'self'; connect-src 'self'; frame-ancestors 'none'"
         )
         if request.endpoint == "api_avatar":
             resp.headers["Cache-Control"] = "private, max-age=3600"  # profile pictures change rarely
@@ -544,11 +546,19 @@ def create_app(cfg: Config) -> Flask:
         account = request.args.get("account", "")
         if account not in {n["id"] for n in numbers}:
             account = ""  # a number that is gone shows all numbers
-        return ok({"items": engine.conversations(
+        # limit / offset: one page of the list (the Inbox asks a page at a time); without them, every chat
+        limit = request.args.get("limit")
+        limit = max(1, min(int(limit), 5000)) if limit and limit.isdigit() else None
+        offset = request.args.get("offset")
+        offset = int(offset) if offset and offset.isdigit() else 0
+        items = engine.conversations(
             request.args.get("unread") == "1", request.args.get("q", ""), request.args.get("leads") == "1",
             label_id=int(label) if label and label.isdigit() else None,
-            favourites=request.args.get("favourites") == "1", account_id=account),
-            "numbers": numbers, "account": account})
+            favourites=request.args.get("favourites") == "1", account_id=account,
+            sent_only=request.args.get("sent") == "1", limit=None if limit is None else limit + 1, offset=offset)
+        more = limit is not None and len(items) > limit
+        return ok({"items": items[:limit] if more else items, "has_more": more,
+                   "numbers": numbers, "account": account})
 
     @app.get("/api/inbox/version")
     def api_inbox_version():
@@ -556,8 +566,33 @@ def create_app(cfg: Config) -> Flask:
 
     @app.get("/api/inbox/<path:phone>")
     def api_thread(phone: str):
-        # seen=0: the tab is in the background, so nothing is marked as read
-        return ok(engine.thread(phone, seen=request.args.get("seen") != "0"))
+        # seen=0: the tab is in the background, so nothing is marked as read; limit = newest messages to send
+        try:
+            limit = max(1, min(int(request.args.get("limit") or engine.THREAD_PAGE), 100000))
+        except ValueError:
+            limit = engine.THREAD_PAGE
+        return ok(engine.thread(phone, seen=request.args.get("seen") != "0", limit=limit))
+
+    @app.get("/api/inbox/<path:phone>/before/<int:mid>")
+    def api_thread_older(phone: str, mid: int):
+        try:
+            limit = int(request.args.get("limit") or engine.THREAD_PAGE)
+        except ValueError:
+            limit = engine.THREAD_PAGE
+        return ok(engine.older_messages(phone, mid, limit))
+
+    @app.post("/api/groups")
+    def api_create_group():
+        d = body()
+        return ok(engine.create_group(str(d.get("account") or ""), d.get("subject"), d.get("phones")))
+
+    @app.post("/api/inbox/<path:phone>/older")
+    def api_older(phone: str):
+        return ok(backfill.ask_now(phone))
+
+    @app.get("/api/inbox/<path:phone>/older")
+    def api_older_state(phone: str):
+        return ok({"waiting": backfill.waiting(phone)})
 
     @app.post("/api/inbox/<path:phone>/reply")
     def api_reply(phone: str):
@@ -601,6 +636,10 @@ def create_app(cfg: Config) -> Flask:
     @app.post("/api/messages/<int:mid>/delete")
     def api_msg_delete(mid: int):
         return ok(engine.delete_message(mid, bool(body().get("everyone"))))
+
+    @app.post("/api/messages/<int:mid>/report")
+    def api_msg_report(mid: int):
+        return ok(engine.report_message(mid))
 
     @app.post("/api/messages/<int:mid>/star")
     def api_msg_star(mid: int):
@@ -737,6 +776,10 @@ def create_app(cfg: Config) -> Flask:
     @app.get("/api/presence/<path:phone>")
     def api_presence(phone: str):
         return ok(engine.presence(phone))
+
+    @app.post("/api/inbox/<path:phone>/typing")
+    def api_typing(phone: str):
+        return ok(engine.typing(phone, body().get("on") is True))
 
     @app.get("/api/avatar/<path:phone>")
     def api_avatar(phone: str):

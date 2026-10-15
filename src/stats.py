@@ -53,7 +53,16 @@ def dashboard(range_key: str = "all", account_id: str = "", now: datetime | None
     range_key = range_key if range_key in RANGES else "all"
     conn = db.connect()
     try:
-        acc_sql, acc_args = (" AND account_id=?", (account_id,)) if account_id else ("", ())
+        if account_id:
+            acc_sql, acc_args = " AND account_id=?", (account_id,)
+        else:
+            # Exclude retired numbers: their data stays in the DB but is hidden from the dashboard
+            retired = [r["id"] for r in conn.execute("SELECT id FROM accounts WHERE mode='retired'")]
+            if retired:
+                ph = ",".join("?" * len(retired))
+                acc_sql, acc_args = f" AND account_id NOT IN ({ph})", tuple(retired)
+            else:
+                acc_sql, acc_args = "", ()
         inbound = [(r["phone"], r["account_id"], _parse(r["at"])) for r in conn.execute(
             "SELECT phone, account_id, at FROM messages WHERE direction='in' AND kind='incoming'" + acc_sql, acc_args)]
         outbound = [(r["phone"], _parse(r["at"])) for r in conn.execute(

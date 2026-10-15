@@ -117,6 +117,11 @@ def block(account_id: str, phone: str, on: bool) -> dict:
     return _call("POST", f"/accounts/{account_id}/block", {"phone": phone, "on": on}, timeout=20)
 
 
+def typing(account_id: str, phone: str, on: bool) -> dict:
+    """Show (or stop) "typing…" in this person's chat."""
+    return _call("POST", f"/accounts/{account_id}/typing", {"phone": phone, "on": on}, timeout=10)
+
+
 def presence(account_id: str, phone: str) -> dict:
     """Start watching typing / online of this person (events come back by themselves)."""
     return _call("POST", f"/accounts/{account_id}/presence", {"phone": phone}, timeout=10)
@@ -163,6 +168,11 @@ def read(account_id: str, phone: str, ids: list[str], jid: str | None = None, la
     jid = exact WhatsApp address of the chat; last = {"id", "from_me", "ts"} newest message in it."""
     return _call("POST", f"/accounts/{account_id}/read", {"phone": phone, "ids": ids, "jid": jid, "last": last},
                  timeout=20)
+
+
+def create_group(account_id: str, subject: str, phones: list[str]) -> dict:
+    """A new WhatsApp group from this number: {"id", "subject", "added"}."""
+    return _call("POST", f"/accounts/{account_id}/groups", {"subject": subject, "phones": phones}, timeout=30)
 
 
 def load_older(account_id: str, phone: str, jid: str | None, oldest: dict, count: int = 50) -> dict:

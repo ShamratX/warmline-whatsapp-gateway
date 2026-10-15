@@ -110,6 +110,7 @@ def start(cfg, interval: float = 60.0) -> None:
     mark_reconnecting()
     storage.start(cfg)
     backfill.start()
+    engine.start_avatar_warmup()
 
     def loop() -> None:
         last_prune = 0.0

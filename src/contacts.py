@@ -35,7 +35,7 @@ def _rows(account_id: str = "") -> list[dict]:
             "(SELECT MIN(at) FROM messages m WHERE m.phone=c.phone AND m.kind != 'call') first_at, "
             f"(SELECT direction FROM messages m WHERE m.phone=c.phone AND m.deleted != 2 AND (m.kind='incoming' OR m.kind IN {OUT_KINDS}) "
             "ORDER BY m.at DESC, m.id DESC LIMIT 1) newest_dir "
-            "FROM conversations c LEFT JOIN accounts a ON a.id=c.account_id WHERE c.hidden=0"
+            "FROM conversations c LEFT JOIN accounts a ON a.id=c.account_id WHERE c.hidden=0 AND COALESCE(a.mode, '') != 'retired'"
         )
         args: tuple = ()
         if account_id:

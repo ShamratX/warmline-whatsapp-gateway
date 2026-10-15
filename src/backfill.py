@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 
 import db
 import gateway
+from texts import msg
 
 ASK_GAP = 3.0        # seconds between two asks to the phone
 ANSWER_WAIT = 20     # seconds to give the phone before checking whether it answered
@@ -117,6 +118,39 @@ def step(now: datetime | None = None) -> str | None:
     except gateway.GatewayError:
         pass  # asked again after the wait (the number may be reconnecting)
     return chat["phone"]
+
+
+def ask_now(phone: str) -> dict:
+    """"Get older messages from your phone" in a chat: ask right away, and let this loop keep going if more comes back."""
+    conn = db.connect()
+    try:
+        chat = conn.execute("SELECT c.account_id, c.jid, a.conn_state FROM conversations c "
+                            "LEFT JOIN accounts a ON a.id=c.account_id WHERE c.phone=?", (phone,)).fetchone()
+        if chat is None:
+            raise ValueError(msg("chat_not_found"))
+        if chat["conn_state"] != "connected":
+            raise ValueError(msg("older_offline"))
+        oldest = _oldest(conn, phone)
+        if oldest is None:
+            return {"asked": False}
+        conn.execute("UPDATE conversations SET older_done=0, older_asked_at=?, older_oldest=?, older_tries=0, older_silent=0 "
+                     "WHERE phone=?", (_iso(datetime.now(timezone.utc)), oldest["at"], phone))
+    finally:
+        conn.close()
+    gateway.load_older(chat["account_id"], phone, chat["jid"],
+                       {"id": oldest["wa_id"], "from_me": oldest["direction"] == "out",
+                        "ts": int(db.parse_utc(oldest["at"]).timestamp())}, 50)
+    return {"asked": True, "oldest": oldest["at"]}
+
+
+def waiting(phone: str) -> bool:
+    """An ask for older messages of this chat went out and the phone has not answered it yet."""
+    conn = db.connect()
+    try:
+        row = conn.execute("SELECT older_asked_at, older_answered_at FROM conversations WHERE phone=?", (phone,)).fetchone()
+    finally:
+        conn.close()
+    return bool(row and row["older_asked_at"] and (not row["older_answered_at"] or row["older_answered_at"] < row["older_asked_at"]))
 
 
 def requeue(account_id: str) -> int:

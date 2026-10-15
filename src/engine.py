@@ -507,24 +507,31 @@ def next_item(account: dict, ctx: dict, reasons: Counter | None = None) -> dict 
                     reasons[problem] += 1
             if not countries:
                 continue
-            where, params = zone_filter({c: open_map[c] for c in countries}, "l")
-            rows = conn.execute(
-                f"SELECT l.* FROM leads l WHERE l.campaign_id=? AND {where} "
-                f"AND NOT EXISTS (SELECT 1 FROM sends s WHERE s.lead_id=l.id AND s.step=0) "
-                f"AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.phone=l.phone) "
-                f"AND NOT EXISTS (SELECT 1 FROM contacted k WHERE k.phone=l.phone) "
-                f"AND NOT EXISTS (SELECT 1 FROM sends o WHERE o.phone=l.phone AND o.step=0 "
-                f"  AND o.state IN ({COUNTED_SQL})) "
-                f"ORDER BY l.warm DESC, l.id LIMIT 50",
-                (campaign["id"], *params),
-            ).fetchall()
-            for lead in rows:
-                if lead["phone"] in ctx["messaged_today"]:
-                    reasons[msg("wait_messaged_today")] += 1
-                    continue
-                return {"campaign": campaign, "lead": dict(lead), "step": 0, "kind": "new",
-                        "day": ctx["days"][lead["country"]]}
-            if not rows:
+            # Countries take turns: the open country this number has messaged least today goes first, so a daily
+            # limit is spread over the markets instead of all going to the country imported first. A country
+            # with no lead left is skipped; with only one country left, it gets every send.
+            countries.sort(key=lambda c: ctx["acct_window"][(account["id"], c)])
+            any_rows = False
+            for code in countries:
+                where, params = zone_filter({code: open_map[code]}, "l")
+                rows = conn.execute(
+                    f"SELECT l.* FROM leads l WHERE l.campaign_id=? AND {where} "
+                    f"AND NOT EXISTS (SELECT 1 FROM sends s WHERE s.lead_id=l.id AND s.step=0) "
+                    f"AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.phone=l.phone) "
+                    f"AND NOT EXISTS (SELECT 1 FROM contacted k WHERE k.phone=l.phone) "
+                    f"AND NOT EXISTS (SELECT 1 FROM sends o WHERE o.phone=l.phone AND o.step=0 "
+                    f"  AND o.state IN ({COUNTED_SQL})) "
+                    f"ORDER BY l.warm DESC, l.id LIMIT 50",
+                    (campaign["id"], *params),
+                ).fetchall()
+                any_rows = any_rows or bool(rows)
+                for lead in rows:
+                    if lead["phone"] in ctx["messaged_today"]:
+                        reasons[msg("wait_messaged_today")] += 1
+                        continue
+                    return {"campaign": campaign, "lead": dict(lead), "step": 0, "kind": "new",
+                            "day": ctx["days"][lead["country"]]}
+            if not any_rows:
                 reasons[msg("wait_no_leads")] += 1
     finally:
         conn.close()
@@ -604,16 +611,17 @@ def send_one(cfg: Config, account: dict, item: dict, ctx: dict) -> tuple[str, st
             (now, result.get("wa_id"), send_id),
         )
         conn.execute("UPDATE leads SET account_id=? WHERE id=? AND account_id IS NULL", (aid, lead["id"]))
+        wa_at = db.wa_now()  # the chat shows it in WhatsApp's time, next to the replies (pacing above keeps local time)
         conn.execute(
             "INSERT INTO conversations (phone, account_id, last_out_at) VALUES (?, ?, ?) "
             "ON CONFLICT(phone) DO UPDATE SET account_id=COALESCE(account_id, excluded.account_id), "
             "last_out_at=excluded.last_out_at",
-            (lead["phone"], aid, now),
+            (lead["phone"], aid, wa_at),
         )
         conn.execute(
             "INSERT INTO messages (phone, account_id, direction, kind, text, wa_id, status, at) "
             "VALUES (?, ?, 'out', 'bot', ?, ?, 'server_ack', ?)",
-            (lead["phone"], aid, text, result.get("wa_id"), now),
+            (lead["phone"], aid, text, result.get("wa_id"), wa_at),
         )
         conn.execute("UPDATE accounts SET consecutive_fails=0, last_sent_at=?, last_error=NULL WHERE id=?",
                      (now, aid))
@@ -1123,8 +1131,9 @@ def accounts_view() -> list[dict]:
 # --- inbox ---------------------------------------------------------------------
 
 def conversations(only_unread: bool = False, search: str = "", leads_only: bool = False,
-                  label_id: int | None = None, favourites: bool = False, account_id: str = "") -> list[dict]:
-    """The chat list. Pinned chats first, then the latest activity."""
+                  label_id: int | None = None, favourites: bool = False, account_id: str = "",
+                  sent_only: bool = False, limit: int | None = None, offset: int = 0) -> list[dict]:
+    """The chat list. Pinned chats first, then the latest activity. limit / offset: one page of it (None = all)."""
     conn = db.connect()
     try:
         sql = (
@@ -1136,8 +1145,17 @@ def conversations(only_unread: bool = False, search: str = "", leads_only: bool 
             "(SELECT name FROM campaigns WHERE id=(SELECT campaign_id FROM leads WHERE phone=c.phone "
             " ORDER BY id LIMIT 1)) campaign "
             "FROM conversations c LEFT JOIN accounts a ON a.id=c.account_id "
-            "WHERE (c.last_in_at IS NOT NULL OR c.started_at IS NOT NULL) AND c.hidden=0"
         )
+        # Only show conversations that have at least one real message
+        has_msgs = "AND EXISTS (SELECT 1 FROM messages m WHERE m.phone=c.phone)"
+        if sent_only:
+            # Campaign sends waiting for reply: has last_out_at, no last_in_at, no manual send, no started_at
+            sql += ("WHERE c.last_out_at IS NOT NULL AND c.last_in_at IS NULL AND c.last_manual_at IS NULL "
+                    "AND c.started_at IS NULL AND c.hidden=0 AND COALESCE(a.mode, '') != 'retired' " + has_msgs)
+        else:
+            # Main inbox: replied, manually started, or sent from the phone/app (last_manual_at)
+            sql += ("WHERE (c.last_in_at IS NOT NULL OR c.started_at IS NOT NULL OR c.last_manual_at IS NOT NULL) "
+                    "AND c.hidden=0 AND COALESCE(a.mode, '') != 'retired' " + has_msgs)
         params: list = []
         if account_id:
             sql += " AND c.account_id=?"
@@ -1155,7 +1173,11 @@ def conversations(only_unread: bool = False, search: str = "", leads_only: bool 
             sql += (" AND (c.phone LIKE ? OR c.last_text LIKE ? OR c.contact_name LIKE ? OR c.username LIKE ? OR EXISTS "
                     "(SELECT 1 FROM messages m WHERE m.phone=c.phone AND m.deleted=0 AND m.text LIKE ?))")
             params += [f"%{search.lstrip('@')}%" if i == 3 else f"%{search}%" for i in range(5)]
-        rows = conn.execute(sql + " ORDER BY c.pinned DESC, last_at DESC LIMIT 300", params).fetchall()
+        sql += " ORDER BY c.pinned DESC, last_at DESC, c.phone"  # phone last: a fixed order, so pages never skip or repeat
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params += [int(limit), int(offset)]
+        rows = conn.execute(sql, params).fetchall()
         labels: dict[str, list] = {}
         if rows:
             marks = ",".join("?" * len(rows))
@@ -1412,21 +1434,14 @@ def contact_info(phone: str) -> dict:
 
 
 def inbox_version() -> str:
-    """Changes whenever a message arrives, is sent, or gets a new tick: the Inbox redraws then."""
+    """Changes whenever a message arrives, is sent, or gets a new tick: the Inbox redraws then.
+    One row kept up to date by the database itself (db.INBOX_VERSION_SQL), so asking stays instant."""
     conn = db.connect()
     try:
-        row = conn.execute(
-            "SELECT COALESCE(MAX(id), 0), COUNT(*), "
-            "SUM(CASE WHEN status='read' THEN 1 ELSE 0 END), SUM(CASE WHEN status='delivered' THEN 1 ELSE 0 END), "
-            "(SELECT COALESCE(SUM(unread), 0) FROM conversations), "
-            "COALESCE(SUM(COALESCE(unicode(reaction_them), 0) + COALESCE(unicode(reaction_me), 0)), 0), "
-            "COALESCE(SUM(edited), 0), COALESCE(SUM(deleted), 0), COALESCE(SUM(starred), 0), "
-            "(SELECT COALESCE(SUM(pinned + muted*2 + hidden*8 + favourite*16 + blocked*32), 0) FROM conversations), "
-            "(SELECT COUNT(*) FROM chat_labels), (SELECT COUNT(*) FROM labels) FROM messages"
-        ).fetchone()
+        row = conn.execute("SELECT v FROM inbox_version WHERE id=1").fetchone()
     finally:
         conn.close()
-    return "-".join(str(v or 0) for v in row)
+    return str(row["v"] if row else 0)
 
 
 def _chat_name(lead_data: str | None, contact_name: str | None) -> str:
@@ -1434,8 +1449,53 @@ def _chat_name(lead_data: str | None, contact_name: str | None) -> str:
     return lower.get("name") or lower.get("business_name") or lower.get("first_name") or contact_name or ""
 
 
-def thread(phone: str, seen: bool = True) -> dict:
-    """The chat. seen=False (the tab is hidden) only reads it: nothing is marked as read."""
+THREAD_PAGE = 100  # messages a chat opens with; older ones come a page at a time as you scroll up
+
+
+def _message_page(conn, phone: str, owner: str | None, limit: int, before_id: int | None = None) -> tuple[list[dict], bool]:
+    """The newest `limit` messages of a chat (or those older than message `before_id`), oldest first, and whether
+    there are older ones still. A message that went through another of your numbers says so ("via ...")."""
+    where, params = "phone=? AND deleted != 2", [phone]
+    if before_id:
+        ref = conn.execute("SELECT at, id FROM messages WHERE id=? AND phone=?", (before_id, phone)).fetchone()
+        if ref is None:
+            return [], False
+        where += " AND (at < ? OR (at = ? AND id < ?))"
+        params += [ref["at"], ref["at"], ref["id"]]
+    rows = conn.execute(
+        "SELECT id, wa_id, direction, kind, text, status, at, media, media_type, reaction_them, reaction_me, "
+        f"quote_wa_id, quote_text, deleted, edited, starred, account_id FROM messages WHERE {where} "
+        "ORDER BY at DESC, id DESC LIMIT ?", (*params, limit + 1)).fetchall()
+    has_more = len(rows) > limit
+    msgs = [dict(r) for r in reversed(rows[:limit])]
+    others = {}
+    for m in msgs:
+        if m["media"]:
+            m["media_size"] = media_size(m["media"], conn)
+        acc = m.pop("account_id")
+        if acc and acc != owner:
+            if acc not in others:
+                row = conn.execute("SELECT number_name(label, phone) n FROM accounts WHERE id=?", (acc,)).fetchone()
+                others[acc] = row["n"] if row else acc
+            m["via"] = others[acc]
+    return msgs, has_more
+
+
+def older_messages(phone: str, before_id: int, limit: int = THREAD_PAGE) -> dict:
+    """The page of saved messages before this one (scrolling up in a chat)."""
+    conn = db.connect()
+    try:
+        chat = conn.execute("SELECT account_id FROM conversations WHERE phone=?", (phone,)).fetchone()
+        if chat is None:
+            raise ValueError(msg("chat_not_found"))
+        msgs, has_more = _message_page(conn, phone, chat["account_id"], max(1, min(int(limit), 100000)), int(before_id))
+    finally:
+        conn.close()
+    return {"messages": msgs, "has_more": has_more}
+
+
+def thread(phone: str, seen: bool = True, limit: int = THREAD_PAGE) -> dict:
+    """The chat, newest `limit` messages. seen=False (the tab is hidden) only reads it: nothing is marked as read."""
     conn = db.connect()
     try:
         chat = conn.execute(
@@ -1445,14 +1505,7 @@ def thread(phone: str, seen: bool = True) -> dict:
         ).fetchone()
         if chat is None:
             raise ValueError(msg("chat_not_found"))
-        msgs = [dict(r) for r in conn.execute(
-            "SELECT id, wa_id, direction, kind, text, status, at, media, media_type, reaction_them, reaction_me, "
-            "quote_wa_id, quote_text, deleted, edited, starred FROM messages WHERE phone=? AND deleted != 2 "
-            "ORDER BY at, id",
-            (phone,))]
-        for m in msgs:
-            if m["media"]:
-                m["media_size"] = media_size(m["media"], conn)
+        msgs, has_more = _message_page(conn, phone, chat["account_id"], limit)
         labels = [dict(r) for r in conn.execute(
             "SELECT l.id, l.name, l.color FROM chat_labels cl JOIN labels l ON l.id=cl.label_id WHERE cl.phone=?", (phone,))]
         todo, last = [], None
@@ -1484,9 +1537,10 @@ def thread(phone: str, seen: bool = True) -> dict:
         threading.Thread(target=_recheck_ticks, args=(chat["account_id"], phone, chat["jid"], last), daemon=True).start()
     return {"phone": phone, "name": _chat_name(chat["lead_data"], chat["contact_name"]),
             "account": chat["account_label"], "account_id": chat["account_id"],
-            "conn_state": chat["conn_state"], "opted_out": bool(chat["opted_out"]), "messages": msgs,
+            "conn_state": chat["conn_state"], "opted_out": bool(chat["opted_out"]), "messages": msgs, "has_more": has_more,
             "pinned": bool(chat["pinned"]), "muted": bool(chat["muted"]),
-            "favourite": bool(chat["favourite"]), "blocked": bool(chat["blocked"]), "labels": labels}
+            "favourite": bool(chat["favourite"]), "blocked": bool(chat["blocked"]), "labels": labels,
+            "v": inbox_version()}  # after "read" above: opening a chat is not a change the Inbox must redraw for
 
 
 TICK_RECHECK_AFTER = timedelta(minutes=2)   # a fresh message may still be on its way
@@ -1663,6 +1717,22 @@ def start_new_chat(account_id: str, raw: str, name: str = "") -> dict:
 _presence_asked: dict[str, float] = {}  # phone -> when we last asked WhatsApp to tell us typing / online
 
 
+def typing(phone: str, on: bool) -> dict:
+    """You are typing a reply here: they see "typing…", like with WhatsApp Web. Cosmetic: never an error."""
+    conn = db.connect()
+    try:
+        chat = conn.execute("SELECT c.account_id, a.conn_state FROM conversations c "
+                            "LEFT JOIN accounts a ON a.id=c.account_id WHERE c.phone=?", (phone,)).fetchone()
+    finally:
+        conn.close()
+    if chat and chat["conn_state"] == "connected":
+        try:
+            gateway.typing(chat["account_id"], phone, on)
+        except gateway.GatewayError:
+            pass
+    return {"ok": True}
+
+
 def presence(phone: str) -> dict:
     """typing / recording / online / offline / unknown for an open chat (starts watching if needed)."""
     now = time.time()
@@ -1709,23 +1779,85 @@ def avatar(phone: str) -> str | None:
     account = db.get_account(chat["account_id"]) if chat["account_id"] else None
     if account is None or account["conn_state"] != "connected":
         return have
-    try:
-        file = gateway.avatar(account["id"], phone)["file"]
-    except gateway.GatewayError as exc:
-        if exc.status == 404:  # no picture (or hidden): do not ask again for a day
-            conn = db.connect()
-            try:
-                conn.execute("UPDATE conversations SET avatar_tried_at=? WHERE phone=?", (_iso(now), phone))
-            finally:
-                conn.close()
+    if chat["avatar_tried_at"]:
+        # Asked before (an old picture, or none): answer now with what we have and ask WhatsApp in the background,
+        # so the page never waits for WhatsApp. Only a first ask waits, so a new picture shows on its first view.
+        if phone not in _avatar_busy:
+            _avatar_busy.add(phone)
+            threading.Thread(target=_fetch_avatar, args=(account["id"], phone, now), daemon=True).start()
         return have
+    return _fetch_avatar(account["id"], phone, now) or have
+
+
+_avatar_busy: set[str] = set()  # pictures being fetched in the background right now
+AVATAR_WARM_GAP = 1.0   # seconds between two pictures asked ahead of time
+_avatar_warm_started = False
+
+
+def _warm_avatar_step() -> bool:
+    """Fetch one picture never asked before (connected numbers only), so the page later shows it at once."""
     conn = db.connect()
     try:
-        conn.execute("UPDATE conversations SET avatar=?, avatar_at=?, avatar_tried_at=? WHERE phone=?",
-                     (file, _iso(now), _iso(now), phone))
+        row = conn.execute(
+            "SELECT c.phone, c.account_id FROM conversations c JOIN accounts a ON a.id=c.account_id "
+            "WHERE c.avatar_tried_at IS NULL AND c.hidden=0 AND a.conn_state='connected' AND a.mode != 'retired' "
+            "ORDER BY MAX(COALESCE(c.last_in_at, ''), COALESCE(c.last_out_at, '')) DESC LIMIT 1").fetchone()
     finally:
         conn.close()
-    return file
+    if row is None or row["phone"] in _avatar_busy:
+        return False
+    _avatar_busy.add(row["phone"])
+    now = datetime.now(timezone.utc)
+    if _fetch_avatar(row["account_id"], row["phone"], now) is None:
+        conn = db.connect()  # no answer either (not just "no picture"): do not ask this one again in a loop today
+        try:
+            conn.execute("UPDATE conversations SET avatar_tried_at=COALESCE(avatar_tried_at, ?) WHERE phone=?", (_iso(now), row["phone"]))
+        finally:
+            conn.close()
+    return True
+
+
+def start_avatar_warmup() -> None:
+    """Profile pictures saved ahead of time, one a second, so lists never wait for WhatsApp to show them."""
+    global _avatar_warm_started
+    if _avatar_warm_started:
+        return
+    _avatar_warm_started = True
+
+    def loop() -> None:
+        time.sleep(20)
+        while True:
+            try:
+                busy = _warm_avatar_step()
+            except Exception:  # noqa: BLE001 — the loop must never die
+                busy = False
+            time.sleep(AVATAR_WARM_GAP if busy else 60)
+
+    threading.Thread(target=loop, daemon=True, name="avatars").start()
+
+
+def _fetch_avatar(account_id: str, phone: str, now: datetime) -> str | None:
+    """Ask WhatsApp for this person's picture and save it. None when there is none or WhatsApp did not answer."""
+    try:
+        try:
+            file = gateway.avatar(account_id, phone)["file"]
+        except gateway.GatewayError as exc:
+            if exc.status == 404:  # no picture (or hidden): do not ask again for a day
+                conn = db.connect()
+                try:
+                    conn.execute("UPDATE conversations SET avatar_tried_at=? WHERE phone=?", (_iso(now), phone))
+                finally:
+                    conn.close()
+            return None
+        conn = db.connect()
+        try:
+            conn.execute("UPDATE conversations SET avatar=?, avatar_at=?, avatar_tried_at=? WHERE phone=?",
+                         (file, _iso(now), _iso(now), phone))
+        finally:
+            conn.close()
+        return file
+    finally:
+        _avatar_busy.discard(phone)
 
 
 REPLY_TYPING_MS = 0  # dashboard replies go out at once; automatic campaign sends keep 2-12 s typing
@@ -1746,7 +1878,7 @@ def _record_failed(phone: str, account_id: str, text: str, media: str | None = N
         conn.execute(
             "INSERT INTO messages (phone, account_id, direction, kind, text, status, at, media, media_type) "
             "VALUES (?, ?, 'out', 'dashboard', ?, 'error', ?, ?, ?)",
-            (phone, account_id, text, db.utcnow(), media, media_type))
+            (phone, account_id, text, db.wa_now(), media, media_type))
     finally:
         conn.close()
 
@@ -1801,7 +1933,7 @@ def reply(cfg: Config, phone: str, text: str, quote: dict | None = None) -> dict
     except gateway.GatewayError as exc:
         _record_failed(phone, account["id"], text)
         raise ValueError(msg("not_sent", error=exc)) from None
-    now = db.utcnow()
+    now = db.wa_now()  # WhatsApp time: sorts right next to the replies
     conn = db.connect()
     try:
         conn.execute(
@@ -1872,7 +2004,7 @@ def reply_media(cfg: Config, phone: str, file_name: str, mimetype: str, original
     except gateway.GatewayError as exc:
         _record_failed(phone, account["id"], caption, file_name, kind)
         raise ValueError(msg("not_sent", error=exc)) from None
-    now = db.utcnow()
+    now = db.wa_now()
     conn = db.connect()
     try:
         conn.execute(
@@ -1944,6 +2076,8 @@ def react(message_id: int, emoji: str) -> dict:
     if not row["wa_id"] or row["kind"] == "call" or row["deleted"]:
         raise ValueError(msg("msg_cannot_react"))
     account = _chat_account(row["phone"])
+    if row["account_id"] and row["account_id"] != account["id"]:  # went through another of your numbers
+        raise ValueError(msg("msg_other_number"))
     emoji = (emoji or "").strip()[:16]
     send = "" if emoji == (row["reaction_me"] or "") else emoji
     try:
@@ -1973,6 +2107,8 @@ def edit_message(message_id: int, text: str) -> dict:
             or row["deleted"] or not row["wa_id"] or not young:
         raise ValueError(msg("msg_cannot_edit"))
     account = _chat_account(row["phone"])
+    if row["account_id"] and row["account_id"] != account["id"]:  # went through another of your numbers
+        raise ValueError(msg("msg_other_number"))
     try:
         gateway.edit(account["id"], row["phone"], row["wa_id"], text, _message_jid(row))
     except gateway.GatewayError as exc:
@@ -2001,6 +2137,8 @@ def delete_message(message_id: int, everyone: bool) -> dict:
     if row["direction"] != "out" or row["kind"] == "call" or not row["wa_id"]:
         raise ValueError(msg("msg_cannot_delete_all"))
     account = _chat_account(row["phone"])
+    if row["account_id"] and row["account_id"] != account["id"]:  # went through another of your numbers
+        raise ValueError(msg("msg_other_number"))
     try:
         gateway.revoke(account["id"], row["phone"], row["wa_id"], _message_jid(row))
     except gateway.GatewayError as exc:
@@ -2014,6 +2152,15 @@ def delete_message(message_id: int, everyone: bool) -> dict:
     finally:
         conn.close()
     db.audit("message_deleted", row["text"][:80] if row["text"] else "", account_id=account["id"], phone=row["phone"])
+    return {"ok": True}
+
+
+def report_message(message_id: int) -> dict:
+    """"Report" in a message's menu: the sender is blocked and the report is logged. WhatsApp itself gets no report
+    (the WhatsApp link this app uses cannot send one); that is done on the phone."""
+    row = _message_row(message_id)
+    chat_action(row["phone"], "block")
+    db.audit("message_reported", (row["text"] or row["media"] or "")[:60], account_id=row["account_id"], phone=row["phone"])
     return {"ok": True}
 
 
@@ -2056,11 +2203,39 @@ def forward_message(cfg: Config, message_id: int, phones: list[str]) -> dict:
     return {"ok": True, "sent": sent, "failed": failed}
 
 
+def create_group(account_id: str, subject: str, phones: list) -> dict:
+    """A WhatsApp group from one number, only with people who already chat with that number (adding strangers to a
+    group is one of the most reported things on WhatsApp). The group lives on WhatsApp; the Inbox does not show groups."""
+    subject = str(subject or "").strip()
+    phones = [str(p) for p in dict.fromkeys(phones if isinstance(phones, list) else [])]
+    if not subject or len(subject) > 100:
+        raise ValueError(msg("group_name"))
+    if not phones:
+        raise ValueError(msg("group_none"))
+    conn = db.connect()
+    try:
+        account = conn.execute("SELECT conn_state FROM accounts WHERE id=?", (account_id,)).fetchone()
+        marks = ",".join("?" * len(phones))
+        known = {r["phone"] for r in conn.execute(
+            f"SELECT phone FROM conversations WHERE account_id=? AND phone IN ({marks})", (account_id, *phones))}
+    finally:
+        conn.close()
+    if account is None:
+        raise ValueError(msg("account_not_found"))
+    if account["conn_state"] != "connected":
+        raise ValueError(msg("group_offline"))
+    if len(known) != len(phones):
+        raise ValueError(msg("group_strangers"))
+    res = gateway.create_group(account_id, subject, phones)
+    db.audit("group_created", f"{subject[:60]}: {res.get('added', 0)} of {len(phones)} people", account_id=account_id)
+    return {"subject": res.get("subject") or subject, "added": res.get("added", 0), "asked": len(phones)}
+
+
 # --- extras: a place, a contact card, a poll, a call link, ready-made answers ----------
 # Like every send from the Inbox they go out from the number that owns the chat.
 
 def _store_out(phone: str, account: dict, text: str, wa_id: str | None, quote: dict | None = None) -> None:
-    now = db.utcnow()
+    now = db.wa_now()
     conn = db.connect()
     try:
         conn.execute(

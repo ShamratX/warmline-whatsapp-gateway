@@ -47,6 +47,7 @@ const PROXY_FILE = 'proxy.json'
 const MAX_DOWNLOAD = 2 * 1024 ** 3 // WhatsApp's own limit for a file; saved to disk as it arrives, never held in memory
 const HISTORY_WORKERS = 3 // old files downloaded at the same time
 const MAX_AVATAR = 2 * 1024 * 1024
+const PRESENCE_LOOK_MS = 90 * 1000 // shown online this long after the last "a chat is open" ask (the page asks every minute)
 const run = promisify(execFile)
 
 // Browser recordings (WebM / MP4) -> OGG Opus mono, the only format WhatsApp plays as a voice note.
@@ -222,6 +223,12 @@ class Session {
     sock.ev.on('connection.update', (u) => this.onConnection(sock, u))
     sock.ev.on('messages.upsert', (u) => this.onMessages(sock, u).catch((e) => this.manager.log.error(`[${this.id}] upsert: ${e.message}`)))
     sock.ev.on('messages.update', (updates) => this.onUpdates(updates))
+    // WhatsApp's own time comes with every login: how far this computer's clock is off, so messages sent from
+    // here are stamped in WhatsApp's time and sort right next to the ones that come in, even with a wrong clock.
+    sock.ws.on('CB:success', (node) => {
+      const t = Number(node?.attrs?.t)
+      if (t > 0) this.manager.emit({ type: 'clock', account: this.id, offset_ms: t * 1000 - Date.now() })
+    })
     sock.ev.on('chats.update', (updates) => this.onChatsUpdate(sock, updates).catch(() => {}))
     sock.ev.on('messaging-history.set', (h) => this.onHistory(sock, h).catch((e) => this.manager.log.error(`[${this.id}] history: ${e.message}`)))
     sock.ev.on('contacts.upsert', (list) => this.onContacts(sock, list).catch((e) => this.manager.log.error(`[${this.id}] contacts: ${e.message}`)))
@@ -581,6 +588,16 @@ class Session {
     }
   }
 
+  // A new WhatsApp group from this number. People whose privacy settings refuse it are left out by WhatsApp.
+  async createGroup(subject, phones) {
+    const sock = this.needLive()
+    const name = String(subject || '').trim().slice(0, 100)
+    const jids = [...new Set((Array.isArray(phones) ? phones : []).map((p) => phoneToJid(p)).filter(Boolean))]
+    if (!name || !jids.length) throw httpError(400, 'a group needs a name and people')
+    const meta = await sock.groupCreate(name, jids)
+    return { ok: true, id: meta.id, subject: meta.subject, added: Math.max(0, (meta.participants || []).length - 1) }
+  }
+
   needLive() {
     if (this.state !== 'connected' || !this.sock) throw httpError(409, `account is ${this.state}`)
     return this.sock
@@ -597,13 +614,36 @@ class Session {
     return { ok: true }
   }
 
+  // "typing…" in their chat while a person types here (on = false: stopped).
+  async typing(phone, on) {
+    const sock = this.needLive()
+    const jid = phoneToJid(phone)
+    if (!jid) throw httpError(400, 'invalid phone')
+    await sock.sendPresenceUpdate(on ? 'composing' : 'paused', jid)
+    return { ok: true }
+  }
+
   async subscribePresence(phone) {
     const sock = this.needLive()
     const jid = phoneToJid(phone)
     if (!jid) throw httpError(400, 'invalid phone')
-    this.watched.add(jid)
-    if (this.watched.size > 200) this.watched.delete(this.watched.values().next().value)
-    await sock.presenceSubscribe(jid)
+    // WhatsApp only tells online / typing / last seen to a device that is online itself. Like WhatsApp Web with
+    // its tab open: online while a chat of this number is being looked at (the page asks again every minute),
+    // offline again a little after it stops asking.
+    if (!this.lookingUntil) await sock.sendPresenceUpdate('available').catch(() => {})
+    this.lookingUntil = Date.now() + PRESENCE_LOOK_MS
+    clearTimeout(this.lookingTimer)
+    this.lookingTimer = setTimeout(() => {
+      this.lookingUntil = 0
+      this.sock?.sendPresenceUpdate('unavailable').catch(() => {})
+    }, PRESENCE_LOOK_MS)
+    // Many chats now live under WhatsApp's "LID" address: watch both it and the phone address.
+    const lid = await sock.signalRepository?.lidMapping?.getLIDForPN?.(jid).catch(() => null)
+    for (const target of [jid, lid ? lid.replace(/:\d+@/, '@') : null].filter(Boolean)) {
+      this.watched.add(target)
+      if (this.watched.size > 200) this.watched.delete(this.watched.values().next().value)
+      await sock.presenceSubscribe(target)
+    }
     return { ok: true }
   }
 
@@ -864,6 +904,15 @@ class Session {
   }
 
   async wipe() {
+    // Log out of WhatsApp (the device disappears from the phone's Linked Devices) before deleting locally
+    const sock = this.sock
+    if (sock) {
+      try {
+        await Promise.race([sock.logout(), new Promise((r) => setTimeout(r, 4000))])
+      } catch {
+        // already logged out or unreachable
+      }
+    }
     await this.stop()
     fs.rmSync(this.dir, { recursive: true, force: true })
     this.everLinked = false

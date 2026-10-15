@@ -45,6 +45,22 @@ def _campaign_of(conn, phone: str, account_id: str) -> int | None:
     return row["campaign_id"] if row else None
 
 
+MESSAGE_EVENTS = {"message", "outgoing_manual", "reaction", "call", "message_waiting",
+                  "history_message", "history_batch", "history_media"}
+
+
+def own_number_ok(conn, account_id: str, phone: str) -> bool:
+    """Chats with your own numbers. A message between a number and itself (a note to yourself) is not a chat:
+    False, it is not saved. A chat with another of your numbers belongs to the number that is chatting, never
+    to the contact's own number (it would reply from that number to itself): moved here when it is."""
+    own = conn.execute("SELECT phone FROM accounts WHERE id=?", (account_id,)).fetchone()
+    if own and own["phone"] == phone:
+        return False
+    conn.execute("UPDATE conversations SET account_id=? WHERE phone=? AND account_id IN (SELECT id FROM accounts WHERE phone=?)",
+                 (account_id, phone, phone))
+    return True
+
+
 def process(events: list[dict]) -> int:
     """Apply a batch of events. Returns how many were new."""
     applied = 0
@@ -64,6 +80,8 @@ def process(events: list[dict]) -> int:
             if not conn.execute("SELECT 1 FROM accounts WHERE id=?", (account_id,)).fetchone():
                 continue
             handler = HANDLERS.get(event.get("type"))
+            if event.get("type") in MESSAGE_EVENTS and event.get("phone") and not own_number_ok(conn, account_id, str(event["phone"])):
+                continue
             if handler:
                 handler(conn, account_id, event)
                 applied += 1
@@ -482,6 +500,14 @@ def _store_anchor(conn, phone: str, anchor) -> None:
                  (str(anchor["id"]), int(bool(anchor.get("from_me"))), str(anchor["at"]), phone, str(anchor["at"])))
 
 
+def _clock(conn, account_id: str, event: dict) -> None:
+    """A login told how far this computer's clock is from WhatsApp's: messages sent from here use WhatsApp's time."""
+    try:
+        db.set_clock_offset(conn, float(event.get("offset_ms") or 0) / 1000)
+    except (TypeError, ValueError):
+        pass
+
+
 def _history_anchor(conn, account_id: str, event: dict) -> None:
     """An answer to an old-message ask named an older message (often a note like "messages are encrypted")."""
     phone = str(event.get("phone") or "")
@@ -500,21 +526,18 @@ def _history_batch(conn, account_id: str, event: dict) -> None:
         return
     chat = conn.execute("SELECT account_id FROM conversations WHERE phone=?", (phone,)).fetchone()
     if chat is not None and chat["account_id"] not in (None, account_id):
-        db.audit("history_skipped", f"{len(items)} messages: this chat belongs to another number", "info", account_id=account_id, phone=phone, conn=conn)
+        # The chat belongs to another of your numbers: this number's history with the same person is kept in it
+        # too (each message stays marked with the number it went through; the chat keeps its owner). A chat with
+        # one of your own numbers is left alone: it would mix into that number's "message yourself" chat.
+        if conn.execute("SELECT 1 FROM accounts WHERE phone=?", (phone,)).fetchone():
+            db.audit("history_skipped", f"{len(items)} messages: chat with your own number", "info", account_id=account_id, phone=phone, conn=conn)
+            return
+        for item in items:
+            _history(conn, account_id, {**item, "phone": phone})
         return
     name = str(event.get("name") or "")[:120] or None
     if not items:
-        when = str(last_at or (anchor or {}).get("at") or db.utcnow())
-        conn.execute(
-            "INSERT INTO conversations (phone, account_id, started_at, contact_name, jid, unread, last_text) VALUES (?, ?, ?, ?, ?, 0, '') "
-            "ON CONFLICT(phone) DO UPDATE SET account_id=COALESCE(account_id, excluded.account_id), "
-            "started_at=COALESCE(started_at, excluded.started_at), contact_name=COALESCE(contact_name, excluded.contact_name), "
-            "jid=COALESCE(jid, excluded.jid)", (phone, account_id, when, name, event.get("jid")))
-        _store_anchor(conn, phone, anchor)
-        _apply_names(conn, phone)
-        unread = max(0, int(event.get("unread") or 0))
-        if unread:
-            conn.execute("UPDATE conversations SET unread=MAX(unread, ?) WHERE phone=? AND read_synced_at IS NULL", (unread, phone))
+        # No actual messages: skip creating a conversation (don't show empty chats from the phone's contact list)
         return
     newest_in = max((m["at"] for m in items if not m.get("from_me")), default=None)
     newest_out = max((m["at"] for m in items if m.get("from_me")), default=None)
@@ -617,6 +640,7 @@ HANDLERS = {
     "history_media": _history_media,
     "history_answered": _history_answered,
     "history_anchor": _history_anchor,
+    "clock": _clock,
     "contact_names": _contact_names,
 }
 

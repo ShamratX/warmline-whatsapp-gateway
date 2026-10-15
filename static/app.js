@@ -35,6 +35,7 @@ function toast(text, bad = false) {
   el.className = 'toast' + (bad ? ' bad' : '')
   el.textContent = text
   $('#toasts').append(el)
+  setTimeout(() => el.classList.add('closing'), 3800)
   setTimeout(() => el.remove(), 4000)
 }
 
@@ -58,7 +59,11 @@ function modal(html, onMount) {
   bg.className = 'modal-bg'
   bg.innerHTML = `<div class="modal" role="dialog" aria-modal="true">${html}</div>`
   const close = () => {
-    bg.remove()
+    if (bg.classList.contains('closing')) return
+    bg.classList.add('closing') // fades out (CSS), then goes
+    bg.inert = true
+    $$('[id]', bg).forEach((n) => n.removeAttribute('id')) // a dialog opened right after must not find this one's elements
+    setTimeout(() => bg.remove(), 150)
     document.removeEventListener('keydown', onKey)
     bg.dispatchEvent(new Event('closed'))
   }
@@ -216,6 +221,8 @@ async function route() {
   }
   // The main menu is always there. Inbox pages add the WhatsApp-style icon rail next to it.
   const chatMode = CHAT_PAGES.includes(name)
+  // Switching between the Inbox layout and the main one: hide the old page first, so it never shows in the other layout
+  if (fresh && document.body.classList.contains('chat-mode') !== chatMode) view.classList.add('page-out')
   document.body.classList.toggle('chat-mode', chatMode)
   if (!chatMode) $('#rail-home').setAttribute('href', location.hash || `#/${name}`)
   $$('[data-nav]').forEach((a) => a.classList.toggle('on', a.dataset.nav === name))
@@ -226,7 +233,7 @@ async function route() {
     view.innerHTML = `<div class="card"><h2>${th('error_title')}</h2><p class="muted">${esc(err.message)}</p>
       <a class="btn" href="">${th('error_reload')}</a></div>`
   }
-  // fade in once the page's own content is there (pages that load more data, like the Inbox, would pop in otherwise)
+  if (location.hash === hash) view.classList.remove('page-out')
   if (fresh && location.hash === hash) {
     void view.offsetWidth
     view.classList.add('page-in')
@@ -275,7 +282,7 @@ setInterval(refreshFoot, 15000)
 // The round picture at the bottom of the rail: numbers, what mode the app is in, log out.
 $('#profile-btn').addEventListener('click', (e) => {
   e.stopPropagation()
-  $$('.pop-menu').forEach((m) => m.remove())
+  $$('.pop-menu').forEach(dropPop)
   const menu = document.createElement('div')
   menu.className = 'msg-menu pop-menu profile-menu'
   menu.innerHTML = `${me.role === 'admin' ? `<a class="msg-item" href="#/accounts">${esc(t('profile_numbers'))}</a>` : ''}
@@ -287,7 +294,7 @@ $('#profile-btn').addEventListener('click', (e) => {
   menu.style.left = `${Math.max(8, Math.min(window.innerWidth - w - 8, r.right + 6))}px`
   const bar = window.innerWidth <= 860 // phone: the button is in the bottom bar, so the menu opens upward from it
   menu.style.top = `${Math.max(8, Math.min(window.innerHeight - h - 8, bar ? r.top - h - 8 : r.bottom - h))}px`
-  $$('a.msg-item', menu).forEach((a) => a.addEventListener('click', () => menu.remove()))
+  $$('a.msg-item', menu).forEach((a) => a.addEventListener('click', () => dropPop(menu)))
   $('#logout', menu)?.addEventListener('click', async () => {
     await api('POST', '/api/logout', {})
     location.href = '/login'
@@ -524,10 +531,10 @@ function showQr(id) {
         <ol class="connect-steps" id="c-steps"></ol>
       </div>
       <div class="connect-right" id="c-right">
-        <div class="qr-box" id="qr"><div class="spinner"></div></div>
+        <div class="qr-box" id="qr"><div class="spinner"></div><span class="qr-wait">${th('qr_getting')}</span></div>
       </div>
     </div>
-    <p class="small muted connect-state" id="qr-state">${th('qr_getting')}</p>
+    <p class="small muted connect-state" id="qr-state"></p>
     <div class="connect-foot">
       <a href="#" class="connect-link" id="c-switch">${th('qr_switch_phone')}</a>
     </div>
@@ -560,7 +567,7 @@ function showQr(id) {
     mode = mode === 'qr' ? 'phone' : 'qr'
     drawSteps()
     if (mode === 'phone') { drawPhone(); $('#qr-state', m.el).textContent = t('phone_full_number') }
-    else { $('#c-right', m.el).innerHTML = '<div class="qr-box" id="qr"><div class="spinner"></div></div>'; tick() }
+    else { $('#c-right', m.el).innerHTML = `<div class="qr-box" id="qr"><div class="spinner"></div><span class="qr-wait">${th('qr_getting')}</span></div>`; $('#qr-state', m.el).textContent = ''; tick() }
   })
   drawSteps()
   const done = (phoneNo) => {
@@ -591,9 +598,9 @@ function showQr(id) {
         }
         renewing = true
         renewals += 1
-        $('#qr-state', m.el).textContent = t('qr_expired_renewing')
+        $('#qr-state', m.el).textContent = ''
         const qrBox = $('#qr', m.el)
-        if (qrBox) qrBox.innerHTML = '<div class="spinner"></div>'
+        if (qrBox) qrBox.innerHTML = `<div class="spinner"></div><span class="qr-wait">${th('qr_expired_renewing')}</span>`
         await api('POST', `/api/accounts/${encodeURIComponent(id)}/link`, { fresh: true }).catch((err) => toast(err.message, true))
         renewing = false
         return
@@ -601,8 +608,8 @@ function showQr(id) {
       if (mode !== 'qr') return
       const qr = $('#qr', m.el)
       if (d.qr_image && qr) qr.innerHTML = `<img alt="" src="${d.qr_image}"><span class="qr-logo">${PHONE_ICON}</span>`
-      $('#qr-state', m.el).textContent = d.gateway_error ? t('qr_link_error', { error: d.gateway_error }) :
-        d.qr_image ? '' : t('qr_starting')
+      else if (qr && $('.qr-wait', qr)) $('.qr-wait', qr).textContent = t('qr_starting') // still loading: said inside the box, so the window keeps its size
+      $('#qr-state', m.el).textContent = d.gateway_error ? t('qr_link_error', { error: d.gateway_error }) : ''
     } catch (err) {
       $('#qr-state', m.el).textContent = err.message
     }
@@ -987,9 +994,9 @@ function campaignMessages(box, r) {
         <li>${th('msg_tip4')}</li></ul></details>
       ${variantEditor('first', tpl.first, 3, 5, { title: th('msg_first'), text: th('msg_first_text') })}
       ${steps.map((v, i) => variantEditor(`f${i}`, v, 1, 5, { title: th('msg_followup', { n: i + 1 }), text: `${th('msg_followup_text', { days: r.campaign.gap_days })} ${i === steps.length - 1 ? `<a href="#" data-rmstep>${th('msg_remove_followup')}</a>` : ''}` })).join('')}
-      <div class="row" style="margin-bottom:16px">${steps.length < 3 ? `<button class="btn" id="add-step">${th('msg_add_followup')}</button>` : ''}</div>
-      <div class="card" style="position:sticky;bottom:10px;z-index:5"><div class="issues" id="issues"></div>
-        <div class="row" style="margin-top:10px"><span class="grow small muted" id="save-note"></span><button class="btn primary" id="save">${th('msg_save')}</button></div></div>`
+      <div class="issues" id="issues"></div>
+      <div class="row" style="margin-bottom:16px">${steps.length < 3 ? `<button class="btn" id="add-step">${th('msg_add_followup')}</button>` : ''}
+        <span class="grow small muted" id="save-note"></span><button class="btn primary" id="save">${th('msg_save')}</button></div>`
     bind()
     check()
   }
@@ -1006,9 +1013,8 @@ function campaignMessages(box, r) {
   const check = async () => {
     const res = await api('POST', '/api/templates/check', { templates: collect() }).catch(() => null)
     if (!res) return
+    // only what stops saving is shown (no tips, no "looks good")
     $('#issues', box).innerHTML = res.errors.map((e) => `<div class="issue err">${esc(e)}</div>`).join('')
-      + res.warnings.slice(0, 6).map((w) => `<div class="issue warn">${esc(w)}</div>`).join('')
-      + (!res.errors.length && !res.warnings.length ? `<div class="issue" style="background:var(--accent-soft);color:var(--accent)">${th('msg_looks_good')}</div>` : '')
   }
   const bind = () => {
     $$('[data-v]', box).forEach((ta) => ta.addEventListener('input', () => {
@@ -1122,6 +1128,9 @@ function numberText(n) {
 let inboxV = null   // last seen inbox version
 const drafts = new Map() // chat -> text typed but not sent: stays with its own chat, like WhatsApp
 let listScroll = 0       // scroll of the chat list, kept when another chat is picked
+let inboxRun = 0         // number of the latest Inbox load; an older one still running is not drawn
+const CONV_STEP = 50      // chats drawn at a time in the list
+let convShown = CONV_STEP // chats drawn now (more as the list is scrolled)
 let focusSearch = false   // the phone's Search icon: open the chat list and put the cursor in its search box
 let inflight = 0    // replies still being sent (their "sending…" bubble must not vanish)
 let chatAtEnd = true // the open chat shows its newest message; false once you scroll up yourself
@@ -1139,15 +1148,37 @@ async function renderInbox(phone) {
   if (filter === 'unread') params.set('unread', '1')
   if (filter === 'fav') params.set('favourites', '1')
   if (filter === 'leads') params.set('leads', '1')
+  if (filter === 'sent') params.set('sent', '1')
   if (filter.startsWith('label:')) params.set('label', filter.slice(6))
   const pickedNumber = sessionStorage.getItem('inbox-account') || ''
   if (pickedNumber) params.set('account', pickedNumber)
-  const [{ items, numbers, account: shownNumber }, { labels }] = await Promise.all([api('GET', `/api/inbox?${params}`), api('GET', '/api/labels')])
+  // the server sends one page of chats: 50, or as many as were already scrolled through (so the place is kept)
+  params.set('limit', String(listScroll ? Math.max(convShown, CONV_STEP) : CONV_STEP))
+  // The open chat and the list are asked for together and drawn in one go, with no spinner in between.
+  const switching = Boolean(phone) && phone !== inboxPhone // another chat picked: it fades in (a redraw of the same chat does not)
+  const run = ++inboxRun // clicking quickly through chats: only the last one picked is drawn, older loads are dropped
+  const [threadData, { items, numbers, account: shownNumber, has_more: listMore }, { labels }] = await Promise.all([
+    phone ? fetchThread(phone) : null, api('GET', `/api/inbox?${params}`), api('GET', '/api/labels')])
+  if (run !== inboxRun) return
+  // asked together: the list may not know yet that opening the chat just read it
+  if (threadData) for (const i of items) if (i.phone === phone && document.visibilityState === 'visible' && document.hasFocus()) i.unread = 0
   inboxPhone = phone || ''
-  const chips = [['all', t('flt_all')], ['unread', t('flt_unread')], ['fav', t('flt_fav')], ['leads', t('flt_leads')],
+  if (infoFor !== inboxPhone) infoFor = '' // another chat: its info panel closes
+  // Like WhatsApp: the first chats are drawn at once, the rest as the list is scrolled near its end (a long list
+  // is drawn fast, on opening and on every update). After a redraw as many as before are drawn, so the scroll stays.
+  if (!listScroll) convShown = CONV_STEP
+  let shown = Math.min(items.length, convShown)
+  const convRow = (i) => `<a class="conv ${i.phone === phone ? 'on' : ''}" href="#/inbox/${encodeURIComponent(i.phone)}">
+          ${avatarHtml(i.phone, i.name || i.phone, 46)}<div class="conv-body">
+          <div class="conv-top"><b>${esc(i.name || i.phone)}</b><span class="small ${i.unread && !i.muted ? 'new' : 'muted'}">${esc(chatTime(i.last_at || i.last_in_at))}</span></div>
+          <div class="conv-text">${i.opted_out ? `<span class="pill bad plain">${th('inbox_said_stop')}</span> ` : ''}${i.last_dir === 'out' && i.last_status ? `${ticksHtml(i.last_status)} ` : ''}${drafts.has(i.phone) && i.phone !== phone ? `<span class="draft">${th('inbox_draft')}</span> ${esc(drafts.get(i.phone))}` : esc(waPlain(i.last_text))}</div>
+          <div class="small muted conv-meta">${esc(i.account || '')}${i.campaign ? ` · ${esc(i.campaign)}` : ''}${i.labels.map((l) => ` <span class="list-tag" style="--c:${esc(l.color)}">${esc(l.name)}</span>`).join('')}</div></div>
+          <div class="conv-side">${i.pinned ? `<span title="${th('conv_pinned')}">📌</span>` : ''}${i.muted ? `<span title="${th('conv_muted')}">🔇</span>` : ''}${i.unread ? `<span class="badge${i.muted ? ' quiet' : ''}">${i.unread}</span>` : ''}</div>
+          <button type="button" class="conv-menu-btn" data-conv-menu="${esc(i.phone)}" aria-label="${th('conv_menu')}"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="m7 10 5 5 5-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button></a>`
+  const chips = [['all', t('flt_all')], ['sent', t('flt_sent')], ['unread', t('flt_unread')], ['fav', t('flt_fav')], ['leads', t('flt_leads')],
     ...labels.map((l) => [`label:${l.id}`, l.name, l.color])]
   view.innerHTML = `
-    <div class="card inbox ${phone ? 'has-thread' : ''}">
+    <div class="card inbox ${phone ? 'has-thread' : ''}${infoFor ? ' info-open' : ''}">
       <div class="inbox-list"><div class="inbox-top"><div class="list-head">
           <h2 class="grow">${th('list_title')}</h2>
               <button type="button" class="icon-btn" id="list-menu-btn" aria-label="${th('list_menu')}" title="${th('list_menu')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="12" cy="5" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="19" r="1.8" fill="currentColor"/></svg></button>
@@ -1157,14 +1188,9 @@ async function renderInbox(phone) {
           ${numbers.map((n) => `<option value="${esc(n.id)}"${n.id === shownNumber ? ' selected' : ''}>${esc(numberText(n))}</option>`).join('')}</select>` : ''}
         <input type="text" id="q" placeholder="${th('inbox_search')}" value="${esc(q)}">
         <div class="filter-chips">${chips.map(([k, name, color]) => `<button type="button" class="filter-chip${filter === k ? ' on' : ''}" data-filter="${esc(k)}">${color ? `<span class="dot-color" style="background:${esc(color)}"></span>` : ''}${esc(name)}</button>`).join('')}
+          ${me.role === 'admin' && numbers.length ? `<button type="button" class="filter-chip" id="new-group" title="${th('list_new_group')}">${th('list_new_group')}</button>` : ''}
           <button type="button" class="filter-chip add" id="new-list" title="${th('flt_new_list')}" aria-label="${th('flt_new_list')}">＋</button></div></div></div>
-        <div class="conv-scroll">${items.length ? items.map((i) => `<a class="conv ${i.phone === phone ? 'on' : ''}" href="#/inbox/${encodeURIComponent(i.phone)}">
-          ${avatarHtml(i.phone, i.name || i.phone, 46)}<div class="conv-body">
-          <div class="conv-top"><b>${esc(i.name || i.phone)}</b><span class="small ${i.unread && !i.muted ? 'new' : 'muted'}">${esc(chatTime(i.last_at || i.last_in_at))}</span></div>
-          <div class="conv-text">${i.opted_out ? `<span class="pill bad plain">${th('inbox_said_stop')}</span> ` : ''}${i.last_dir === 'out' && i.last_status ? `${ticksHtml(i.last_status)} ` : ''}${drafts.has(i.phone) && i.phone !== phone ? `<span class="draft">${th('inbox_draft')}</span> ${esc(drafts.get(i.phone))}` : esc(waPlain(i.last_text))}</div>
-          <div class="small muted conv-meta">${esc(i.account || '')}${i.campaign ? ` · ${esc(i.campaign)}` : ''}${i.labels.map((l) => ` <span class="list-tag" style="--c:${esc(l.color)}">${esc(l.name)}</span>`).join('')}</div></div>
-          <div class="conv-side">${i.pinned ? `<span title="${th('conv_pinned')}">📌</span>` : ''}${i.muted ? `<span title="${th('conv_muted')}">🔇</span>` : ''}${i.unread ? `<span class="badge${i.muted ? ' quiet' : ''}">${i.unread}</span>` : ''}</div>
-          <button type="button" class="conv-menu-btn" data-conv-menu="${esc(i.phone)}" aria-label="${th('conv_menu')}"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="m7 10 5 5 5-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button></a>`).join('')
+        <div class="conv-scroll">${items.length ? `${items.slice(0, shown).map(convRow).join('')}<div class="conv-more" aria-hidden="true"></div>`
           : `<div class="empty">${filter === 'all' && !q ? th('inbox_empty') : th('inbox_none_filter')}</div>`}</div>
       </div>
       <div class="thread" id="thread">${phone ? '<div class="empty"><div class="spinner" style="margin:auto"></div></div>' : `<div class="empty">${th('inbox_pick')}</div>`}</div>
@@ -1174,25 +1200,62 @@ async function renderInbox(phone) {
   $('#inbox-acc')?.addEventListener('change', (e) => { sessionStorage.setItem('inbox-account', e.target.value); listScroll = 0; renderInbox(phone) })
   $$('[data-filter]').forEach((b) => b.addEventListener('click', () => { sessionStorage.setItem('inbox-filter', b.dataset.filter); listScroll = 0; renderInbox(phone) }))
   $('#new-list')?.addEventListener('click', () => labelsModal(null, []))
-  $('#new-chat-btn')?.addEventListener('click', () => newChatModal(items))
+  $('#new-group')?.addEventListener('click', () => groupModal(numbers, shownNumber))
+  $('#new-chat-btn')?.addEventListener('click', () => newChatModal(listMore ? null : items)) // only a page here: it fetches all
   $('#list-menu-btn')?.addEventListener('click', (e) => {
     e.stopPropagation()
-    popMenu(e.currentTarget, [['starred', 'list_starred'], ['readall', 'list_mark_all']], async (what) => {
-      if (what === 'starred') starredAllModal()
+    popMenu(e.currentTarget, [...(me.role === 'admin' && numbers.length ? [['group', 'list_new_group']] : []), ['starred', 'list_starred'], ['readall', 'list_mark_all']], async (what) => {
+      if (what === 'group') groupModal(numbers, shownNumber)
+      else if (what === 'starred') starredAllModal()
       else if (await act(null, () => api('POST', '/api/inbox/read-all', {}))) renderInbox(phone)
     })
   })
   const byPhone = new Map(items.map((i) => [i.phone, i]))
   $('.inbox-list').addEventListener('click', (e) => {
     const button = e.target.closest('[data-conv-menu]')
+    const row = !button && e.target.closest('a.conv')
+    if (row && !e.ctrlKey && !e.metaKey && !e.shiftKey) { // the picked chat lights up at once, before it has loaded
+      $$('.conv.on', e.currentTarget).forEach((c) => c.classList.remove('on'))
+      row.classList.add('on')
+    }
     if (!button) return
     e.preventDefault()
     e.stopPropagation()
     const c = byPhone.get(button.dataset.convMenu)
     popMenu(button, chatEntries(c, false), (action) => runChatAction(c.phone, action, { name: c.name || c.phone, labels: c.labels }))
   })
+  const more = $('.conv-more')
+  if (more) {
+    let serverMore = Boolean(listMore)
+    let fetching = false
+    const grow = new IntersectionObserver(async (seen) => {
+      if (!seen[0].isIntersecting || fetching) return
+      if (shown >= items.length) {
+        if (!serverMore) return grow.disconnect()
+        fetching = true // the next page of chats from the server
+        const next = new URLSearchParams(params)
+        next.set('offset', String(items.length))
+        next.set('limit', String(CONV_STEP))
+        const res = await api('GET', `/api/inbox?${next}`).catch(() => null)
+        fetching = false
+        if (!res || run !== inboxRun || !more.isConnected) return
+        const known = new Set(items.map((i) => i.phone))
+        for (const i of res.items) if (!known.has(i.phone)) { items.push(i); byPhone.set(i.phone, i) }
+        serverMore = Boolean(res.has_more) && res.items.length > 0
+      }
+      more.insertAdjacentHTML('beforebegin', items.slice(shown, shown + CONV_STEP).map(convRow).join(''))
+      shown = Math.min(items.length, shown + CONV_STEP)
+      convShown = shown
+      if (shown >= items.length && !serverMore) return grow.disconnect()
+      grow.unobserve(more) // look again: if the end is still in view, the next page comes too
+      grow.observe(more)
+    }, { rootMargin: '600px' })
+    grow.observe(more)
+  }
   $('.conv-scroll').scrollTop = listScroll
-  if (phone) await renderThread(phone)
+  if (phone) await renderThread(phone, threadData)
+  if (switching) $('#thread')?.classList.add('thread-in')
+  if (threadData?.v) inboxV = threadData.v // opening the chat marked it read: not a change that needs another redraw
   if (focusSearch) { focusSearch = false; if (!phone) { window.scrollTo(0, 0); $('#q')?.focus() } }
   if (typing) $('#reply')?.focus()
   if (searching) { const q2 = $('#q'); q2.focus(); q2.setSelectionRange(q2.value.length, q2.value.length) }
@@ -1213,17 +1276,37 @@ async function renderInbox(phone) {
   }, 1500)
 }
 
-const EMOJI = ['😀', '😁', '😂', '🤣', '😊', '😇', '🙂', '😉', '😍', '🥰', '😘', '😋', '😎', '🤩', '🥳', '🤔',
-  '🤗', '🙄', '😏', '😌', '😴', '😢', '😭', '😤', '😡', '😱', '😳', '🥺', '🙏', '👍', '👎', '👌', '✌️', '🤝',
-  '👏', '🙌', '💪', '👋', '👀', '❤️', '🧡', '💛', '💚', '💙', '💜', '🖤', '💯', '🔥', '✨', '⭐', '🎉', '🎁',
-  '✅', '❌', '⚠️', '❓', '❗', '💬', '📞', '📍', '📅', '⏰', '💰', '💵', '🛒', '📦', '🚚', '🏠', '🍕', '☕']
+const EMOJI_CATS = [
+  ['😊', 'Smileys & People', ['😀','😃','😄','😁','😆','😅','🤣','😂','🙂','🙃','😉','😊','😇','🥰','😍','🤩','😘','😗','😚','😙','😋','😛','😜','🤪','😝','🤑','🤗','🤭','🤫','🤔','🤐','🤨','😐','😑','😶','😏','😒','🙄','😬','🤥','😌','😔','😪','🤤','😴','😷','🤒','🤕','🤢','🤮','🥵','🥶','🥴','😵','🤯','🤠','🥳','😎','🤓','🧐','😕','😟','🙁','😮','😯','😲','😳','🥺','😦','😧','😨','😰','😥','😢','😭','😱','😖','😣','😞','😓','😩','😫','🥱','😤','😡','😠','🤬','😈','👿','💀','☠️','💩','🤡','👹','👺','👻','👽','👾','🤖']],
+  ['👋', 'Hands & Gestures', ['👋','🤚','🖐️','✋','🖖','👌','🤏','✌️','🤞','🤟','🤘','🤙','👈','👉','👆','🖕','👇','☝️','👍','👎','✊','👊','🤛','🤜','👏','🙌','👐','🤲','🤝','🙏','✍️','💅','🤳','💪']],
+  ['❤️', 'Hearts & Symbols', ['❤️','🧡','💛','💚','💙','💜','🖤','🤍','🤎','💔','❣️','💕','💞','💓','💗','💖','💘','💝','💟','💯','💢','💥','💫','💦','💨','💬','💤']],
+  ['🐶', 'Animals & Nature', ['🐶','🐱','🐭','🐹','🐰','🦊','🐻','🐼','🐨','🐯','🦁','🐮','🐷','🐸','🐵','🙈','🙉','🙊','🐒','🐔','🐧','🐦','🐤','🦆','🦅','🦉','🦇','🐺','🐗','🐴','🦄','🐝','🐛','🦋','🐌','🐞','🐜','🕷️','🌸','🌹','🌺','🌻','🌼','🌷','🌱','🌲','🌳','🌴','🌵','🍀','☀️','🌈']],
+  ['🍕', 'Food & Drink', ['🍏','🍎','🍐','🍊','🍋','🍌','🍉','🍇','🍓','🍈','🍒','🍑','🥭','🍍','🥥','🥝','🍅','🍆','🥑','🥦','🥒','🌶️','🌽','🥕','🧄','🧅','🥔','🍠','🥐','🍞','🥖','🥨','🧀','🥚','🍳','🥞','🥓','🥩','🍗','🍖','🌭','🍔','🍟','🍕','🥪','🌮','🌯','🥙','🥘','🍝','🍜','🍲','🍛','🍣','🍱','🥟','🍤','🍙','🍚','🍘','🍥','🍢','🍡','🍧','🍨','🍦','🥧','🧁','🍰','🎂','🍮','🍭','🍬','🍫','🍿','🍩','🍪','☕','🍵','🥤','🍺','🍻','🥂','🍷','🍸','🍹','🧃']],
+  ['⚽', 'Activities', ['⚽','🏀','🏈','⚾','🥎','🎾','🏐','🏉','🥏','🎱','🏓','🏸','🏒','🥅','⛳','🏹','🎣','🤿','🥊','🥋','🎽','🛹','🛷','⛸️','🥌','🎿','🎯','🎮','🕹️','🎲','🧩','🎭','🎨','🎼','🎤','🎧','🎷','🎸','🎹','🥁','🎺','🎻']],
+  ['🚗', 'Travel & Places', ['🚗','🚕','🚙','🚌','🚎','🏎️','🚓','🚑','🚒','🚐','🚚','🚛','🚜','🛵','🏍️','🚲','🛴','⛽','🚨','🚥','🚦','🛑','🚧','⚓','⛵','🚤','🚢','✈️','🛫','🛬','💺','🚁','🚀','🛸','🏠','🏡','🏢','🏥','🏦','🏨','🏪','🏫','🏬','🏭','🏯','🏰','💒','🗼','🗽','⛪','🕌']],
+  ['💡', 'Objects', ['📱','💻','⌨️','🖥️','🖨️','💽','💾','💿','📀','🎬','📷','📹','🎥','📞','☎️','📺','📻','⏰','⌛','📡','🔋','🔌','💡','🔦','💰','💵','💳','💎','📦','📫','📮','✏️','📝','💼','📁','📂','📅','📊','📋','📌','📍','📎','✂️','🗑️','🔒','🔑','🔨','🔧','🔩','⚙️']],
+  ['🏁', 'Flags & Signs', ['🏳️','🏴','🏁','🚩','✅','❌','❓','❗','⚠️','🚫','⭕','🔴','🟠','🟡','🟢','🔵','🟣','⚫','⚪','🔶','🔷','✨','⭐','🌟','💫','🔥','💥','🎉','🎊']],
+]
+const EMOJI = EMOJI_CATS.flatMap(c => c[2])
+// Words the emoji search finds, one list per category in the same order as EMOJI_CATS (comma between emojis).
+const EMOJI_NAMES = [
+  'grinning smile happy,grinning big eyes smile happy,grinning smiling eyes smile happy laugh,beaming grin smile,squinting laugh smile happy,sweat smile laugh nervous,rolling floor laughing rofl lol,tears of joy laugh lol cry,slight smile,upside down smile silly,wink,blush smile happy,halo angel innocent smile,hearts love smile,heart eyes love,star struck wow,kiss blow love,kissing,kissing closed eyes,kissing smiling,yum delicious tongue,tongue,wink tongue crazy,zany crazy goofy,squinting tongue,money mouth rich,hug hugging,hand over mouth giggle oops,shush quiet secret,thinking think hmm,zipper mouth silent,raised eyebrow suspicious,neutral,expressionless,no mouth silent,smirk,unamused meh,eye roll,grimace awkward,lying liar,relieved calm,pensive sad,sleepy,drooling,sleeping zzz,mask sick,thermometer sick fever,bandage hurt,nauseated sick,vomit sick,hot sweat,cold freezing,woozy dizzy drunk,dizzy knocked,mind blown exploding head,cowboy,party celebrate,cool sunglasses,nerd glasses,monocle,confused,worried,frown sad,open mouth wow surprised,hushed surprised,astonished shocked,flushed embarrassed,pleading puppy eyes,frowning open mouth,anguished,fearful scared,anxious sweat,sad relieved,crying sad tear,sobbing loud cry,scream fear,confounded,persevering,disappointed sad,downcast sweat,weary tired,tired,yawn bored,triumph huff,pouting angry rage,angry mad,cursing swear angry,smiling devil,angry devil imp,skull dead,skull crossbones,poop,clown,ogre monster,goblin,ghost,alien,alien monster game,robot',
+  'wave hello bye,raised back hand,hand fingers splayed,raised hand stop high five,vulcan,ok okay,pinch small,victory peace,crossed fingers luck,love you,rock horns,call me shaka,left point,right point,up point,middle finger,down point,index up point,thumbs up like yes ok,thumbs down dislike no,raised fist,punch fist bump,left fist,right fist,clap applause,raising hands celebrate,open hands,palms up,handshake deal,pray please thanks,writing,nail polish,selfie,muscle strong flex',
+  'red heart love,orange heart love,yellow heart love,green heart love,blue heart love,purple heart love,black heart,white heart,brown heart,broken heart,heart exclamation,two hearts love,revolving hearts love,beating heart,growing heart,sparkling heart,heart arrow cupid,heart ribbon gift,heart decoration,hundred 100 perfect,anger,collision boom,dizzy star,sweat droplets water,dash wind,speech bubble chat message,zzz sleep',
+  'dog puppy,cat kitten,mouse,hamster,rabbit bunny,fox,bear,panda,koala,tiger,lion,cow,pig,frog,monkey,see no evil monkey,hear no evil monkey,speak no evil monkey,monkey,chicken,penguin,bird,chick baby,duck,eagle,owl,bat,wolf,boar,horse,unicorn,bee honeybee,bug caterpillar,butterfly,snail,ladybug,ant,spider,cherry blossom flower,rose flower,hibiscus flower,sunflower flower,blossom flower,tulip flower,seedling plant,evergreen tree,tree,palm tree,cactus,four leaf clover luck,sun sunny,rainbow',
+  'green apple fruit,red apple fruit,pear fruit,orange tangerine fruit,lemon fruit,banana fruit,watermelon fruit,grapes fruit,strawberry fruit,melon fruit,cherries fruit,peach fruit,mango fruit,pineapple fruit,coconut,kiwi fruit,tomato,eggplant,avocado,broccoli,cucumber,hot pepper chili,corn,carrot,garlic,onion,potato,sweet potato,croissant,bread,baguette,pretzel,cheese,egg,cooking fried egg,pancakes,bacon,meat steak,chicken leg,meat bone,hot dog,burger hamburger,fries,pizza,sandwich,taco,burrito,flatbread,paella pan food,spaghetti pasta,noodles ramen,stew pot,curry rice,sushi,bento,dumpling,shrimp prawn,rice ball,rice,rice cracker,fish cake,oden,dango,shaved ice,ice cream,soft ice cream,pie,cupcake,cake,birthday cake,custard pudding,lollipop candy,candy sweet,chocolate,popcorn,doughnut donut,cookie,coffee tea hot,tea,cup drink soda,beer,beers cheers,champagne cheers toast,wine,cocktail,tropical drink,juice box',
+  'football soccer,basketball,american football,baseball,softball,tennis,volleyball,rugby,frisbee,pool 8 ball billiards,ping pong table tennis,badminton,hockey,goal net,golf,bow arrow,fishing,diving,boxing,martial arts,running shirt,skateboard,sled,ice skate,curling,ski,target bullseye dart,video game,joystick,dice,puzzle,theater,art paint palette,music score,microphone sing,headphones music,saxophone,guitar,piano keyboard,drum,trumpet,violin',
+  'car,taxi,suv car,bus,trolleybus,racing car,police car,ambulance,fire engine,minibus van,truck delivery,lorry truck,tractor,scooter,motorcycle bike,bicycle bike,kick scooter,fuel gas,siren police light,traffic light,traffic light,stop sign,construction,anchor,sailboat,speedboat,ship,airplane plane flight,departure plane,arrival plane,seat,helicopter,rocket,ufo flying saucer,house home,house garden home,office building,hospital,bank,hotel,store shop,school,department store mall,factory,castle japanese,castle,wedding,tower tokyo,statue of liberty,church,mosque',
+  'phone mobile,laptop computer,keyboard,desktop computer,printer,disk,floppy save,cd,dvd,clapper movie film,camera photo,video camera,movie camera,phone receiver call,telephone call,tv television,radio,alarm clock,hourglass time,satellite antenna,battery,plug electric,bulb idea light,flashlight torch,money bag,dollar money cash,card credit,gem diamond,package box,mailbox,postbox,pencil,memo note write,briefcase work,folder,open folder,calendar date,chart bar,clipboard,pin pushpin,location pin,paperclip,scissors cut,trash bin delete,lock locked,key,hammer,wrench tool,nut bolt,gear settings',
+  'white flag,black flag,chequered flag finish,red flag,check done yes tick,cross no wrong,question,exclamation,warning,prohibited no,circle,red circle,orange circle,yellow circle,green circle,blue circle,purple circle,black circle,white circle,orange diamond,blue diamond,sparkles,star,glowing star,dizzy,fire hot lit,boom,party popper celebrate congratulations,confetti',
+].map((list) => list.split(','))
 
 // A photo opens on top of the page, like WhatsApp: arrows or swipe keys go through the photos of that chat or list.
 document.addEventListener('click', (e) => {
   const link = e.target.closest('a.lb')
   if (!link || e.metaKey || e.ctrlKey || e.shiftKey) return
   e.preventDefault()
-  const group = link.closest('#msgs, .media-grid') || document
+  const group = link.closest('#msgs, .media-grid, .cp-media') || document
   const links = [...group.querySelectorAll('a.lb')]
   let at = Math.max(0, links.indexOf(link))
   const box = document.createElement('div')
@@ -1231,13 +1314,43 @@ document.addEventListener('click', (e) => {
   box.setAttribute('role', 'dialog')
   box.setAttribute('aria-modal', 'true')
   box.innerHTML = `<div class="viewer-bar"><span class="small" id="v-count"></span>
+      <button type="button" class="icon-btn" id="v-zout" aria-label="${th('viewer_zoom_out')}" title="${th('viewer_zoom_out')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="m15.5 15.5 5 5M7.5 10.5h6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+      <button type="button" class="icon-btn" id="v-zin" aria-label="${th('viewer_zoom_in')}" title="${th('viewer_zoom_in')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="m15.5 15.5 5 5M7.5 10.5h6M10.5 7.5v6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
       <a class="icon-btn" id="v-save" download aria-label="${th('viewer_save')}" title="${th('viewer_save')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 4v10m0 0-4-4m4 4 4-4M5 19h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></a>
       <button type="button" class="icon-btn" id="v-close" aria-label="${th('btn_close')}" title="${th('btn_close')}">✕</button></div>
     <button type="button" class="viewer-nav prev" id="v-prev" aria-label="${th('viewer_prev')}">‹</button>
     <img class="viewer-img" id="v-img" alt="">
     <button type="button" class="viewer-nav next" id="v-next" aria-label="${th('viewer_next')}">›</button>`
   document.body.appendChild(box)
+  const img = $('#v-img', box)
+  let z = 1, x = 0, y = 0
+  const paint = () => {
+    img.style.transform = z === 1 ? '' : `translate(${x}px, ${y}px) scale(${z})`
+    img.classList.toggle('zoomed', z > 1)
+    $('#v-zout', box).disabled = z === 1
+    $('#v-zin', box).disabled = z === 5
+  }
+  // keeps the point under (px, py) in place while the zoom changes
+  const zoomTo = (nz, px, py) => {
+    nz = Math.min(5, Math.max(1, nz))
+    if (nz === 1) { z = 1; x = 0; y = 0; return paint() }
+    const left = img.offsetLeft, top = img.offsetTop // the viewer covers the screen from 0,0
+    if (px === undefined) { px = left + img.offsetWidth / 2; py = top + img.offsetHeight / 2 }
+    const ux = (px - left - x) / z, uy = (py - top - y) / z
+    x = px - left - nz * ux
+    y = py - top - nz * uy
+    z = nz
+    paint()
+  }
+  box.addEventListener('wheel', (ev) => { ev.preventDefault(); zoomTo(z * (ev.deltaY < 0 ? 1.15 : 1 / 1.15), ev.clientX, ev.clientY) }, { passive: false })
+  $('#v-zin', box).addEventListener('click', () => zoomTo(z + 0.5))
+  $('#v-zout', box).addEventListener('click', () => zoomTo(z - 0.5))
+  let drag = null
+  img.addEventListener('pointerdown', (ev) => { if (z === 1) return; ev.preventDefault(); drag = { sx: ev.clientX - x, sy: ev.clientY - y }; img.setPointerCapture(ev.pointerId) })
+  img.addEventListener('pointermove', (ev) => { if (!drag) return; x = ev.clientX - drag.sx; y = ev.clientY - drag.sy; paint() })
+  img.addEventListener('pointerup', () => { drag = null })
   const show = () => {
+    z = 1; x = 0; y = 0; paint()
     const src = links[at].getAttribute('href')
     $('#v-img', box).src = src
     $('#v-save', box).href = src
@@ -1252,6 +1365,8 @@ document.addEventListener('click', (e) => {
     if (k.key === 'Escape') { k.stopPropagation(); close() }
     else if (k.key === 'ArrowLeft') step(-1)
     else if (k.key === 'ArrowRight') step(1)
+    else if (k.key === '+' || k.key === '=') zoomTo(z + 0.5)
+    else if (k.key === '-') zoomTo(z - 0.5)
   }
   document.addEventListener('keydown', onKey, true)
   $('#v-close', box).addEventListener('click', close)
@@ -1361,6 +1476,26 @@ document.addEventListener('click', async (e) => {
 })
 
 // Photo / video / document inside a chat bubble (saved file, or a local file still sending).
+// Photos and videos in a chat have no size until they load, so the chat grew and jumped as each one came in.
+// Their real size is remembered once (kept in this browser), and from then on the bubble is drawn at its final size.
+const mediaSizes = (() => { try { return new Map(JSON.parse(localStorage.getItem('media-sizes') || '[]')) } catch { return new Map() } })()
+let mediaSizesSave = null
+function rememberMediaSize(el, w, h) {
+  const src = el.getAttribute('src')
+  if (!src || !w || !h || mediaSizes.has(src)) return
+  mediaSizes.set(src, [w, h])
+  clearTimeout(mediaSizesSave)
+  mediaSizesSave = setTimeout(() => { try { localStorage.setItem('media-sizes', JSON.stringify([...mediaSizes].slice(-3000))) } catch {} }, 1000)
+}
+function mediaBox(src, maxW, maxH) {
+  const s = mediaSizes.get(src)
+  if (!s) return ''
+  const k = Math.min(1, maxW / s[0], maxH / s[1])
+  return ` style="width:${Math.round(s[0] * k)}px;aspect-ratio:${s[0]}/${s[1]}"`
+}
+document.addEventListener('load', (e) => { if (e.target.matches?.('img.bubble-media')) rememberMediaSize(e.target, e.target.naturalWidth, e.target.naturalHeight) }, true)
+document.addEventListener('loadedmetadata', (e) => { if (e.target.matches?.('video.bubble-media')) rememberMediaSize(e.target, e.target.videoWidth, e.target.videoHeight) }, true)
+
 function mediaHtml(name, type, localFile, size) {
   if (localFile) {
     const url = URL.createObjectURL(localFile)
@@ -1371,9 +1506,9 @@ function mediaHtml(name, type, localFile, size) {
   }
   if (!name) return ''
   const src = `/api/media/${encodeURIComponent(name)}`
-  if (type === 'sticker') return `<img class="bubble-media sticker" src="${src}" alt="${th('media_photo_alt')}">`
-  if (type === 'image') return `<a class="lb" href="${src}"><img class="bubble-media" src="${src}" alt="${th('media_photo_alt')}"></a>`
-  if (type === 'video') return `<video class="bubble-media" src="${src}" controls preload="metadata"></video>`
+  if (type === 'sticker') return `<img class="bubble-media sticker" src="${src}" alt="${th('media_photo_alt')}"${mediaBox(src, 150, 150)}>`
+  if (type === 'image') return `<a class="lb" href="${src}"><img class="bubble-media" src="${src}" alt="${th('media_photo_alt')}"${mediaBox(src, 280, 420)}></a>`
+  if (type === 'video') return `<video class="bubble-media" src="${src}" controls preload="metadata"${mediaBox(src, 280, 420)}></video>`
   if (type === 'voice' || type === 'audio') return `<audio class="bubble-audio" src="${src}" controls preload="metadata"></audio>`
   return docHtml(name, size)
 }
@@ -1392,23 +1527,43 @@ function ticksHtml(status) {
 }
 
 // Round picture: initials first, the profile picture on top when WhatsApp has one.
+const avatarsShown = new Set() // pictures that loaded once: a redraw shows them at once (the browser has them), no blink
 function avatarHtml(phone, name, size = 40) {
   const hue = [...String(phone)].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 0)
   const initial = (String(name || '').trim().match(/[\p{L}\p{N}]/u) || [''])[0].toUpperCase()
-  return `<span class="avatar" style="--h:${hue};width:${size}px;height:${size}px;font-size:${Math.round(size * 0.42)}px"><span>${esc(initial)}</span><img src="/api/avatar/${encodeURIComponent(phone)}" alt="" loading="lazy"></span>`
+  return `<span class="avatar" style="--h:${hue};width:${size}px;height:${size}px;font-size:${Math.round(size * 0.42)}px"><span>${esc(initial)}</span><img src="/api/avatar/${encodeURIComponent(phone)}" alt=""${avatarsShown.has(`/api/avatar/${encodeURIComponent(phone)}`) ? ' class="ok"' : ' loading="lazy"'}></span>`
+}
+// A chat / list menu fades out (CSS .closing), then goes.
+function dropPop(m) {
+  if (m.classList.contains('closing')) return
+  m.classList.add('closing')
+  setTimeout(() => m.remove(), 120)
+}
+// Only one pop-up at a time: opening a menu or panel closes the others (`keep` is the one being opened).
+function closePopups(keep) {
+  const fade = (el) => { if (el && el !== keep && !el.hidden) { el.classList.remove('open'); setTimeout(() => { el.hidden = true }, 120) } }
+  $$('.msg-menu:not(.pop-menu)').forEach(fade)
+  $$('.pop-menu').forEach((m) => { if (m !== keep) dropPop(m) })
+  fade($('#emoji-panel'))
+  fade($('#attach-menu'))
 }
 document.addEventListener('click', (e) => {
-  if (e.target.closest('.msg-menu')) return
-  $$('.msg-menu').forEach((m) => { m.hidden = true })
-  $$('.pop-menu').forEach((m) => m.remove())
+  if (e.target.closest('.msg-react, .msg-menu-items, [data-menu]')) return
+  $$('.msg-menu').forEach((m) => { m.classList.remove('open'); setTimeout(() => { m.hidden = true }, 120) })
+  $$('.pop-menu').forEach(dropPop)
 })
 // Coming back to the dashboard reads the open chat (it was not read while you were elsewhere).
 const readOpenChat = () => {
-  if (document.visibilityState === 'visible' && document.hasFocus() && location.hash.startsWith('#/inbox/') && !document.querySelector('.msgs.selecting')) renderInbox(inboxPhone || undefined)
+  if (document.visibilityState === 'visible' && document.hasFocus() && location.hash.startsWith('#/inbox/') && inboxPhone && !document.querySelector('.msgs.selecting')) {
+    // Only mark the open chat as seen; don't rebuild the whole inbox (that causes avatar blink)
+    api('GET', `/api/inbox/${encodeURIComponent(inboxPhone)}?seen=1`).catch(() => {})
+  }
 }
 document.addEventListener('visibilitychange', readOpenChat)
 window.addEventListener('focus', readOpenChat)
-document.addEventListener('error', (e) => { if (e.target.matches?.('.avatar img')) e.target.remove() }, true) // no picture: keep the initials
+document.addEventListener('error', (e) => { if (e.target.matches?.('.avatar img')) { avatarsShown.delete(e.target.getAttribute('src')); e.target.remove() } }, true) // no picture: keep the initials
+document.addEventListener('load', (e) => { if (e.target.matches?.('.avatar img')) { avatarsShown.add(e.target.getAttribute('src')); e.target.classList.add('ok') } }, true)
+new MutationObserver((muts) => { for (const m of muts) for (const n of m.addedNodes) if (n.querySelectorAll) for (const img of n.querySelectorAll('.avatar img')) { if (img.complete) { if (img.naturalWidth) img.classList.add('ok'); else img.remove() } } }).observe(document.body, { childList: true, subtree: true })
 
 
 // One chat bubble: text, file, the message it answers, ticks, reaction badge. A call is a centered line.
@@ -1421,7 +1576,7 @@ function bubbleHtml(m) {
     : `${m.quote_text ? `<div class="quote">${esc(m.quote_text)}</div>` : ''}${mediaHtml(m.media, m.media_type, undefined, m.media_size)}${m.text ? `<div class="text">${waFormat(m.text)}</div>` : ''}`
   return `<div class="bubble ${out ? 'out' : ''}${reaction ? ' has-reaction' : ''}" data-id="${m.id ?? ''}">
     ${m.id ? `<button type="button" class="bubble-menu-btn" data-menu="${m.id}" aria-label="${esc(t('menu_open'))}"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="m7 10 5 5 5-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>` : ''}${body}
-    <div class="meta">${m.starred ? '<span class="star" aria-hidden="true">★</span> ' : ''}${m.edited && !m.deleted ? `${esc(t('th_edited'))} · ` : ''}${esc(clock(m.at))}${out && !m.deleted ? ticksHtml(m.status) : ''}</div>
+    <div class="meta">${m.via ? `${esc(t('th_via', { number: m.via }))} · ` : ''}${m.starred ? '<span class="star" aria-hidden="true">★</span> ' : ''}${m.edited && !m.deleted ? `${esc(t('th_edited'))} · ` : ''}${esc(clock(m.at))}${out && !m.deleted ? ticksHtml(m.status) : ''}</div>
     ${reaction ? `<span class="reaction-badge">${esc(m.reaction_them || '')}${esc(m.reaction_me || '')}</span>` : ''}</div>`
 }
 
@@ -1429,9 +1584,17 @@ function bubbleHtml(m) {
 let inboxPhone = '' // the chat that is open in the Inbox ('' = none)
 
 // A small menu next to a button. entries: [key, textKey, danger?].
+// The open chat / list menu of this button, if any: clicking the button again closes it instead of reopening.
+function popToggle(anchor) {
+  const open = $$('.pop-menu:not(.closing)').find((m) => m._anchor === anchor)
+  closePopups()
+  return Boolean(open)
+}
+
 function popMenu(anchor, entries, onPick) {
-  $$('.pop-menu').forEach((m) => m.remove())
+  if (popToggle(anchor)) return
   const menu = document.createElement('div')
+  menu._anchor = anchor
   menu.className = 'msg-menu pop-menu'
   menu.innerHTML = entries.map(([key, textKey, danger]) => `<button type="button" class="msg-item${danger ? ' danger' : ''}" data-pick="${key}">${esc(t(textKey))}</button>`).join('')
   document.body.append(menu)
@@ -1440,7 +1603,7 @@ function popMenu(anchor, entries, onPick) {
   menu.style.left = `${Math.max(8, Math.min(window.innerWidth - w - 8, r.right - w))}px`
   const below = r.bottom + h + 8 <= window.innerHeight
   menu.style.top = `${Math.max(8, Math.min(window.innerHeight - h - 8, below ? r.bottom + 4 : r.top - h - 4))}px`
-  $$('[data-pick]', menu).forEach((b) => b.addEventListener('click', () => { menu.remove(); onPick(b.dataset.pick) }))
+  $$('[data-pick]', menu).forEach((b) => b.addEventListener('click', () => { dropPop(menu); onPick(b.dataset.pick) }))
 }
 
 function chatEntries(c, inThread) {
@@ -1466,9 +1629,9 @@ const CHAT_CONFIRM = {
 
 async function runChatAction(phone, action, ctx = {}) {
   const refresh = () => renderInbox(inboxPhone || undefined)
-  if (action === 'info') return infoModal(phone)
+  if (action === 'info') return ctx.openInfo?.()
   if (action === 'search') return ctx.openSearch?.()
-  if (action === 'starred') return starredModal(ctx.th)
+  if (action === 'starred') return Promise.resolve(ctx.loadAll?.()).then(() => starredModal(ctx.th)) // whole chat first: older starred too
   if (action === 'lists') return labelsModal(phone, (ctx.labels || []).map((l) => l.id))
   if (CHAT_CONFIRM[action]) {
     const [title, text, button] = CHAT_CONFIRM[action]
@@ -1479,8 +1642,43 @@ async function runChatAction(phone, action, ctx = {}) {
   else refresh()
 }
 
+// "New group": a WhatsApp group from one number, with people who already chat with it. Groups are not shown in the Inbox.
+function groupModal(numbers, picked) {
+  modal(`<h2>${th('grp_title')}</h2><div class="stack">
+    <label class="f">${th('grp_number')}<select id="g-acc">${numbers.map((n) => `<option value="${esc(n.id)}"${n.id === picked ? ' selected' : ''}>${esc(numberText(n))}</option>`).join('')}</select></label>
+    <label class="f">${th('grp_name')}<input type="text" id="g-name" maxlength="100" autocomplete="off"></label>
+    <input type="text" id="g-q" placeholder="${th('fw_search')}" autocomplete="off">
+    <div class="fw-list" id="g-list"></div>
+    <p class="small muted">${th('grp_hint')}</p></div>
+    <div class="actions"><button class="btn" data-close>${th('btn_cancel')}</button><button class="btn primary" id="g-go">${th('grp_create')}</button></div>`,
+  (el, close) => {
+    const load = async () => {
+      const list = $('#g-list', el)
+      list.innerHTML = '<div class="spinner" style="margin:12px auto"></div>'
+      const { items } = await api('GET', `/api/inbox?account=${encodeURIComponent($('#g-acc', el).value)}`).catch(() => ({ items: [] }))
+      list.innerHTML = items.length ? items.map((i) => `<label class="fw-row" data-key="${esc(`${i.name || ''} ${i.phone}`.toLowerCase())}"><input type="checkbox" value="${esc(i.phone)}">${avatarHtml(i.phone, i.name || i.phone, 34)}<span class="grow">${esc(i.name || i.phone)}<span class="small muted"> ${esc(i.phone)}</span></span></label>`).join('')
+        : `<p class="muted">${th('grp_no_chats')}</p>`
+    }
+    $('#g-acc', el).addEventListener('change', load)
+    $('#g-q', el).addEventListener('input', (e) => {
+      const q = e.target.value.trim().toLowerCase()
+      $$('.fw-row', el).forEach((row) => { row.hidden = Boolean(q) && !row.dataset.key.includes(q) })
+    })
+    $('#g-go', el).addEventListener('click', async (e) => {
+      const body = { account: $('#g-acc', el).value, subject: $('#g-name', el).value, phones: $$('#g-list input:checked', el).map((c) => c.value) }
+      const res = await act(e.target, () => api('POST', '/api/groups', body))
+      if (!res) return
+      close()
+      toast(res.added < res.asked ? t('grp_partly', { name: res.subject, n: res.added, m: res.asked }) : t('grp_done', { name: res.subject, n: res.added }), res.added < res.asked)
+    })
+    load()
+    $('#g-name', el).focus()
+  })
+}
+
 // "+" next to Chats: search your chats, or type a full number to start a new chat from the number you pick.
 async function newChatModal(items) {
+  if (!items) items = (await api('GET', '/api/inbox').catch(() => ({ items: [] }))).items // every chat, for its search
   let numbers = []
   try { numbers = (await api('GET', '/api/chat-numbers')).numbers } catch { /* the form then says no number is online */ }
   let last = ''
@@ -1572,7 +1770,7 @@ async function labelsModal(phone, current) {
   const chats = phone ? [] : (await api('GET', '/api/inbox')).items
   modal(`<h2>${th(phone ? 'lists_title' : 'flt_new_list')}</h2>
     ${phone ? `<div class="lists">${labels.length ? labels.map((l) => `<label class="list-row"><input type="checkbox" value="${l.id}" ${current.includes(l.id) ? 'checked' : ''}><span class="dot-color" style="background:${esc(l.color)}"></span><span class="grow">${esc(l.name)}</span>
-      <button type="button" class="btn ghost small" data-del-list="${l.id}" data-name="${esc(l.name)}" title="${th('lists_delete')}" aria-label="${th('lists_delete')}">✕</button></label>`).join('') : `<p class="muted">${th('lists_none')}</p>`}</div>` : ''}
+      <button type="button" class="btn ghost small" data-del-list="${l.id}" data-name="${esc(l.name)}" title="${th('lists_delete')}" aria-label="${th('lists_delete')}">✕</button></label>`).join('') : ''}</div>` : ''}
     ${phone ? '' : `<div class="small muted" style="margin-top:10px">${th('lists_add_chats')}</div><div class="fw-list" id="list-chats">${chats.map((i) => `<label class="fw-row"><input type="checkbox" value="${esc(i.phone)}">${avatarHtml(i.phone, i.name || i.phone, 34)}<span class="grow">${i.name ? `${esc(i.name)}<span class="small muted"> ${esc(i.phone)}</span>` : esc(i.phone)}</span></label>`).join('')}</div>`}
     ${phone ? `<div class="row" style="gap:8px;margin-top:10px"><input type="text" id="new-list-name" placeholder="${th('lists_new')}" maxlength="30"><button type="button" class="btn small" id="add-list">${th('lists_add')}</button></div>
     <div class="actions"><button class="btn" data-close>${th('btn_cancel')}</button><button class="btn primary" id="lists-save">${th('btn_save')}</button></div>`
@@ -1611,20 +1809,83 @@ async function labelsModal(phone, current) {
   })
 }
 
-async function infoModal(phone) {
-  const c = await api('GET', `/api/contact/${encodeURIComponent(phone)}`)
-  modal(`<div class="info-card">${avatarHtml(c.phone, c.name || c.phone, 84)}
-    <h2>${esc(c.name || c.phone)}</h2><div class="muted">${esc(c.phone)}</div>
-    ${c.push_name && c.push_name !== c.name ? `<div class="small muted">~ ${esc(c.push_name)}</div>` : ''}
-    <div class="small muted" style="margin-top:8px">${th('info_about')}</div>
-    <p class="info-about">${c.about ? esc(c.about) : `<span class="muted">${th('info_about_none')}</span>`}</p></div>
-    <div class="info-rows small">
-      <div>${th('info_via', { account: esc(c.account || '—') })}</div>
-      ${c.campaign ? `<div>${th('info_campaign', { name: esc(c.campaign) })}</div>` : ''}
-      <div>${th('info_files', { n: c.media })}</div><div>${th('info_starred', { n: c.starred })}</div>
-      ${c.labels.length ? `<div>${th('info_lists')}: ${c.labels.map((l) => `<span class="list-tag" style="--c:${esc(l.color)}">${esc(l.name)}</span>`).join(' ')}</div>` : ''}
-      ${Object.keys(c.fields).length ? `<div class="info-fields"><b>${th('info_fields')}</b>${Object.entries(c.fields).map(([k, v]) => `<div><span class="muted">${esc(k)}:</span> ${esc(v)}</div>`).join('')}</div>` : ''}
-    </div><div class="actions"><button class="btn" data-close>${th('btn_close')}</button></div>`)
+// Contact info: a panel on the right of the chat, like WhatsApp Web. It stays open while the chat redraws.
+let infoFor = ''    // the chat whose info panel is open ('' = closed)
+let infoData = null // its last contact details, so a redraw shows them at once
+const CP_ICONS = {
+  close: '<path d="m6 6 12 12M18 6 6 18"/>',
+  search: '<circle cx="10.5" cy="10.5" r="6"/><path d="m15 15 5 5"/>',
+  media: '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="m4 18 5-5 4 4 3-3 4 4"/>',
+  starred: '<path d="m12 4 2.4 5 5.4.6-4 3.7 1.1 5.4L12 16l-4.9 2.7 1.1-5.4-4-3.7 5.4-.6z"/>',
+  mute: '<path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15zM10 20.5h4"/>',
+  favourite: '<path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/>',
+  lists: '<path d="M7 4h10v16l-5-3.5L7 20z"/>',
+  clear: '<circle cx="12" cy="12" r="8"/><path d="M8.5 12h7"/>',
+  block: '<circle cx="12" cy="12" r="8"/><path d="m6.5 6.5 11 11"/>',
+  delete: '<path d="M5 7h14M10 7V4.5h4V7M7 7l1 13h8l1-13M10.5 10.5v6M13.5 10.5v6"/>',
+}
+const cpIcon = (k) => `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${CP_ICONS[k]}</svg>`
+
+function closeInfo() {
+  infoFor = ''
+  $('.inbox')?.classList.remove('info-open')
+  setTimeout(() => { if (!infoFor) $('.contact-panel')?.remove() }, 200)
+}
+
+function infoPanel(phone, chat, ctx, animate) {
+  const inbox = $('.inbox')
+  if (!inbox) return
+  infoFor = phone
+  let panel = $('.contact-panel', inbox)
+  if (!panel) {
+    panel = document.createElement('aside')
+    panel.className = 'contact-panel'
+    panel.setAttribute('aria-label', t('chat_info'))
+    panel.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-cp]')
+      if (!b) return
+      const what = b.dataset.cp
+      if (what === 'close') closeInfo()
+      else panel._run?.(what)
+    })
+    inbox.append(panel)
+  }
+  panel._run = (what) => {
+    if (what === 'mute') runChatAction(phone, chat.muted ? 'unmute' : 'mute', ctx)
+    else if (what === 'favourite') runChatAction(phone, chat.favourite ? 'unfavourite' : 'favourite', ctx)
+    else if (what === 'block') runChatAction(phone, chat.blocked ? 'unblock' : 'block', ctx)
+    else runChatAction(phone, what, ctx)
+  }
+  const row = (key, label, right = '', danger = false) =>
+    `<button type="button" class="cp-row${danger ? ' danger' : ''}" data-cp="${key}">${cpIcon(key)}<span class="grow">${label}</span>${right}</button>`
+  const photos = (chat.messages || []).filter((m) => m.media && m.media_type === 'image' && !m.deleted).slice(-3).reverse() // newest first
+  const draw = (c) => {
+    panel.innerHTML = `<div class="cp-head"><button type="button" class="icon-btn" data-cp="close" aria-label="${th('btn_close')}" title="${th('btn_close')}">${cpIcon('close')}</button><span>${th('chat_info')}</span></div>
+      <div class="cp-body">
+        <section class="cp-top">${avatarHtml(phone, chat.name || phone, 120)}
+          <h2>${esc(chat.name || phone)}</h2>${chat.name ? `<div class="cp-phone">${esc(phone)}</div>` : ''}
+          ${c?.push_name && c.push_name !== chat.name ? `<div class="small muted">~ ${esc(c.push_name)}</div>` : ''}
+          <div class="cp-quick"><button type="button" data-cp="search"><span>${cpIcon('search')}</span>${th('info_search')}</button></div></section>
+        ${c?.about?.trim() ? `<section class="cp-sec"><div class="cp-label">${th('info_about')}</div><div class="cp-about">${esc(c.about)}</div></section>` : ''}
+        <section class="cp-sec"><div class="cp-row static">${cpIcon('media')}<span class="grow">${th('info_media')}</span><span class="muted">${c ? c.media : ''}</span></div>
+          ${photos.length ? `<div class="cp-media">${photos.map((m) => `<a class="lb" href="/api/media/${encodeURIComponent(m.media)}"><img src="/api/media/${encodeURIComponent(m.media)}" alt="${th('media_photo_alt')}" loading="lazy"></a>`).join('')}</div>` : ''}</section>
+        <section class="cp-sec">${row('starred', th('chat_starred'), `<span class="muted">${c ? c.starred : ''}</span>`)}
+          ${row('mute', th('chat_mute'), `<span class="cp-switch${chat.muted ? ' on' : ''}" aria-hidden="true"></span>`)}</section>
+        ${c ? `<section class="cp-sec cp-crm small"><div>${th('info_via', { account: esc(c.account || '—') })}</div>
+          ${c.campaign ? `<div>${th('info_campaign', { name: esc(c.campaign) })}</div>` : ''}
+          ${c.labels.length ? `<div>${th('info_lists')}: ${c.labels.map((l) => `<span class="list-tag" style="--c:${esc(l.color)}">${esc(l.name)}</span>`).join(' ')}</div>` : ''}
+          ${Object.keys(c.fields).length ? `<div class="info-fields"><b>${th('info_fields')}</b>${Object.entries(c.fields).map(([k, v]) => `<div><span class="muted">${esc(k)}:</span> ${esc(v)}</div>`).join('')}</div>` : ''}</section>` : ''}
+        <section class="cp-sec">${row('favourite', th(chat.favourite ? 'chat_unfavourite' : 'chat_favourite'))}${row('lists', th('chat_lists'))}
+          ${row('clear', th('chat_clear'), '', true)}${row('block', th(chat.blocked ? 'chat_unblock' : 'chat_block'), '', !chat.blocked)}${row('delete', th('chat_delete'), '', true)}</section>
+      </div>`
+  }
+  draw(infoData?.phone === phone ? infoData : null)
+  api('GET', `/api/contact/${encodeURIComponent(phone)}`).then((c) => {
+    infoData = c
+    if (infoFor === phone && panel.isConnected) draw(c)
+  }).catch(() => {})
+  if (animate) void panel.offsetWidth // start from the closed position so it slides in
+  inbox.classList.add('info-open')
 }
 
 function starredModal(thread) {
@@ -1642,11 +1903,24 @@ function starredModal(thread) {
 }
 
 let presenceTimer = null
-async function renderThread(phone) {
+// Older messages, like WhatsApp Web: scrolling to the top asks the phone once; a spinner shows while it may answer.
+// The answer arrives later and the chat redraws; no answer within OLDER_WAIT and the spinner goes away.
+const OLDER_WAIT = 20000
+const olderTried = new Map() // `${phone}|${oldest}` -> when it was asked (each start point is asked once per page load)
+const olderLoading = (phone, oldest) => Date.now() - (olderTried.get(`${phone}|${oldest}`) || 0) < OLDER_WAIT
+
+// A chat opens with its newest messages; scrolling up adds older pages. A redraw keeps as many as are shown.
+const THREAD_PAGE = 100
+let threadShown = { phone: '', n: THREAD_PAGE }
+function fetchThread(phone) {
   const seen = document.visibilityState === 'visible' && document.hasFocus() ? 1 : 0 // like WhatsApp Web: read only while you look at it
-  const th = await api('GET', `/api/inbox/${encodeURIComponent(phone)}?seen=${seen}`)
+  if (threadShown.phone !== phone) threadShown = { phone, n: THREAD_PAGE }
+  return api('GET', `/api/inbox/${encodeURIComponent(phone)}?seen=${seen}&limit=${threadShown.n}`)
+}
+async function renderThread(phone, ready) {
+  const th = ready || await fetchThread(phone)
   const box = $('#thread')
-  const defaultLine = tx('pres_default', { phone: esc(th.phone), account: esc(th.account || '—') })
+  const defaultLine = tx('pres_default') // no online / last seen known: like WhatsApp Web (the number is in contact info, the sending number under the text box)
   const canReply = !th.opted_out && !th.blocked && th.conn_state === 'connected'
   box.innerHTML = `
     <div class="thread-head"><a class="btn ghost small back" href="#/inbox">←</a><button type="button" class="head-info" id="head-info" aria-label="${tx('chat_info')}" title="${tx('chat_info')}">${avatarHtml(th.phone, th.name || th.phone, 40)}</button>
@@ -1655,26 +1929,30 @@ async function renderThread(phone) {
       <button type="button" class="list-btn" id="add-list-btn" aria-haspopup="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h14v17l-7-4-7 4z"/></svg><span>${tx('add_to_list')}</span><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="m7 10 5 5 5-5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
       <button type="button" class="icon-btn" id="chat-search-btn" aria-label="${tx('search_chat')}" title="${tx('search_chat')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6" fill="none" stroke="currentColor" stroke-width="2"/><path d="m15 15 5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
       <button type="button" class="icon-btn" id="chat-menu-btn" aria-label="${tx('chat_menu')}" title="${tx('chat_menu')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="12" cy="5" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="19" r="1.8" fill="currentColor"/></svg></button></div>
-    <div class="chat-search" id="chat-search" hidden><input type="text" id="cs-input" placeholder="${tx('search_placeholder')}" autocomplete="off"><span class="small muted" id="cs-count"></span>
-      <button type="button" class="icon-btn" id="cs-prev" aria-label="${tx('search_prev')}">↑</button><button type="button" class="icon-btn" id="cs-next" aria-label="${tx('search_next')}">↓</button>
-      <button type="button" class="icon-btn" id="cs-close" aria-label="${tx('search_close')}">✕</button></div>
-    <div class="msgs" id="msgs">${bubblesHtml(th.messages)}</div>
+    <div class="chat-search" id="chat-search" hidden><label class="cs-field"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6"/><path d="m15 15 5 5"/></svg><input type="text" id="cs-input" placeholder="${tx('search_placeholder')}" autocomplete="off"><span id="cs-count"></span></label>
+      <button type="button" class="icon-btn" id="cs-prev" aria-label="${tx('search_prev')}" title="${tx('search_prev')}"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg></button><button type="button" class="icon-btn" id="cs-next" aria-label="${tx('search_next')}" title="${tx('search_next')}"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+      <button type="button" class="icon-btn" id="cs-close" aria-label="${tx('search_close')}" title="${tx('search_close')}"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+    <div class="msgs" id="msgs">${th.messages.length ? `<div class="older-row" id="older-row" data-key="${esc(`${phone}|${th.messages[0].at}`)}"${olderLoading(phone, th.messages[0].at) ? '' : ' hidden'}><span class="older-spin" role="status" aria-label="${tx('older_wait')}"></span></div>` : ''}${bubblesHtml(th.messages)}</div>
     <div class="compose">${th.opted_out ? `<p class="small" style="color:var(--danger);margin:0">${tx('th_opted_out')}</p>`
       : th.blocked ? `<p class="small row" style="color:var(--warn);margin:0">${tx('th_blocked')} <button type="button" class="btn small" id="unblock-btn">${tx('th_unblock')}</button></p>`
       : th.conn_state !== 'connected' ? `<p class="small" style="color:var(--warn);margin:0">${tx('th_not_connected', { account: esc(th.account || t('th_the_account')) })}</p>` : ''}
       <div class="qr-pop" id="qr-pop" hidden></div>
       <div class="reply-bar" id="reply-bar" hidden></div>
       <div class="attach-preview" id="attach-preview" hidden></div>
-      <div class="emoji-panel" id="emoji-panel" hidden>${EMOJI.map((e) => `<button type="button" data-emoji="${e}">${e}</button>`).join('')}</div>
-      <div class="attach-menu" id="attach-menu" hidden>
-        <button type="button" data-pick="image/*,video/*">${tx('th_photos')}</button>
-        <button type="button" data-pick="*/*">${tx('th_document')}</button>
-        <button type="button" data-pick="image/webp" data-sticker="1">${tx('att_sticker')}</button>
-        <button type="button" data-extra="place">${tx('att_location')}</button>
-        <button type="button" data-extra="contact">${tx('att_contact')}</button>
-        <button type="button" data-extra="poll">${tx('att_poll')}</button></div>
+      <div class="emoji-panel" id="emoji-panel" hidden>
+        <div class="ep-tabs">${EMOJI_CATS.map(([icon], i) => `<button type="button" class="ep-tab${i === 0 ? ' on' : ''}" data-cat="${i}">${icon}</button>`).join('')}</div>
+        <div class="ep-search"><input type="text" id="ep-q" placeholder="Search emoji" autocomplete="off"></div>
+        <div class="ep-grid" id="ep-grid">${EMOJI_CATS.map(([, name, emojis], i) => `<div class="ep-cat" data-ci="${i}"><div class="ep-cat-name">${name}</div><div class="ep-emojis">${emojis.map((e, k) => `<button type="button" data-emoji="${e}" data-words="${esc(`${EMOJI_NAMES[i][k]} ${name}`.toLowerCase())}" title="${esc(EMOJI_NAMES[i][k])}">${e}</button>`).join('')}</div></div>`).join('')}</div>
+      </div>
       <input type="file" id="attach-file" hidden>
       <div class="composer">
+        <div class="attach-menu" id="attach-menu" hidden>
+          <button type="button" data-pick="image/*,video/*">${tx('th_photos')}</button>
+          <button type="button" data-pick="*/*">${tx('th_document')}</button>
+          <button type="button" data-pick="image/webp" data-sticker="1">${tx('att_sticker')}</button>
+          <button type="button" data-extra="place">${tx('att_location')}</button>
+          <button type="button" data-extra="contact">${tx('att_contact')}</button>
+          <button type="button" data-extra="poll">${tx('att_poll')}</button></div>
         <button type="button" class="icon-btn" id="attach-btn" aria-label="${tx('th_attach')}" title="${tx('th_attach')}" ${canReply ? '' : 'disabled'}>
           <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path fill="currentColor" d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6z"/></svg></button>
         <button type="button" class="icon-btn" id="emoji-btn" aria-label="${tx('th_emoji')}" title="${tx('th_emoji')}" ${canReply ? '' : 'disabled'}>
@@ -1688,8 +1966,8 @@ async function renderThread(phone) {
         <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M3.4 20.4 21 12 3.4 3.6 3.4 10l12.6 2-12.6 2z"/></svg></button></div>
       <span class="small muted">${tx('th_reply_from', { account: esc(th.account || '—') })}</span></div>`
   const msgs = $('#msgs')
-  // Pictures and videos get their height while they load and push the end down: stay at the end while that
-  // happens, unless you scrolled up yourself. Only your own scrolling changes chatAtEnd, not ours.
+  // Pictures, videos, voice notes and the emoji font get their size after the chat is drawn and push the end down:
+  // stay at the end while that happens, unless you scrolled up yourself. Only your own scrolling changes chatAtEnd.
   let pinnedTop = -1
   const toEnd = () => { msgs.scrollTop = msgs.scrollHeight; pinnedTop = msgs.scrollTop }
   chatAtEnd = true
@@ -1698,12 +1976,14 @@ async function renderThread(phone) {
     if (msgs.scrollTop !== pinnedTop) chatAtEnd = msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight < 40
   }, { passive: true })
   const keepEnd = new ResizeObserver(() => { if (chatAtEnd) toEnd() })
-  $$('img, video', msgs).forEach((el) => keepEnd.observe(el))
+  keepEnd.observe(msgs) // the chat area itself (info panel, a taller text box)
+  for (const el of msgs.children) keepEnd.observe(el) // every message, whatever makes it grow
   // typing / online / last seen under the name, checked every 3 seconds while this chat is open
   clearInterval(presenceTimer)
   const showPresence = async () => {
     const line = $('#presence-line')
     if (!line) return clearInterval(presenceTimer)
+    if (document.visibilityState !== 'visible') return // tab in the background: not "looking", so this number goes offline again
     const p = await api('GET', `/api/presence/${encodeURIComponent(phone)}`).catch(() => null)
     if (!p) return
     const green = p.state === 'typing' || p.state === 'recording'
@@ -1738,9 +2018,42 @@ async function renderThread(phone) {
   // and turns into a normal message (or "not sent") when the server answers.
   // + menu, emoji panel, chosen file
   const preview = $('#attach-preview')
-  const togglePanel = (id) => ['#emoji-panel', '#attach-menu'].forEach((p) => { const el = $(p); el.hidden = p === id ? !el.hidden : true })
-  $('#attach-btn').addEventListener('click', () => togglePanel('#attach-menu'))
-  $('#emoji-btn').addEventListener('click', () => togglePanel('#emoji-panel'))
+  const togglePanel = (id) => {
+    $$('.pop-menu').forEach(dropPop)
+    const mm = document.querySelector('.msg-menu:not(.pop-menu):not([hidden])')
+    if (mm) { mm.classList.remove('open'); setTimeout(() => { mm.hidden = true }, 120) }
+    ['#emoji-panel', '#attach-menu'].forEach((p) => {
+      const el = $(p)
+      if (p === id && el.hidden) {
+        el.hidden = false; void el.offsetWidth; el.classList.add('open')
+      } else if (!el.hidden) {
+        el.classList.remove('open')
+        setTimeout(() => { el.hidden = true }, 120)
+      }
+    })
+  }
+  $('#attach-btn').addEventListener('click', (e) => { e.stopPropagation(); togglePanel('#attach-menu') })
+  $('#emoji-btn').addEventListener('click', (e) => {
+    e.stopPropagation()
+    const ep = $('#emoji-panel')
+    const wasHidden = ep.hidden
+    togglePanel('#emoji-panel')
+    if (wasHidden) {
+      const compose = document.querySelector('.compose')
+      const cr = compose.getBoundingClientRect()
+      ep.style.bottom = `${window.innerHeight - cr.top + 4}px`
+      ep.style.left = `${cr.left}px`
+      ep.style.width = `${Math.min(396, cr.width)}px`
+    }
+  })
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('#attach-menu, #emoji-panel, #attach-btn, #emoji-btn')) {
+      ['#attach-menu', '#emoji-panel'].forEach((p) => {
+        const el = $(p)
+        if (el && !el.hidden) { el.classList.remove('open'); setTimeout(() => { el.hidden = true }, 120) }
+      })
+    }
+  })
   $$('#attach-menu [data-pick]').forEach((b) => b.addEventListener('click', () => {
     const picker = $('#attach-file')
     stickerMode = Boolean(b.dataset.sticker)
@@ -1770,6 +2083,20 @@ async function renderThread(phone) {
     input.selectionStart = input.selectionEnd = at + b.dataset.emoji.length
     grow()
   }))
+  $$('.ep-tab').forEach((tab) => tab.addEventListener('click', () => {
+    $$('.ep-tab').forEach((t) => t.classList.remove('on'))
+    tab.classList.add('on')
+    const cat = document.querySelector(`.ep-cat[data-ci="${tab.dataset.cat}"]`)
+    if (cat) cat.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }))
+  const epQ = $('#ep-q')
+  if (epQ) epQ.addEventListener('input', () => {
+    const q = epQ.value.trim().toLowerCase()
+    $$('.ep-cat').forEach((cat) => cat.style.display = '')
+    if (!q) { $$('.ep-emojis button, .ep-cat-name').forEach((b) => b.style.display = ''); return }
+    $$('.ep-cat-name').forEach((n) => n.style.display = 'none')
+    $$('.ep-emojis button').forEach((b) => { b.style.display = b.dataset.emoji.includes(q) || b.dataset.words.includes(q) ? '' : 'none' })
+  })
   // Voice message: tap the mic to record, tap send to send it, 🗑️ to throw it away.
   let chunks = []
   let recTimer = null
@@ -1877,6 +2204,70 @@ async function renderThread(phone) {
       })
   }
   $('#send').addEventListener('click', send)
+  // While you type here they see "typing…" (said again every 8 s, as WhatsApp drops it after ~10 s); 3 s without
+  // a key, or an empty box, and it stops.
+  let typingOn = false
+  let typingAt = 0
+  let typingStop = null
+  const setTyping = (on) => {
+    typingOn = on
+    typingAt = Date.now()
+    api('POST', `/api/inbox/${encodeURIComponent(phone)}/typing`, { on }).catch(() => {})
+  }
+  input.addEventListener('input', () => {
+    if (!canReply) return
+    clearTimeout(typingStop)
+    if (!input.value.trim()) { if (typingOn) setTyping(false); return }
+    if (!typingOn || Date.now() - typingAt > 8000) setTyping(true)
+    typingStop = setTimeout(() => { if (typingOn) setTyping(false) }, 3000)
+  })
+  // Older messages already saved here: added above, a page at a time, keeping your place (count: how many).
+  let loadingEarlier = null
+  const loadEarlier = (count = THREAD_PAGE) => {
+    if (!th.has_more || !th.messages.length) return Promise.resolve()
+    if (loadingEarlier) return loadingEarlier
+    loadingEarlier = api('GET', `/api/inbox/${encodeURIComponent(phone)}/before/${th.messages[0].id}?limit=${count}`).then((res) => {
+      if (!msgs.isConnected) return
+      const page = res.messages || []
+      th.has_more = Boolean(res.has_more) && page.length > 0
+      if (!page.length) return
+      // the list starts with the day line of its first message: not repeated when the page ends on that same day
+      const firstSep = $('.day-sep', msgs)
+      if (firstSep && new Date(page[page.length - 1].at).toDateString() === new Date(th.messages[0].at).toDateString()) firstSep.remove()
+      const height = msgs.scrollHeight
+      const row = $('#older-row', msgs)
+      if (row) row.insertAdjacentHTML('afterend', bubblesHtml(page)); else msgs.insertAdjacentHTML('afterbegin', bubblesHtml(page))
+      msgs.scrollTop += msgs.scrollHeight - height // what you were reading stays where it was
+      th.messages.unshift(...page)
+      page.forEach((m) => byId.set(String(m.id), m))
+      threadShown = { phone, n: th.messages.length }
+      if (row) row.dataset.key = `${phone}|${th.messages[0].at}`
+    }).catch(() => {}).finally(() => { loadingEarlier = null })
+    return loadingEarlier
+  }
+  const askOlder = () => {
+    if (th.has_more) { loadEarlier(); return } // what is saved here first; the phone only after that
+    if (!th.messages.length || !canReply) return
+    const key = `${phone}|${th.messages[0].at}`
+    if (olderTried.has(key)) return
+    const started = Date.now()
+    olderTried.set(key, started)
+    const row = $('#older-row')
+    if (row) row.hidden = false
+    // the chat may have redrawn meanwhile: hide whichever spinner belongs to this ask now
+    const stop = () => { olderTried.set(key, 0); const r = $('#older-row'); if (r?.dataset.key === key) r.hidden = true }
+    const check = () => {
+      if (Date.now() - started >= OLDER_WAIT) return stop()
+      api('GET', `/api/inbox/${encodeURIComponent(phone)}/older`)
+        .then((s) => { if (s.waiting) setTimeout(check, 1500); else stop() }) // the phone answered: any messages redraw the chat
+        .catch(stop)
+    }
+    api('POST', `/api/inbox/${encodeURIComponent(phone)}/older`, {})
+      .then((res) => { if (res.asked) setTimeout(check, 1500); else stop() })
+      .catch(stop)
+  }
+  msgs.addEventListener('scroll', () => { if (msgs.scrollTop < 40) askOlder() }, { passive: true })
+  requestAnimationFrame(() => { if (msgs.isConnected && msgs.scrollHeight <= msgs.clientHeight + 40) askOlder() }) // a short chat has nothing to scroll
 
   // ---- extras: location, contact, poll, call links, quick replies ----
   const quoteNow = () => (replyTo ? { wa_id: replyTo.wa_id, from_me: replyTo.from_me, text: replyTo.text } : undefined)
@@ -1974,8 +2365,10 @@ async function renderThread(phone) {
   menu.className = 'msg-menu'
   menu.hidden = true
   box.append(menu)
+  const hideMenu = () => { menu.classList.remove('open'); setTimeout(() => { menu.hidden = true }, 120) }
 
   function openMenu(m, button) {
+    closePopups(menu)
     const own = m.direction === 'out'
     const live = Boolean(m.wa_id) && canReply && !m.deleted
     const failed = own && m.status === 'error' && !m.wa_id && m.text && !m.media && canReply
@@ -1987,21 +2380,48 @@ async function renderThread(phone) {
       !m.deleted && ['star', m.starred ? 'menu_unstar' : 'menu_star'],
       live && own && !m.media && young && ['edit', 'menu_edit'],
       failed && ['resend', 'menu_resend'],
+      !own && ['report', 'menu_report'],
       ['delete', 'menu_delete'],
     ].filter(Boolean)
-    menu.innerHTML = `${live ? `<div class="msg-react">${['👍', '❤️', '😂', '😮', '😢', '🙏'].map((e) => `<button type="button" data-react="${e}" class="${m.reaction_me === e ? 'on' : ''}">${e}</button>`).join('')}</div>` : ''}
-      ${items.map(([act, key]) => `<button type="button" class="msg-item" data-act="${act}">${esc(t(key))}</button>`).join('')}`
+    const s = 'fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"'
+    const icons = {
+      reply: `<path d="M7.5 4L3 8.5 7.5 13" ${s}/><path d="M3 8.5h8.5a4.5 4.5 0 0 1 4.5 4.5v1" ${s}/>`,
+      copy: `<rect x="7" y="7" width="7.5" height="8.5" rx=".8" ${s}/><path d="M4.5 11.5V3.8a.8.8 0 0 1 .8-.8H12" ${s}/>`,
+      forward: `<path d="M10.5 4L15 8.5 10.5 13" ${s}/><path d="M15 8.5H6.5A4.5 4.5 0 0 0 2 13v1" ${s}/>`,
+      star: `<path d="M9 1.5l2 4 4.4.6-3.2 3.1.7 4.4L9 11.4l-3.9 2.1.7-4.4L2.6 6.1 7 5.5z" ${s}/>`,
+      edit: `<path d="M12.5 2.5l3 3-9 9L3 16l1.5-3.5z" ${s}/><path d="M11 4l3 3" ${s}/>`,
+      resend: `<path d="M16 2v4.5h-4.5" ${s}/><path d="M2.5 9.5a6.5 6.5 0 0 1 11-4.4L16 6.5" ${s}/>`,
+      report: `<path d="M3 14.5V2.5h10l3 3v9" ${s}/><path d="M6 6h4M6 8.5h7M6 11h5" ${s}/>`,
+      delete: `<path d="M3 5h12" ${s}/><path d="M6 5V3.5a.8.8 0 0 1 .8-.8h4.4a.8.8 0 0 1 .8.8V5" ${s}/><path d="M4.5 5v9.5a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1V5" ${s}/>`,
+    }
+    const icon = (act) => `<svg viewBox="0 0 18 18" width="14" height="14" style="stroke-width:.7" aria-hidden="true">${icons[act] || ''}</svg>`
+    menu.innerHTML = `${live ? `<div class="msg-react">${['👍', '❤️', '😂', '😮', '😢', '🙏'].map((e) => `<button type="button" data-react="${e}" class="${m.reaction_me === e ? 'on' : ''}">${e}</button>`).join('')}</div>` : ''}<div class="msg-menu-items">
+      ${items.map(([act, key]) => `<button type="button" class="msg-item" data-act="${act}">${icon(act)}<span>${esc(t(key))}</span></button>`).join('')}</div>`
     menu.hidden = false
-    const r = button.getBoundingClientRect()
+    menu.classList.remove('open')
+    void menu.offsetWidth
+    menu.classList.add('open')
+    menu._openId = m.id
+    // Like WhatsApp Web: the card starts at the arrow and opens toward the empty side (right for theirs, left for
+    // yours), level with the arrow; the emoji pill sits centred above the card.
     const w = menu.offsetWidth, h = menu.offsetHeight
-    menu.style.left = `${Math.max(8, Math.min(window.innerWidth - w - 8, r.right - w))}px`
-    const below = r.bottom + h + 8 <= window.innerHeight
-    menu.style.top = `${Math.max(8, Math.min(window.innerHeight - h - 8, below ? r.bottom + 4 : r.top - h - 4))}px`
+    const cardW = $('.msg-menu-items', menu).offsetWidth
+    const lift = h - $('.msg-menu-items', menu).offsetHeight // the pill and the gap above the card
+    const ar = button.getBoundingClientRect()
+    const area = msgs.getBoundingClientRect() // stays inside the chat, never over the chat list
+    const mine = m.direction === 'out'
+    menu.style.alignItems = mine ? 'flex-end' : '' // yours: pill and card both on the chat's right edge
+    let left = mine ? area.right - w - 8 : Math.max(area.left + 8, Math.min(area.right - w - 8, ar.left - (w - cardW) / 2))
+    let top = Math.max(area.top + 8, ar.top - lift)
+    if (top + h > window.innerHeight - 8) top = Math.max(8, window.innerHeight - 8 - h)
+    menu.style.transformOrigin = mine ? 'top right' : 'top left'
+    menu.style.left = `${left}px`
+    menu.style.top = `${top}px`
     $$('[data-react]', menu).forEach((b) => b.addEventListener('click', async () => {
-      menu.hidden = true
+      hideMenu()
       if (await act(null, () => api('POST', `/api/messages/${m.id}/react`, { emoji: b.dataset.react }))) refreshChat()
     }))
-    $$('[data-act]', menu).forEach((b) => b.addEventListener('click', () => { menu.hidden = true; messageAction(b.dataset.act, m) }))
+    $$('[data-act]', menu).forEach((b) => b.addEventListener('click', () => { hideMenu(); messageAction(b.dataset.act, m) }))
   }
 
   async function messageAction(what, m) {
@@ -2024,11 +2444,22 @@ async function renderThread(phone) {
       (el, close) => $('#edit-save', el).addEventListener('click', async (e) => {
         if (await act(e.target, () => api('POST', `/api/messages/${m.id}/edit`, { text: $('#edit-text', el).value }))) { close(); refreshChat() }
       }))
+    } else if (what === 'report') {
+      modal(`<h2>${tx('report_title')}</h2><p class="small muted">${tx('report_text')}</p><div class="actions"><button class="btn" data-close>${tx('btn_cancel')}</button><button class="btn danger solid" id="report-go">${tx('report_go')}</button></div>`,
+      (el, close) => { $('#report-go', el).addEventListener('click', async (e) => { if (await act(e.target, () => api('POST', `/api/messages/${m.id}/report`))) { close(); refreshChat() } }) })
     } else if (what === 'delete') {
       startSelect(m)
     } else if (what === 'forward') {
-      const { items } = await api('GET', '/api/inbox')
-      modal(`<h2>${tx('fw_title')}</h2><input type="text" id="fw-q" placeholder="${tx('fw_search')}" autocomplete="off">
+      startSelect(m)
+    }
+  }
+  const canForward = (m) => !m.deleted && Boolean(m.text || m.media)
+  async function forwardPicked() {
+    const list = [...picked].map((id) => byId.get(id)).filter((m) => m && canForward(m))
+      .sort((a, b) => new Date(a.at) - new Date(b.at)) // same order as in the chat
+    if (!list.length) return
+    const { items } = await api('GET', '/api/inbox')
+    modal(`<h2>${list.length === 1 ? tx('fw_title') : tx('fw_title_many', { n: list.length })}</h2><input type="text" id="fw-q" placeholder="${tx('fw_search')}" autocomplete="off">
         <div class="fw-list">${items.length ? items.map((i) => `<label class="fw-row" data-key="${esc(`${i.name || ''} ${i.phone}`.toLowerCase())}"><input type="checkbox" value="${esc(i.phone)}">${avatarHtml(i.phone, i.name || i.phone, 34)}<span class="grow">${esc(i.name || i.phone)}<span class="small muted"> ${esc(i.phone)}</span></span></label>`).join('') : `<p class="muted">${tx('fw_none')}</p>`}</div>
         <div class="actions"><button class="btn" data-close>${tx('btn_cancel')}</button><button class="btn primary" id="fw-go">${tx('fw_send')}</button></div>`,
       (el, close) => {
@@ -2038,13 +2469,22 @@ async function renderThread(phone) {
         })
         $('#fw-go', el).addEventListener('click', async (e) => {
           const phones = $$('.fw-list input:checked', el).map((c) => c.value)
-          const res = await act(e.target, () => api('POST', '/api/forward', { message_id: m.id, phones }))
-          if (!res) return
+          const failedPhones = new Set()
+          const errors = new Set()
+          // one message at a time, so they arrive in order
+          const done = await act(e.target, async () => {
+            for (const m of list) {
+              const res = await api('POST', '/api/forward', { message_id: m.id, phones })
+              res.failed.forEach((f) => { failedPhones.add(f.phone); errors.add(f.error) })
+            }
+            return true
+          })
+          if (!done) return
           close()
-          toast(res.failed.length ? t('fw_failed', { n: res.failed.length, errors: res.failed.map((f) => f.error).join('; ') }) : t('fw_done', { n: res.sent }), res.failed.length > 0)
+          stopSelect()
+          toast(failedPhones.size ? t('fw_failed', { n: failedPhones.size, errors: [...errors].join('; ') }) : t('fw_done', { n: phones.length }), failedPhones.size > 0)
         })
       })
-    }
   }
   // ---- select messages, like WhatsApp: Delete in a message's menu ticks it; tick more, then delete them together ----
   const picked = new Set()
@@ -2053,11 +2493,18 @@ async function renderThread(phone) {
   selectBar.hidden = true
   $('.compose', box).before(selectBar)
   function showPicked() {
-    $$('.bubble[data-id]', msgs).forEach((b) => b.classList.toggle('picked', picked.has(b.dataset.id)))
-    selectBar.innerHTML = `<button type="button" class="icon-btn" id="sel-x" aria-label="${tx('sel_cancel')}" title="${tx('sel_cancel')}">✕</button>
-      <b class="grow">${tx('sel_count', { n: picked.size })}</b>
-      <button type="button" class="btn danger solid small" id="sel-del">${tx('btn_delete')}</button>`
+    const left = msgs.getBoundingClientRect().left
+    msgs.style.setProperty('--w', `${msgs.clientWidth}px`)
+    $$('.bubble[data-id]', msgs).forEach((b) => {
+      b.classList.toggle('picked', picked.has(b.dataset.id))
+      b.style.setProperty('--x', `${b.getBoundingClientRect().left - left + b.clientLeft}px`)
+    })
+    selectBar.innerHTML = `<button type="button" class="icon-btn" id="sel-x" aria-label="${tx('sel_cancel')}" title="${tx('sel_cancel')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+      <span class="grow">${tx('sel_count', { n: picked.size })}</span>
+      <button type="button" class="icon-btn" id="sel-fw" aria-label="${tx('fw_send')}" title="${tx('fw_send')}" ${[...picked].some((id) => byId.get(id) && canForward(byId.get(id))) ? '' : 'disabled'}><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M14 5l6 6-6 6M20 11H10a6 6 0 0 0-6 6v1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      <button type="button" class="icon-btn" id="sel-del" aria-label="${tx('btn_delete')}" title="${tx('btn_delete')}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M5 7h14M10 7V4.5h4V7M7 7l1 13h8l1-13M10.5 10.5v6M13.5 10.5v6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>`
     $('#sel-x', selectBar).addEventListener('click', stopSelect)
+    $('#sel-fw', selectBar).addEventListener('click', forwardPicked)
     $('#sel-del', selectBar).addEventListener('click', deletePicked)
   }
   function startSelect(m) {
@@ -2115,7 +2562,7 @@ async function renderThread(phone) {
     const num = e.target.closest('.wa-num')
     if (num) { e.preventDefault(); numberModal(num.dataset.num, phone); return }
     const button = e.target.closest('[data-menu]')
-    if (button) { e.stopPropagation(); const m = byId.get(button.dataset.menu); if (m) openMenu(m, button) }
+    if (button) { e.stopPropagation(); if (!menu.hidden && String(menu._openId) === button.dataset.menu) { hideMenu() } else { const m = byId.get(button.dataset.menu); if (m) openMenu(m, button) } }
   })
 
   // ---- search in this chat ----
@@ -2139,7 +2586,10 @@ async function renderThread(phone) {
   const step = (d) => { if (hits.length) { at = (at + d + hits.length) % hits.length; showHit() } }
   const closeSearch = () => { search.hidden = true; $('#cs-input').value = ''; markHits() }
   $('#chat-search-btn').addEventListener('click', () => { search.hidden = !search.hidden; if (search.hidden) closeSearch(); else $('#cs-input').focus() })
-  $('#cs-input').addEventListener('input', markHits)
+  $('#cs-input').addEventListener('input', async () => {
+    if (th.has_more && $('#cs-input').value.trim()) await loadEarlier(100000) // search the whole chat, not only what is shown
+    markHits()
+  })
   $('#cs-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); step(e.shiftKey ? 1 : -1) } if (e.key === 'Escape') closeSearch() })
   $('#cs-next').addEventListener('click', () => step(-1))
   $('#cs-prev').addEventListener('click', () => step(1))
@@ -2149,25 +2599,32 @@ async function renderThread(phone) {
     popMenu(e.currentTarget, chatEntries(th, true), (action) => runChatAction(phone, action, {
       name: th.name || th.phone, th, labels: th.labels,
       openSearch: () => { search.hidden = false; $('#cs-input').focus() },
+      openInfo,
+      loadAll: () => loadEarlier(100000),
     }))
   })
   // "Add to list": tick or untick the lists of this chat right here
-  const openInfo = () => infoModal(phone)
+  const infoCtx = { name: th.name || th.phone, th, labels: th.labels, openSearch: () => { search.hidden = false; $('#cs-input').focus() }, loadAll: () => loadEarlier(100000) }
+  const openInfo = () => infoPanel(phone, th, infoCtx, infoFor !== phone)
+  if (infoFor === phone) infoPanel(phone, th, infoCtx, false)
   $('#head-info').addEventListener('click', openInfo)
   $('#head-info-text').addEventListener('click', openInfo)
   $('#head-info-text').addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openInfo() } })
   $('#add-list-btn').addEventListener('click', async (e) => {
     e.stopPropagation()
-    $$('.pop-menu').forEach((m) => m.remove())
+    const btn = e.currentTarget // gone from the event after the await below
+    if (popToggle(btn)) return
     const { labels } = await api('GET', '/api/labels')
     const on = new Set((th.labels || []).map((l) => l.id))
     const menu = document.createElement('div')
+    menu._anchor = btn
     menu.className = 'msg-menu pop-menu'
-    menu.innerHTML = `${labels.length ? labels.map((l) => `<label class="list-row"><input type="checkbox" value="${l.id}" ${on.has(l.id) ? 'checked' : ''}><span class="dot-color" style="background:${esc(l.color)}"></span><span class="grow">${esc(l.name)}</span></label>`).join('') : `<div class="menu-info small">${tx('lists_none')}</div>`}
+    menu.innerHTML = `${labels.length ? labels.map((l) => `<label class="list-row"><input type="checkbox" value="${l.id}" ${on.has(l.id) ? 'checked' : ''}><span class="dot-color" style="background:${esc(l.color)}"></span><span class="grow">${esc(l.name)}</span></label>`).join('') : ''}
       <button type="button" class="msg-item" id="pm-new">${tx('flt_new_list')}</button>`
     document.body.append(menu)
-    const r = e.currentTarget.getBoundingClientRect()
-    menu.style.left = `${Math.max(8, Math.min(window.innerWidth - menu.offsetWidth - 8, r.right - menu.offsetWidth))}px`
+    const r = btn.getBoundingClientRect()
+    menu.style.transformOrigin = 'top left'
+    menu.style.left = `${Math.max(8, Math.min(window.innerWidth - menu.offsetWidth - 8, r.left))}px` // under the button, from its left edge
     menu.style.top = `${r.bottom + 4}px`
     $$('input', menu).forEach((box) => box.addEventListener('change', async () => {
       const ids = $$('input:checked', menu).map((c) => Number(c.value))
@@ -2176,7 +2633,7 @@ async function renderThread(phone) {
         refreshChat()
       }
     }))
-    $('#pm-new', menu).addEventListener('click', () => { menu.remove(); labelsModal(phone, [...on]) })
+    $('#pm-new', menu).addEventListener('click', () => { dropPop(menu); labelsModal(phone, [...on]) })
   })
   $('#unblock-btn')?.addEventListener('click', () => runChatAction(phone, 'unblock', { name: th.name || th.phone }))
   // Like WhatsApp: Enter sends, Shift+Enter adds a new line (ignored while typing with an input method).
@@ -2362,7 +2819,7 @@ async function renderQuickReplies(box) {
   box.innerHTML = `<h2>${th('qrep_title')}</h2><p class="small muted">${th('qrep_text')}</p>
     ${items.length ? `<div class="tw"><table><tbody>${items.map((i) => `<tr><td class="mono nowrap">/${esc(i.shortcut)}</td><td>${esc(i.text)}</td>
       <td class="nowrap"><button type="button" class="btn small ghost" data-qdel="${i.id}">${th('btn_delete')}</button></td></tr>`).join('')}</tbody></table></div>` : `<p class="small muted">${th('qrep_none')}</p>`}
-    <div class="form-grid" style="margin-top:10px"><label class="f">${th('qrep_shortcut')}<input type="text" id="qr-short" maxlength="20" autocomplete="off"></label>
+    <div class="form-grid qr-form" style="margin-top:10px"><label class="f">${th('qrep_shortcut')}<input type="text" id="qr-short" maxlength="20" autocomplete="off"></label>
       <label class="f">${th('qrep_message')}<textarea id="qr-text" rows="2"></textarea></label></div>
     <div class="row" style="margin-top:10px"><button type="button" class="btn primary" id="qr-save">${th('qrep_save')}</button></div>`
   $('#qr-save', box).addEventListener('click', async (e) => {

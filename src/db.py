@@ -10,7 +10,7 @@ import contextvars
 import hashlib
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import zones
@@ -415,6 +415,32 @@ def utcnow() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+_clock_offset: float | None = None  # seconds WhatsApp's clock is ahead of this computer's (None = not read yet)
+CLOCK_OFFSET_MAX = 86400            # a bigger difference is a bad reading, not a clock
+
+
+def set_clock_offset(conn, seconds: float) -> None:
+    """WhatsApp's time came with a login (the gateway measured it): kept here and in the settings."""
+    global _clock_offset
+    if abs(seconds) > CLOCK_OFFSET_MAX:
+        return
+    _clock_offset = seconds
+    conn.execute("INSERT INTO settings (key, value) VALUES ('clock_offset', ?) "
+                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(round(seconds, 3)),))
+
+
+def wa_now() -> str:
+    """Now in WhatsApp's time. A message sent from here gets it, so it sorts right next to the messages that come
+    in (they carry WhatsApp's time) even when this computer's clock is wrong."""
+    global _clock_offset
+    if _clock_offset is None:
+        try:
+            _clock_offset = float(get_setting("clock_offset") or 0)
+        except ValueError:
+            _clock_offset = 0.0
+    return (datetime.now(timezone.utc) + timedelta(seconds=_clock_offset)).isoformat(timespec="seconds")
+
+
 def parse_utc(value: str) -> datetime:
     dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
@@ -443,6 +469,35 @@ _EARLY_TO_MESSAGE = f"""
   UPDATE messages SET status = 'delivered' WHERE {_EARLY} = 'delivered' AND phone = NEW.phone AND direction = 'out'
     AND wa_id IS NOT NULL AND at <= NEW.at AND status IN ('pending', 'server_ack');"""
 # Made again at every start, so a changed trigger reaches existing databases too.
+# One number that goes up whenever something the Inbox shows changes (a message in or out, a tick, a reaction, an
+# edit, a delete, a star, unread, pin / mute / hide / favourite / block, a list). The Inbox asks for it every
+# 1.5 s: reading one row stays instant however many messages are saved. Only real changes count (WHEN ... IS NOT).
+_BUMP = "BEGIN UPDATE inbox_version SET v = v + 1 WHERE id = 1; END;"
+INBOX_VERSION_SQL = f"""
+CREATE TABLE IF NOT EXISTS inbox_version (id INTEGER PRIMARY KEY CHECK (id = 1), v INTEGER NOT NULL);
+INSERT OR IGNORE INTO inbox_version (id, v) VALUES (1, 0);
+DROP TRIGGER IF EXISTS inbox_v_message_new;
+CREATE TRIGGER inbox_v_message_new AFTER INSERT ON messages {_BUMP}
+DROP TRIGGER IF EXISTS inbox_v_message_gone;
+CREATE TRIGGER inbox_v_message_gone AFTER DELETE ON messages {_BUMP}
+DROP TRIGGER IF EXISTS inbox_v_message_changed;
+CREATE TRIGGER inbox_v_message_changed AFTER UPDATE OF status, reaction_them, reaction_me, edited, deleted, starred ON messages
+WHEN OLD.status IS NOT NEW.status OR OLD.reaction_them IS NOT NEW.reaction_them OR OLD.reaction_me IS NOT NEW.reaction_me
+  OR OLD.edited IS NOT NEW.edited OR OLD.deleted IS NOT NEW.deleted OR OLD.starred IS NOT NEW.starred {_BUMP}
+DROP TRIGGER IF EXISTS inbox_v_chat_changed;
+CREATE TRIGGER inbox_v_chat_changed AFTER UPDATE OF unread, pinned, muted, hidden, favourite, blocked ON conversations
+WHEN OLD.unread IS NOT NEW.unread OR OLD.pinned IS NOT NEW.pinned OR OLD.muted IS NOT NEW.muted
+  OR OLD.hidden IS NOT NEW.hidden OR OLD.favourite IS NOT NEW.favourite OR OLD.blocked IS NOT NEW.blocked {_BUMP}
+DROP TRIGGER IF EXISTS inbox_v_chat_list_on;
+CREATE TRIGGER inbox_v_chat_list_on AFTER INSERT ON chat_labels {_BUMP}
+DROP TRIGGER IF EXISTS inbox_v_chat_list_off;
+CREATE TRIGGER inbox_v_chat_list_off AFTER DELETE ON chat_labels {_BUMP}
+DROP TRIGGER IF EXISTS inbox_v_list_new;
+CREATE TRIGGER inbox_v_list_new AFTER INSERT ON labels {_BUMP}
+DROP TRIGGER IF EXISTS inbox_v_list_gone;
+CREATE TRIGGER inbox_v_list_gone AFTER DELETE ON labels {_BUMP}
+"""
+
 EARLY_RECEIPT_TRIGGERS = f"""
 DROP TRIGGER IF EXISTS early_receipt_new_message;
 CREATE TRIGGER early_receipt_new_message AFTER INSERT ON messages
@@ -485,6 +540,19 @@ def init(path: Path) -> None:
                         if zone:
                             conn.execute("UPDATE leads SET tz=? WHERE id=?", (zone, row["id"]))
         conn.executescript(EARLY_RECEIPT_TRIGGERS)
+        conn.executescript(INBOX_VERSION_SQL)
+        # Chats with your own numbers (same rule as events.own_number_ok, for what was saved before it): a note a
+        # number wrote to itself is hidden, never deleted; a chat with one of your numbers belongs to the number
+        # chatting with it, not to that number itself; a chat left with only notes to itself is hidden.
+        conn.execute("UPDATE messages SET deleted=2 WHERE deleted != 2 AND account_id IS NOT NULL "
+                     "AND phone=(SELECT a.phone FROM accounts a WHERE a.id=messages.account_id)")
+        conn.execute("UPDATE conversations SET account_id=(SELECT m.account_id FROM messages m WHERE m.phone=conversations.phone "
+                     "AND m.account_id IS NOT NULL AND m.account_id != conversations.account_id ORDER BY m.at DESC LIMIT 1) "
+                     "WHERE account_id IN (SELECT a.id FROM accounts a WHERE a.phone=conversations.phone) "
+                     "AND EXISTS (SELECT 1 FROM messages m WHERE m.phone=conversations.phone AND m.account_id IS NOT NULL "
+                     "AND m.account_id != conversations.account_id)")
+        conn.execute("UPDATE conversations SET hidden=1 WHERE hidden=0 "
+                     "AND account_id IN (SELECT a.id FROM accounts a WHERE a.phone=conversations.phone)")
         conn.execute("UPDATE messages SET status='server_ack' WHERE direction='out' AND kind='phone' AND (status IS NULL OR status='')")
         # A message the server accepted is one tick, never a clock (older rows were left on "pending").
         conn.execute("UPDATE messages SET status='server_ack' WHERE direction='out' AND status='pending' AND wa_id IS NOT NULL")

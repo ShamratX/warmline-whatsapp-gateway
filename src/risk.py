@@ -368,10 +368,6 @@ def check_templates(templates: dict) -> tuple[list[str], list[str]]:
             label = msg("tpl_version", step=name, n=idx)
             if has_link(text):
                 errors.append(msg("tpl_link", label=label))
-            if len(text) > 400:
-                warnings.append(msg("tpl_long", label=label, n=len(text)))
-            if not text.rstrip().endswith("?"):
-                warnings.append(msg("tpl_question", label=label))
             if "{{" not in text:
                 warnings.append(msg("tpl_no_name", label=label))
     return errors, warnings
