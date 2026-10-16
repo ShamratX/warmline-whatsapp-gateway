@@ -247,6 +247,7 @@ MESSAGES = {
     "audit_cleared": "cleared by you",
     "acc_age_unknown": "Choose how long this number has been used.",
     "plan_preview_input": "Enter whole numbers for the age and the daily limits.",
+    "sim_interval_input": "Enter whole minutes for the minimum and maximum interval.",
     "audit_account_returned": "{phone} was removed before and is added again: its chats and history are back",
     "audit_contacts_export": "{n} contacts downloaded as CSV",
     "choose_file": "Choose a file",

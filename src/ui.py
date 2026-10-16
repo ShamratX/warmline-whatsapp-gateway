@@ -28,6 +28,7 @@ import gateway
 import health
 import risk
 import service
+import simulate
 import stats
 import storage
 from config import ROOT, Config
@@ -972,6 +973,50 @@ def create_app(cfg: Config) -> Flask:
     def api_backup_now():
         out = backup.make_backup(cfg)
         return ok({"name": out.name})
+
+    # --- simulate (connection warming) ------------------------------------------
+
+    @app.get("/api/simulate")
+    def api_simulate():
+        lo, hi = simulate.interval_minutes()
+        pool_lo, pool_hi = simulate.pool_size()
+        raw_limit = request.args.get("limit", "25")
+        limit = int(raw_limit) if raw_limit.isdigit() else 25
+        limit = max(1, min(500, limit))
+        return ok({"status": simulate.status(), "min_minutes": lo, "max_minutes": hi,
+                   "pool_min": pool_lo, "pool_max": pool_hi, "daily_cap": simulate.daily_cap(),
+                   "accounts": [engine.public_account(a) for a in db.list_accounts()],
+                   "log": db.list_sim_messages(limit), "log_total": db.count_sim_messages()})
+
+    @app.post("/api/simulate/toggle")
+    def api_simulate_toggle():
+        on = bool(body().get("on"))
+        simulate.set_enabled(on)
+        if on:
+            simulate.ensure_worker(cfg)
+        db.audit("sim_toggled", "on" if on else "off")
+        return ok(simulate.status())
+
+    @app.post("/api/simulate/settings")
+    def api_simulate_settings():
+        data = body()
+        try:
+            simulate.set_interval_minutes(int(data.get("min_minutes")), int(data.get("max_minutes")))
+            simulate.set_pool_size(int(data.get("pool_min")), int(data.get("pool_max")))
+            simulate.set_daily_cap(int(data.get("daily_cap")))
+        except (TypeError, ValueError):
+            return fail(msg("sim_interval_input"), 400)
+        lo, hi = simulate.interval_minutes()
+        pool_lo, pool_hi = simulate.pool_size()
+        return ok({"min_minutes": lo, "max_minutes": hi, "pool_min": pool_lo, "pool_max": pool_hi,
+                   "daily_cap": simulate.daily_cap()})
+
+    @app.post("/api/simulate/accounts/<aid>")
+    def api_simulate_account_flag(aid: str):
+        if db.get_account(aid) is None:
+            return fail(msg("account_not_found"), 404)
+        db.set_test_flag(aid, bool(body().get("is_test")))
+        return ok(engine.public_account(db.get_account(aid)))
 
     return app
 

@@ -265,6 +265,19 @@ CREATE INDEX IF NOT EXISTS idx_leads_phone ON leads (phone);
 CREATE INDEX IF NOT EXISTS idx_messages_phone ON messages (phone, at);
 CREATE INDEX IF NOT EXISTS idx_messages_wa ON messages (wa_id);
 CREATE INDEX IF NOT EXISTS idx_audit_at ON audit (at);
+
+-- Scripted sends between your own numbers (Simulate page), to keep idle connections exercised.
+-- Never touches sends/messages/conversations: real Inbox and campaign stats stay unaffected.
+CREATE TABLE IF NOT EXISTS sim_messages (
+  id         INTEGER PRIMARY KEY,
+  from_id    TEXT NOT NULL,
+  to_id      TEXT NOT NULL,
+  text       TEXT NOT NULL,
+  state      TEXT NOT NULL,   -- sent|failed
+  detail     TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sim_messages_created ON sim_messages (created_at);
 """
 
 COUNTRIES = ["US", "CA", "UK", "AU", "NL", "IE", "DK", "SE", "BE", "FI", "SG"]
@@ -405,6 +418,7 @@ ADDED_COLUMNS = [
     ("conversations", "jid", "TEXT"),
     ("conversations", "read_synced_at", "TEXT"),
     ("conversations", "started_at", "TEXT"),  # a chat the owner started from a number seen in a chat (checked on WhatsApp)
+    ("accounts", "is_test", "INTEGER NOT NULL DEFAULT 0"),  # tagged for the Simulate page; never picked for real campaigns
 ]
 
 # States that mean "a message went out, or may have" — they count toward limits.
@@ -921,5 +935,63 @@ def delete_user(user_id: int) -> None:
     conn = connect()
     try:
         conn.execute("DELETE FROM users WHERE id=?", (user_id,))
+    finally:
+        conn.close()
+
+
+# --- simulate (connection-warming) --------------------------------------------
+
+def list_test_accounts(connected_only: bool = False) -> list[dict]:
+    conn = connect()
+    try:
+        sql = "SELECT * FROM accounts WHERE is_test=1 AND mode != 'retired'"
+        if connected_only:
+            sql += " AND conn_state='connected'"
+        return [dict(r) for r in conn.execute(sql + " ORDER BY created_at, id")]
+    finally:
+        conn.close()
+
+
+def set_test_flag(account_id: str, is_test: bool) -> None:
+    update_account(account_id, {"is_test": 1 if is_test else 0})
+
+
+def log_sim_message(from_id: str, to_id: str, text: str, state: str, detail: str = "") -> None:
+    conn = connect()
+    try:
+        conn.execute(
+            "INSERT INTO sim_messages (from_id, to_id, text, state, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (from_id, to_id, text, state, (detail or "")[:500], utcnow()),
+        )
+    finally:
+        conn.close()
+
+
+def list_sim_messages(limit: int = 50) -> list[dict]:
+    conn = connect()
+    try:
+        rows = conn.execute("SELECT * FROM sim_messages ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def count_sim_messages() -> int:
+    conn = connect()
+    try:
+        return conn.execute("SELECT COUNT(*) FROM sim_messages").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def count_sim_messages_since(account_id: str, since: str) -> int:
+    """How many sim_messages this account sent or received at/after `since` (an ISO timestamp) — the daily cap check."""
+    conn = connect()
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM sim_messages WHERE (from_id=? OR to_id=?) AND created_at >= ?",
+            (account_id, account_id, since),
+        ).fetchone()
+        return row[0]
     finally:
         conn.close()

@@ -198,7 +198,7 @@ let current = ''
 let shownPage = ''
 const routes = {
   overview: renderOverview, accounts: renderAccounts, campaigns: renderCampaigns,
-  inbox: renderInbox, contacts: renderContacts, checker: renderChecker, settings: renderSettings,
+  inbox: renderInbox, contacts: renderContacts, checker: renderChecker, simulate: renderSimulate, settings: renderSettings,
   calls: renderCalls, media: renderMedia, tools: renderTools, guide: renderGuide,
 }
 
