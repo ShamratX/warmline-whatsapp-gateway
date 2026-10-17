@@ -209,7 +209,8 @@ def _send_once() -> bool:
 
     sender_id = recipient_id = None
     if _session["left"] > 0 and _session["pair"] and all(usable(a) for a in _session["pair"]):
-        sender_id, recipient_id = _session["pair"]
+        # Continuing the conversation: alternate who's speaking, like a real reply.
+        sender_id, recipient_id = _session["pair"][1], _session["pair"][0]
 
     if sender_id is None:
         candidates = [aid for aid in pool_ids if usable(aid)]
@@ -217,9 +218,9 @@ def _send_once() -> bool:
             _session["left"] = 0
             return False
         sender_id, recipient_id = random.sample(candidates, 2)
-        _session["pair"] = (sender_id, recipient_id)
         _session["left"] = random.randint(*BURST_SIZE)
 
+    _session["pair"] = (sender_id, recipient_id)
     _session["left"] -= 1
     sender, recipient = eligible[sender_id], eligible[recipient_id]
     text = _random_text()
