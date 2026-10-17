@@ -6,6 +6,7 @@ logged only to sim_messages (db.py), kept fully separate from real traffic.
 
 from __future__ import annotations
 
+import itertools
 import random
 import threading
 from datetime import datetime, timedelta, timezone
@@ -14,33 +15,31 @@ import db
 import gateway
 import risk
 
-GREETINGS = [
-    "hey", "hi", "hello", "yo", "hiya", "hey there", "sup", "heyy", "yoo",
-    "hola", "morning", "evening", "oi",
+# Each exchange is a short, real-sounding back-and-forth (2-3 lines): the first line
+# starts it, the rest are actual replies to what came before — not independent random
+# lines next to each other. Stepped through in order, alternating speaker each line.
+EXCHANGES = [
+    ["hey, how's it going?", "pretty good, you?", "cant complain"],
+    ["you around?", "yeah what's up", "just wanted to check in"],
+    ["long time no chat", "i know, been busy lately", "same here honestly"],
+    ["dinner was good", "nice, where'd you go?", "that new place downtown"],
+    ["did you see that", "see what?", "never mind, ill tell you later"],
+    ["running a bit late", "no worries, take your time", "thanks, be there soon"],
+    ["can we talk tomorrow", "sure, what time works?", "morning is fine"],
+    ["miss talking to you", "miss you too, lets catch up soon", "definitely"],
+    ["how's work going", "pretty busy honestly", "same, crazy week here too"],
+    ["traffic was bad today", "ugh tell me about it", "took forever to get home"],
+    ["weather is crazy today", "i know, didnt expect this", "stay safe out there"],
+    ["almost done here", "ok take your time", "thanks, wont be long"],
+    ["lets catch up soon", "yes please, its been too long", "ill text you this week"],
+    ["how's the family", "all good, thanks for asking", "glad to hear that"],
+    ["need to tell you something", "ok what's up", "ill call you in a bit"],
+    ["on my way", "ok see you soon", "k"],
+    ["got a minute?", "yeah what's going on", "just wanted to check something"],
+    ["how have you been", "good actually, you?", "cant complain honestly"],
+    ["hope you're doing well", "yeah doing alright, thanks", "glad to hear it"],
+    ["what's new", "not much really, you?", "same old same old"],
 ]
-LINES = [
-    "how's it going?", "what's up?", "you around?", "long time no chat",
-    "all good here", "pretty good, how about you?", "can't complain",
-    "just checking in", "hope you're doing well", "same as usual",
-    "busy day today", "quiet one today", "nothing much, you?",
-    "got a minute?", "sounds good", "no worries", "sure thing",
-    "will do", "on it", "talk later", "catch you later", "speak soon",
-    "take care", "have a good one", "see you around", "what's new",
-    "how have you been", "its been a while", "you free later",
-    "let me know when you can", "ill call you later", "dinner was good",
-    "did you see that", "weather is crazy today", "traffic was bad",
-    "almost done here", "just got back", "heading out now",
-    "running a bit late", "be there soon", "on my way",
-    "can we talk tomorrow", "that works for me", "sounds like a plan",
-    "lets catch up soon", "miss talking to you", "how's the family",
-    "how's work going", "need to tell you something", "call me when free",
-]
-REACTIONS = [
-    "lol", "haha", "nice", "same", "true", "fair", "fair enough", "right",
-    "cool", "yep", "nah", "hmm", "ok", "k", "sure", "exactly", "for real",
-    "no doubt", "makes sense", "omg", "wow", "really?", "serious?",
-]
-PUNCT_ONLY = [".", "..", "...", ",", "!", "??", "k.", "ok.", "yeah.", "hm.", ";)", ":)"]
 EMOJI = ["👍", "🙂", "😊", "✌️", "🔥", "👋", "😄", "😅", "🙏", "😂"]
 
 
@@ -68,36 +67,25 @@ def _maybe_typo(text: str, chance: float = 0.18) -> str:
     return " ".join(words)
 
 
-def _random_text() -> str:
-    """Casual, imperfect, and different almost every time: a short reaction, a bare
-    punctuation reply, or a built-up line — occasionally with a human-looking typo —
-    so there's no fixed pattern or clean, uniform sentence WhatsApp could fingerprint."""
-    roll = random.random()
-    if roll < 0.10:
-        return random.choice(PUNCT_ONLY)
-    if roll < 0.28:
-        return random.choice(REACTIONS)
-    parts = []
-    if random.random() < 0.5:
-        parts.append(random.choice(GREETINGS))
-    parts.append(random.choice(LINES))
+def _line_text(line: str) -> str:
+    """One line of a scripted exchange, with occasional human touches: a typo, or an emoji."""
+    text = _maybe_typo(line)
     if random.random() < 0.12:
-        parts.append(random.choice(EMOJI))
-    return _maybe_typo(" ".join(parts))
+        text = f"{text} {random.choice(EMOJI)}"
+    return text
 
-DEFAULT_MIN_MINUTES = 20
-DEFAULT_MAX_MINUTES = 60
+DEFAULT_MIN_SECONDS = 20
+DEFAULT_MAX_SECONDS = 60
 DEFAULT_POOL_MIN = 3    # how many of the tagged numbers are "active" on a given day
 DEFAULT_POOL_MAX = 4
 DEFAULT_DAILY_CAP = 6   # most messages (sent + received) any one number gets in a day
 
-BURST_SIZE = (1, 3)          # messages exchanged in one "conversation" before switching pair
 BURST_GAP_SECONDS = (60, 420)  # gap between messages within the same conversation
 
 _lock = threading.Lock()
 _status = {"running": False, "last_error": None, "last_at": None}
 _wake = threading.Event()
-_session = {"pair": None, "left": 0}  # the conversation in progress: (sender_id, recipient_id), messages left
+_session = {"pair": None, "script": [], "idx": 0}  # the exchange in progress and how far through it
 
 
 def enabled() -> bool:
@@ -109,13 +97,13 @@ def set_enabled(on: bool) -> None:
     _wake.set()
 
 
-def interval_minutes() -> tuple[int, int]:
-    lo = int(db.get_setting("sim_min_minutes") or DEFAULT_MIN_MINUTES)
-    hi = int(db.get_setting("sim_max_minutes") or DEFAULT_MAX_MINUTES)
+def interval_seconds() -> tuple[int, int]:
+    lo = int(db.get_setting("sim_min_minutes") or DEFAULT_MIN_SECONDS)
+    hi = int(db.get_setting("sim_max_minutes") or DEFAULT_MAX_SECONDS)
     return min(lo, hi), max(lo, hi)
 
 
-def set_interval_minutes(lo: int, hi: int) -> None:
+def set_interval_seconds(lo: int, hi: int) -> None:
     lo, hi = max(1, int(lo)), max(1, int(hi))
     db.set_setting("sim_min_minutes", str(min(lo, hi)))
     db.set_setting("sim_max_minutes", str(max(lo, hi)))
@@ -193,11 +181,15 @@ def _under_daily_cap(account: dict, today_start: str, cap: int) -> bool:
     return db.count_sim_messages_since(account["id"], today_start) < cap
 
 
+def _session_has_more() -> bool:
+    return _session["idx"] < len(_session["script"])
+
+
 def _send_once() -> bool:
-    """One message. Usually continues whatever conversation (pair) is already in
-    progress for a few messages in a row (a real exchange looks like a short back-
-    and-forth, not one message per person); starts a fresh one with a new pair once
-    that conversation ends. Returns whether a message actually went out."""
+    """One message. Usually continues the exchange already in progress — the next
+    line in that script, from whoever didn't speak last, a real reply to what was
+    just said; starts a fresh exchange with a new pair once this one runs out.
+    Returns whether a message actually went out."""
     now = datetime.now(timezone.utc)
     eligible = {a["id"]: a for a in db.list_test_accounts(connected_only=True) if _account_ok(a, now)}
     pool_ids = {a["id"] for a in _today_pool(list(eligible.values()))}
@@ -208,22 +200,28 @@ def _send_once() -> bool:
         return aid in eligible and aid in pool_ids and _under_daily_cap(eligible[aid], today_start, cap)
 
     sender_id = recipient_id = None
-    if _session["left"] > 0 and _session["pair"] and all(usable(a) for a in _session["pair"]):
-        # Continuing the conversation: alternate who's speaking, like a real reply.
+    if _session_has_more() and _session["pair"] and all(usable(a) for a in _session["pair"]):
+        # Continuing the exchange: alternate who's speaking, like a real reply.
         sender_id, recipient_id = _session["pair"][1], _session["pair"][0]
 
     if sender_id is None:
         candidates = [aid for aid in pool_ids if usable(aid)]
         if len(candidates) < 2:
-            _session["left"] = 0
+            _session["script"], _session["idx"] = [], 0
             return False
-        sender_id, recipient_id = random.sample(candidates, 2)
-        _session["left"] = random.randint(*BURST_SIZE)
+        # Prefer a pair that hasn't talked today yet, so everyone in the active group
+        # eventually covers everyone else instead of a few pairs getting picked repeatedly.
+        all_pairs = [frozenset(p) for p in itertools.combinations(candidates, 2)]
+        done = db.sim_pairs_since(today_start)
+        fresh_pairs = [p for p in all_pairs if p not in done]
+        sender_id, recipient_id = random.sample(list(random.choice(fresh_pairs or all_pairs)), 2)
+        _session["script"] = list(random.choice(EXCHANGES))
+        _session["idx"] = 0
 
     _session["pair"] = (sender_id, recipient_id)
-    _session["left"] -= 1
+    text = _line_text(_session["script"][_session["idx"]])
+    _session["idx"] += 1
     sender, recipient = eligible[sender_id], eligible[recipient_id]
-    text = _random_text()
     try:
         gateway.send(sender["id"], recipient["phone"], text)
         db.log_sim_message(sender["id"], recipient["id"], text, "sent")
@@ -255,11 +253,11 @@ def _loop(cfg) -> None:
                 with _lock:
                     _status["last_error"] = str(exc)[:300]
                 db.audit("sim_error", str(exc)[:300], "error")
-            if sent and _session["left"] > 0:
+            if sent and _session_has_more():
                 _wake.wait(random.uniform(*BURST_GAP_SECONDS))
             else:
-                lo, hi = interval_minutes()
-                _wake.wait(random.uniform(lo, hi) * 60)
+                lo, hi = interval_seconds()
+                _wake.wait(random.uniform(lo, hi))
             _wake.clear()
     finally:
         with _lock:

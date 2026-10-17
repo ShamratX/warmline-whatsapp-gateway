@@ -984,6 +984,17 @@ def count_sim_messages() -> int:
         conn.close()
 
 
+def sim_pairs_since(since: str) -> set[frozenset]:
+    """Which account pairs have already exchanged a sim message at/after `since` — so new
+    conversations can prefer pairs that haven't talked yet (full coverage of the active group)."""
+    conn = connect()
+    try:
+        rows = conn.execute("SELECT DISTINCT from_id, to_id FROM sim_messages WHERE created_at >= ?", (since,)).fetchall()
+        return {frozenset((r["from_id"], r["to_id"])) for r in rows}
+    finally:
+        conn.close()
+
+
 def count_sim_messages_since(account_id: str, since: str) -> int:
     """How many sim_messages this account sent or received at/after `since` (an ISO timestamp) — the daily cap check."""
     conn = connect()

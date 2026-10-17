@@ -86,6 +86,10 @@ def create_app(cfg: Config) -> Flask:
         # Behind Caddy / Tailscale Serve on this computer: real client IP and https scheme.
         app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
 
+    # Simulate never auto-resumes after a restart: always off until someone flips it on by
+    # hand, so a saved "on" from before a restart can never look on without actually running.
+    simulate.set_enabled(False)
+
     def auth_on() -> bool:
         """A login is needed once the owner password or any team login exists."""
         return bool(cfg.password_hash) or db.count_users(active_only=False) > 0
@@ -978,12 +982,12 @@ def create_app(cfg: Config) -> Flask:
 
     @app.get("/api/simulate")
     def api_simulate():
-        lo, hi = simulate.interval_minutes()
+        lo, hi = simulate.interval_seconds()
         pool_lo, pool_hi = simulate.pool_size()
         raw_limit = request.args.get("limit", "25")
         limit = int(raw_limit) if raw_limit.isdigit() else 25
         limit = max(1, min(500, limit))
-        return ok({"status": simulate.status(), "min_minutes": lo, "max_minutes": hi,
+        return ok({"status": simulate.status(), "min_seconds": lo, "max_seconds": hi,
                    "pool_min": pool_lo, "pool_max": pool_hi, "daily_cap": simulate.daily_cap(),
                    "accounts": [engine.public_account(a) for a in db.list_accounts()],
                    "log": db.list_sim_messages(limit), "log_total": db.count_sim_messages()})
@@ -1001,14 +1005,14 @@ def create_app(cfg: Config) -> Flask:
     def api_simulate_settings():
         data = body()
         try:
-            simulate.set_interval_minutes(int(data.get("min_minutes")), int(data.get("max_minutes")))
+            simulate.set_interval_seconds(int(data.get("min_seconds")), int(data.get("max_seconds")))
             simulate.set_pool_size(int(data.get("pool_min")), int(data.get("pool_max")))
             simulate.set_daily_cap(int(data.get("daily_cap")))
         except (TypeError, ValueError):
             return fail(msg("sim_interval_input"), 400)
-        lo, hi = simulate.interval_minutes()
+        lo, hi = simulate.interval_seconds()
         pool_lo, pool_hi = simulate.pool_size()
-        return ok({"min_minutes": lo, "max_minutes": hi, "pool_min": pool_lo, "pool_max": pool_hi,
+        return ok({"min_seconds": lo, "max_seconds": hi, "pool_min": pool_lo, "pool_max": pool_hi,
                    "daily_cap": simulate.daily_cap()})
 
     @app.post("/api/simulate/accounts/<aid>")

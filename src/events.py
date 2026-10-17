@@ -220,7 +220,11 @@ def _incoming(conn, account_id: str, event: dict) -> None:
             return  # the same message delivered twice (live + catch-up after a reconnect)
     media, media_type = event.get("media"), event.get("media_type")
     shown = media_label(media_type if media else None, text)  # chat list / alert line
-    _forward(conn, account_id, phone, shown, _is_lead(conn, phone))
+    # A message from another of your own Simulate-tagged numbers: real chat, shown normally,
+    # but it never counts as unread or pings your alerts the way a real contact would.
+    is_sim = bool(conn.execute("SELECT 1 FROM accounts WHERE phone=? AND is_test=1", (phone,)).fetchone())
+    if not is_sim:
+        _forward(conn, account_id, phone, shown, _is_lead(conn, phone))
     at = event.get("at") or db.utcnow()
     # The phone resends it stamped with the resend time; the waiting line kept the real send time (also after a
     # restart of the app), so the chat stays in the order the phone shows.
@@ -238,15 +242,16 @@ def _incoming(conn, account_id: str, event: dict) -> None:
                  "AND status IN ('pending', 'server_ack') AND at <= ?", (phone, at))
     opt_out = risk.is_opt_out(text, db.get_json("opt_out_words"), db.get_json("opt_out_phrases"))
     negative = risk.is_negative(text, db.get_json("negative_words"))
+    unread_new, unread_bump = (0, "unread") if is_sim else (1, "unread+1")
     conn.execute(
         "INSERT INTO conversations (phone, account_id, last_in_at, last_text, unread, opted_out, opted_out_at, "
-        "negative, contact_name, jid) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?) "
+        f"negative, contact_name, jid) VALUES (?, ?, ?, ?, {unread_new}, ?, ?, ?, ?, ?) "
         "ON CONFLICT(phone) DO UPDATE SET "
         "account_id=COALESCE(account_id, excluded.account_id), "
         "contact_name=CASE WHEN name_saved=1 THEN contact_name ELSE COALESCE(excluded.contact_name, contact_name) END, "
         "push_name=COALESCE(excluded.contact_name, push_name), jid=COALESCE(excluded.jid, jid), "
         "last_in_at=MAX(COALESCE(last_in_at, ''), excluded.last_in_at), "
-        "last_text=excluded.last_text, unread=unread+1, "
+        f"last_text=excluded.last_text, unread={unread_bump}, "
         "opted_out=MAX(opted_out, excluded.opted_out), "
         "opted_out_at=COALESCE(opted_out_at, excluded.opted_out_at), "
         "negative=negative+excluded.negative, archived=0, hidden=0",
