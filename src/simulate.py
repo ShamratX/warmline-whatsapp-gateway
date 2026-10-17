@@ -9,7 +9,6 @@ from __future__ import annotations
 import random
 import threading
 from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import db
 import gateway
@@ -92,9 +91,6 @@ DEFAULT_POOL_MIN = 3    # how many of the tagged numbers are "active" on a given
 DEFAULT_POOL_MAX = 4
 DEFAULT_DAILY_CAP = 6   # most messages (sent + received) any one number gets in a day
 
-DEFAULT_TIMEZONE = "Asia/Dhaka"
-DEFAULT_ACTIVE_START = 5     # 5 AM
-DEFAULT_ACTIVE_END = 23      # 11 PM — in the timezone set below, not UTC
 BURST_SIZE = (1, 3)          # messages exchanged in one "conversation" before switching pair
 BURST_GAP_SECONDS = (60, 420)  # gap between messages within the same conversation
 
@@ -143,31 +139,6 @@ def daily_cap() -> int:
 
 def set_daily_cap(n: int) -> None:
     db.set_setting("sim_daily_cap", str(max(1, int(n))))
-
-
-def timezone_name() -> str:
-    return db.get_setting("sim_timezone") or DEFAULT_TIMEZONE
-
-
-def set_timezone_name(name: str) -> None:
-    name = (name or "").strip() or DEFAULT_TIMEZONE
-    try:
-        ZoneInfo(name)
-    except (ZoneInfoNotFoundError, ValueError) as exc:
-        raise ValueError(f"unknown timezone: {name}") from exc
-    db.set_setting("sim_timezone", name)
-
-
-def active_hours() -> tuple[int, int]:
-    lo = int(db.get_setting("sim_active_start") or DEFAULT_ACTIVE_START)
-    hi = int(db.get_setting("sim_active_end") or DEFAULT_ACTIVE_END)
-    return lo, hi
-
-
-def set_active_hours(start: int, end: int) -> None:
-    start, end = max(0, min(23, int(start))), max(0, min(23, int(end)))
-    db.set_setting("sim_active_start", str(start))
-    db.set_setting("sim_active_end", str(end))
 
 
 def status() -> dict:
@@ -222,19 +193,6 @@ def _under_daily_cap(account: dict, today_start: str, cap: int) -> bool:
     return db.count_sim_messages_since(account["id"], today_start) < cap
 
 
-def _in_active_hours(now_utc: datetime) -> bool:
-    """Whether it's currently within the configured local active window
-    (e.g. 6 AM-11 PM in your own timezone, not a fixed UTC band)."""
-    try:
-        local_hour = now_utc.astimezone(ZoneInfo(timezone_name())).hour
-    except (ZoneInfoNotFoundError, ValueError):
-        local_hour = now_utc.hour  # bad saved timezone: fail open to UTC rather than never sending
-    start, end = active_hours()
-    if start <= end:
-        return start <= local_hour < end
-    return local_hour >= start or local_hour < end  # window crosses midnight
-
-
 def _send_once() -> bool:
     """One message. Usually continues whatever conversation (pair) is already in
     progress for a few messages in a row (a real exchange looks like a short back-
@@ -283,12 +241,6 @@ def _loop(cfg) -> None:
             on, _why = db.kill_switch()
             if on or not cfg.enabled:
                 _wake.wait(30)
-                _wake.clear()
-                continue
-            now = datetime.now(timezone.utc)
-            if not _in_active_hours(now):
-                _session["left"] = 0  # outside active hours ends any conversation in progress
-                _wake.wait(1800)  # recheck every 30 min until active hours resume
                 _wake.clear()
                 continue
             sent = False

@@ -27,20 +27,6 @@ async function renderSimulate() {
       <div class="row">
         <label class="f">${th('sim_cap_label')}<input type="number" id="sim-cap" min="1" value="${d.daily_cap}" style="width:100px"></label>
       </div>
-      <h3>${th('sim_hours')}</h3>
-      <p class="small muted">${th('sim_hours_hint')}</p>
-      <div class="row" style="gap:16px">
-        <label class="f">${th('sim_tz')}<input type="text" id="sim-tz" list="sim-tz-list" value="${esc(d.timezone)}" placeholder="Asia/Dhaka" style="width:180px">
-          <datalist id="sim-tz-list">
-            <option value="Asia/Dhaka"><option value="Asia/Kolkata"><option value="Asia/Karachi">
-            <option value="Asia/Dubai"><option value="Asia/Singapore"><option value="Asia/Jakarta">
-            <option value="Europe/London"><option value="Europe/Berlin"><option value="America/New_York">
-            <option value="America/Chicago"><option value="America/Los_Angeles"><option value="Australia/Sydney">
-            <option value="UTC">
-          </datalist></label>
-        <label class="f">${th('sim_start')}<input type="number" id="sim-start" min="0" max="23" value="${d.active_start}" style="width:80px"></label>
-        <label class="f">${th('sim_end')}<input type="number" id="sim-end" min="0" max="23" value="${d.active_end}" style="width:80px"></label>
-      </div>
       <div class="row" style="margin-top:14px"><button class="btn primary" id="sim-save">${th('sim_save')}</button></div></div>
 
     <div class="card"><h2>${th('sim_accounts')}</h2>
@@ -67,11 +53,8 @@ async function renderSimulate() {
     const pool_min = Number($('#sim-pool-min').value)
     const pool_max = Number($('#sim-pool-max').value)
     const daily_cap = Number($('#sim-cap').value)
-    const timezone = $('#sim-tz').value.trim()
-    const active_start = Number($('#sim-start').value)
-    const active_end = Number($('#sim-end').value)
     await act(e.target, () => api('POST', '/api/simulate/settings',
-      { min_minutes, max_minutes, pool_min, pool_max, daily_cap, timezone, active_start, active_end }), t('sim_saved'))
+      { min_minutes, max_minutes, pool_min, pool_max, daily_cap }), t('sim_saved'))
   })
   $$('.sim-flag').forEach((cb) => cb.addEventListener('change', async () => {
     await act(cb, () => api('POST', `/api/simulate/accounts/${encodeURIComponent(cb.dataset.aid)}`, { is_test: cb.checked }))
