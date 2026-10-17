@@ -983,8 +983,10 @@ def create_app(cfg: Config) -> Flask:
         raw_limit = request.args.get("limit", "25")
         limit = int(raw_limit) if raw_limit.isdigit() else 25
         limit = max(1, min(500, limit))
+        active_lo, active_hi = simulate.active_hours()
         return ok({"status": simulate.status(), "min_minutes": lo, "max_minutes": hi,
                    "pool_min": pool_lo, "pool_max": pool_hi, "daily_cap": simulate.daily_cap(),
+                   "timezone": simulate.timezone_name(), "active_start": active_lo, "active_end": active_hi,
                    "accounts": [engine.public_account(a) for a in db.list_accounts()],
                    "log": db.list_sim_messages(limit), "log_total": db.count_sim_messages()})
 
@@ -1004,12 +1006,16 @@ def create_app(cfg: Config) -> Flask:
             simulate.set_interval_minutes(int(data.get("min_minutes")), int(data.get("max_minutes")))
             simulate.set_pool_size(int(data.get("pool_min")), int(data.get("pool_max")))
             simulate.set_daily_cap(int(data.get("daily_cap")))
+            simulate.set_active_hours(int(data.get("active_start")), int(data.get("active_end")))
         except (TypeError, ValueError):
             return fail(msg("sim_interval_input"), 400)
+        simulate.set_timezone_name(str(data.get("timezone") or ""))  # raises ValueError -> handled globally
         lo, hi = simulate.interval_minutes()
         pool_lo, pool_hi = simulate.pool_size()
+        active_lo, active_hi = simulate.active_hours()
         return ok({"min_minutes": lo, "max_minutes": hi, "pool_min": pool_lo, "pool_max": pool_hi,
-                   "daily_cap": simulate.daily_cap()})
+                   "daily_cap": simulate.daily_cap(), "timezone": simulate.timezone_name(),
+                   "active_start": active_lo, "active_end": active_hi})
 
     @app.post("/api/simulate/accounts/<aid>")
     def api_simulate_account_flag(aid: str):
